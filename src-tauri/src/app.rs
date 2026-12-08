@@ -439,6 +439,10 @@ pub struct Folio {
     /// Scroll the library to the first fresh card on the next frame.
     scroll_to_fresh: bool,
     settings_open: bool,
+    /// A dialog or sheet was open last frame (to redraw once it closes).
+    modal_was: bool,
+    /// Phone: a lifted finger's "pointer gone", held back one frame.
+    gone_pending: bool,
     /// Desktop full screen while reading: the bars hide, and a small one
     /// shows when the cursor nears the top.
     full: bool,
@@ -522,6 +526,8 @@ impl Folio {
             fresh: HashMap::new(),
             scroll_to_fresh: false,
             settings_open: false,
+            modal_was: false,
+            gone_pending: false,
             full: false,
             full_since: 0.0,
         }
@@ -1483,6 +1489,18 @@ impl eframe::App for Folio {
         // Wheel and trackpad scrolling with momentum, a bit faster than
         // egui's default (touch screens already have their own).
         if self.mobile {
+            // Android sends "pointer gone" in the same frame a finger lifts,
+            // which wipes the finger's speed, so a flick never glides. Hold
+            // it back one frame so lists keep moving after a flick.
+            if std::mem::take(&mut self.gone_pending) {
+                raw_input.events.push(egui::Event::PointerGone);
+            }
+            let lifted = raw_input.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }));
+            if lifted && raw_input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
+                raw_input.events.retain(|e| !matches!(e, egui::Event::PointerGone));
+                self.gone_pending = true;
+                ctx.request_repaint();
+            }
         } else if self.data.no_inertia {
             self.kinetic.plain(raw_input, self.scroll_speed());
         } else if self.kinetic.process(raw_input, self.scroll_speed()) {
@@ -1745,6 +1763,13 @@ impl eframe::App for Folio {
         // modals
         self.ui_modals(ctx);
         self.ui_settings(ctx);
+        // The frame that closes a dialog still drew it; draw once more so
+        // its backdrop doesn't linger until the next touch or scroll.
+        let modal = self.modal_open();
+        if modal != self.modal_was {
+            self.modal_was = modal;
+            ctx.request_repaint();
+        }
         self.ui_browser(ctx);
 
         // Android: bring up the on-screen keyboard while a text box has focus.
