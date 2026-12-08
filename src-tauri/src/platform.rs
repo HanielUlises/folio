@@ -533,6 +533,97 @@ pub fn system_bar_px() -> (f32, f32) {
     (0.0, 0.0)
 }
 
+/// Open the system share sheet for a PDF (Android). `name` is what the
+/// receiving app shows ("Notes.pdf"). False if it couldn't be opened, or on
+/// desktops, which share by copying the file or showing it in its folder.
+pub fn share(path: &Path, name: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::JValue;
+        let path = path.to_string_lossy().into_owned();
+        return android::with_env(|env, act| {
+            let (p, n) = (env.new_string(path)?, env.new_string(name)?);
+            env.call_method(act, "share", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&p), JValue::Object(&n)])?;
+            Ok(())
+        })
+        .is_some();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (path, name);
+        false
+    }
+}
+
+/// Put a file on the clipboard, to paste into a chat, an email or a folder.
+/// False if the system clipboard couldn't take it.
+pub fn copy_file(path: &Path) -> bool {
+    #[cfg(not(target_os = "android"))]
+    {
+        use std::sync::{Mutex, OnceLock};
+        // Kept for the life of the app: on X11 the clipboard is served by
+        // whoever owns it, so it must not go away after copying.
+        static CLIP: OnceLock<Option<Mutex<arboard::Clipboard>>> = OnceLock::new();
+        let Some(clip) = CLIP.get_or_init(|| arboard::Clipboard::new().ok().map(Mutex::new)) else { return false };
+        let Ok(path) = path.canonicalize() else { return false };
+        let Ok(mut clip) = clip.lock() else { return false };
+        clip.set().file_list(&[path]).is_ok()
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Open the folder holding a file in the system file manager, with the file
+/// selected where the system allows it.
+pub fn show_in_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        // The freedesktop file-manager interface selects the file (Files,
+        // Dolphin, Nemo, Thunar…); without it, open the folder.
+        let uri = format!("file://{}", uri_escape(&path.to_string_lossy()));
+        let shown = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path", "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"])
+            .arg(format!("['{uri}']"))
+            .arg("")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            if let Some(dir) = path.parent() {
+                let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    let _ = path;
+}
+
+/// Percent-encode a path for a file:// address.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+fn uri_escape(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Send the app to the background (Back on the home screen).
 pub fn move_to_background() {
     #[cfg(target_os = "android")]

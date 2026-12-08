@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.13.3"
+version = "0.13.4"
 edition = "2021"
 description = "Folio — a fast, native PDF reader and organiser (pure Rust, egui)"
 default-run = "folio"
@@ -52,6 +52,9 @@ getrandom = { version = "0.2", optional = true }
 # Native file dialogs (Android uses Folio's own file browser instead).
 rfd = "0.15"
 sys-locale = "0.3"
+# Putting a file on the clipboard ("Copy file", to paste it into a chat, an
+# email or a folder). egui already builds it for text.
+arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "=0.31", default-features = false, features = ["wayland", "x11"] }

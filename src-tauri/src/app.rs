@@ -362,6 +362,9 @@ struct Reader {
     view_top: Option<f32>,
     /// The page to go back to after following a link.
     link_back: Option<u32>,
+    /// When "Back to page N" last had attention (shown or hovered); it
+    /// fades away a while after.
+    link_back_at: f64,
     /// Book layout: pages turn sideways instead of scrolling down.
     book: bool,
     /// Book layout: the spread's sideways shift while a finger drags it,
@@ -380,6 +383,8 @@ struct Reader {
     book_wheel_used: bool,
     /// Book layout: where the finger (or mouse) went down on the page.
     book_press: Option<Pos2>,
+    /// Book layout: a page just turned; stop the wheel's glide.
+    book_stop_glide: bool,
 }
 
 pub struct Folio {
@@ -468,6 +473,10 @@ pub struct Folio {
     settle_until: f64,
     /// Phone: a lifted finger's "pointer gone", held back one frame.
     gone_pending: bool,
+    /// This frame's wheel input as it came, before the glide reshapes it:
+    /// mouse-wheel notches, and how far trackpad fingers moved (points).
+    /// The book layout turns pages by these.
+    wheel_raw: (Vec2, Vec2),
     /// Desktop full screen while reading: the bars hide, and a small one
     /// shows when the cursor nears the top.
     full: bool,
@@ -554,6 +563,7 @@ impl Folio {
             modal_was: false,
             settle_until: 0.0,
             gone_pending: false,
+            wheel_raw: (Vec2::ZERO, Vec2::ZERO),
             full: false,
             full_since: 0.0,
         }
@@ -590,6 +600,41 @@ impl Folio {
             }
             r.thumbs.clear();
             r.thumbs_requested.clear();
+        }
+    }
+
+    /// Share a document: the system share sheet on a phone; on a desktop,
+    /// `copy` puts the file on the clipboard (to paste into a chat, an email
+    /// or a folder), otherwise its folder opens with the file selected.
+    /// Highlights not yet saved into the PDF don't travel with it, so say so.
+    fn share_pdf(&mut self, ctx: &egui::Context, id: &str, path: &str, copy: bool) {
+        let path = std::path::Path::new(path);
+        if !path.is_file() {
+            self.notify(ctx, ToastKind::Error, tr("File not found"), Some(path.display().to_string()));
+            return;
+        }
+        let unsaved = self.data.unsaved.contains(id);
+        let note = unsaved.then(|| tr("Highlights not saved into the PDF yet aren't included.").to_string());
+        if self.mobile && cfg!(target_os = "android") {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "document.pdf".into());
+            if !platform::share(path, &name) {
+                self.notify(ctx, ToastKind::Error, tr("Couldn't share the file"), None);
+            } else if let Some(note) = note {
+                self.notify(ctx, ToastKind::Info, tr("Sharing the saved file"), Some(note));
+            }
+        } else if copy {
+            if platform::copy_file(path) {
+                let title = tr("File copied. Paste it into a chat, an email or a folder.");
+                self.notify(ctx, if unsaved { ToastKind::Info } else { ToastKind::Success }, title, note);
+            } else {
+                platform::show_in_folder(path);
+                self.notify(ctx, ToastKind::Info, tr("Couldn't copy the file, so here it is in its folder."), note);
+            }
+        } else {
+            platform::show_in_folder(path);
+            if let Some(note) = note {
+                self.notify(ctx, ToastKind::Info, tr("Showing the saved file"), Some(note));
+            }
         }
     }
 
@@ -1315,6 +1360,7 @@ impl Folio {
             lever_seen: -10.0,
             view_top: None,
             link_back: None,
+            link_back_at: 0.0,
             book: self.data.book,
             book_drag: None,
             book_drag_from: 0.0,
@@ -1325,6 +1371,7 @@ impl Folio {
             book_wheel_at: -10.0,
             book_wheel_used: false,
             book_press: None,
+            book_stop_glide: false,
         });
         self.m_immersive = false;
         self.m_menu = None;
@@ -1558,10 +1605,33 @@ impl eframe::App for Folio {
                 self.gone_pending = true;
                 ctx.request_repaint();
             }
-        } else if self.data.no_inertia {
-            self.kinetic.plain(raw_input, self.scroll_speed());
-        } else if self.kinetic.process(raw_input, self.scroll_speed()) {
-            ctx.request_repaint();
+        } else {
+            // Note the wheel before the glide turns notches into a stream
+            // of small steps.
+            let (mut notches, mut pad) = (Vec2::ZERO, Vec2::ZERO);
+            for e in &raw_input.events {
+                if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
+                    if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+                        continue;
+                    }
+                    match unit {
+                        egui::MouseWheelUnit::Point => pad += *delta,
+                        _ => notches += *delta,
+                    }
+                }
+            }
+            self.wheel_raw = (notches, pad);
+            // A page turn ends the glide, so it doesn't scroll the new page.
+            if let Some(r) = self.reader.as_mut() {
+                if std::mem::take(&mut r.book_stop_glide) {
+                    self.kinetic.stop();
+                }
+            }
+            if self.data.no_inertia {
+                self.kinetic.plain(raw_input, self.scroll_speed());
+            } else if self.kinetic.process(raw_input, self.scroll_speed()) {
+                ctx.request_repaint();
+            }
         }
         // In screenshot mode (debug builds), ignore all user input so the
         // capture is deterministic and the test window cannot act on stray
@@ -2728,6 +2798,16 @@ impl Folio {
             });
         });
         ui.separator();
+        let ctx = ui.ctx().clone();
+        if ui.button(tr("Copy file")).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
+            self.share_pdf(&ctx, &pdf.id, &pdf.path, true);
+            ui.close_menu();
+        }
+        if ui.button(tr("Show in folder")).clicked() {
+            self.share_pdf(&ctx, &pdf.id, &pdf.path, false);
+            ui.close_menu();
+        }
+        ui.separator();
         ui.label(egui::RichText::new(tr("Topics")).color(pal.txt_dim).size(10.0));
         let topics = self.data.topics.clone();
         // Multi-select: a PDF can belong to several topics at once.
@@ -3147,6 +3227,9 @@ impl Folio {
         let mut toggle_outline = false;
         let mut tone_set: Option<Tone> = None;
         let mut book_set: Option<bool> = None;
+        // Share: Some(true) copies the file, Some(false) shows it in its
+        // folder (desktop); a phone opens the share sheet either way.
+        let mut want_share: Option<bool> = None;
         let cur_tone = self.tone;
         if self.mobile {
             let a = self.ui_mobile_reader_bars(ctx);
@@ -3160,6 +3243,9 @@ impl Folio {
             fit_set = fit_set.or(a.fit);
             tone_set = tone_set.or(a.tone);
             book_set = book_set.or(a.book);
+            if a.share {
+                want_share = Some(true);
+            }
             // Back (Escape on Android) closes the find bar, a pending
             // delete or the selection first (handled below), then the document.
             let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3218,6 +3304,13 @@ impl Folio {
                         }
                         if ui.add(egui::Button::new(tr("Save a copy…")).shortcut_text("Ctrl+Shift+S")).clicked() {
                             want_save_copy = true;
+                        }
+                        ui.separator();
+                        if ui.button(tr("Copy file")).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
+                            want_share = Some(true);
+                        }
+                        if ui.button(tr("Show in folder")).clicked() {
+                            want_share = Some(false);
                         }
                         ui.separator();
                         if ui.add(egui::Button::new(tr("Find…")).shortcut_text("Ctrl+F")).clicked() {
@@ -3387,6 +3480,11 @@ impl Folio {
         if want_close {
             self.close_reader_view();
             return;
+        }
+        if let Some(copy) = want_share {
+            if let Some((id, path)) = self.reader.as_ref().map(|r| (r.pdf_id.clone(), r.path.clone())) {
+                self.share_pdf(ctx, &id, &path, copy);
+            }
         }
         if want_save_copy {
             self.save_document(ctx, true);
@@ -3895,7 +3993,7 @@ impl Folio {
         }
 
         let (view_rect, progress, max_off) = if book {
-            let view = book_view(ui, &mut f, reader, &nav, forced_offset, viewport, now);
+            let view = book_view(ui, &mut f, reader, &nav, self.wheel_raw, forced_offset, viewport, now);
             top_visible_page = reader.current_page;
             let progress = if page_count > 1 { (reader.current_page - 1) as f32 / (page_count - 1) as f32 } else { 1.0 };
             (view, progress, 0.0)
@@ -3983,28 +4081,59 @@ impl Folio {
             Some(LinkTarget::Page(p, y)) => {
                 // Remember where we were, for "Back to page N".
                 reader.link_back = Some(reader.current_page);
+                reader.link_back_at = now;
                 reader.scroll_to = Some(((p + 1).min(page_count.max(1)), y.unwrap_or(0.0)));
             }
             Some(LinkTarget::Url(u)) => platform::open_url(&u),
             None => {}
         }
-        // After following a link: a way back to where you were reading.
+        // After following a link: a way back to where you were reading. It
+        // fades away after a while (hovering keeps it), and × dismisses it.
+        const BACK_SECS: f64 = 10.0;
+        const BACK_FADE: f64 = 0.8;
         if let Some(back) = reader.link_back {
             let label = trf!("Back to page {n}", n = back);
             let font = egui::FontId::proportional(14.0);
-            let w = ui.painter().layout_no_wrap(label.clone(), font.clone(), pal.txt).size().x + 56.0;
-            let pos = Pos2::new(view_rect.left() + 16.0, view_rect.bottom() - 16.0 - 40.0);
-            let r = Rect::from_min_size(pos, Vec2::new(w, 40.0));
-            let resp = ui.interact(r, egui::Id::new("link-back"), Sense::click());
+            let h = if mobile { 44.0 } else { 40.0 };
+            let x_w = if mobile { 44.0 } else { 34.0 };
+            let max_w = (view_rect.width() - 32.0 - 38.0 - x_w - 10.0).max(40.0);
+            let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), pal.txt);
+            let text_w = galley.size().x.min(max_w);
+            let w = 38.0 + text_w + 12.0 + x_w;
+            let pos = Pos2::new(view_rect.left() + 16.0, view_rect.bottom() - 16.0 - h);
+            let r = Rect::from_min_size(pos, Vec2::new(w, h));
+            let (main_r, x_r) = r.split_left_right_at_x(r.right() - x_w);
+            let resp = ui.interact(main_r, egui::Id::new("link-back"), Sense::click());
+            let x_resp = ui.interact(x_r, egui::Id::new("link-back-x"), Sense::click());
+            let hovered = resp.hovered() || x_resp.hovered();
+            if hovered {
+                reader.link_back_at = now;
+            }
+            let left = BACK_SECS - (now - reader.link_back_at);
+            let a = (left / BACK_FADE).clamp(0.0, 1.0) as f32;
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("link-back-paint")));
-            p.rect_filled(r.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(20), Color32::from_black_alpha(60));
-            p.rect_filled(r, CornerRadius::same(20), if resp.hovered() { pal.card_hov } else { pal.panel });
-            p.rect_stroke(r, CornerRadius::same(20), Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-            icon::draw(&p, Icon::Back, Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::splat(18.0)), pal.accent);
-            p.text(Pos2::new(r.left() + 38.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, pal.txt);
+            let radius = CornerRadius::same((h / 2.0) as u8);
+            p.rect_filled(r.translate(Vec2::new(0.0, 2.0)), radius, Color32::from_black_alpha((60.0 * a) as u8));
+            p.rect_filled(r, radius, if resp.hovered() { pal.card_hov } else { pal.panel }.gamma_multiply(a));
+            p.rect_stroke(r, radius, Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.6 * a)), egui::StrokeKind::Inside);
+            icon::draw(&p, Icon::Back, Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::splat(18.0)), pal.accent.gamma_multiply(a));
+            let shown = fit_text(&p, &label, &font, text_w + 0.5);
+            p.text(Pos2::new(r.left() + 38.0, r.center().y), egui::Align2::LEFT_CENTER, shown, font, pal.txt.gamma_multiply(a));
+            // The ×: a hairline apart, quieter than the rest.
+            let sep_x = x_r.left();
+            p.line_segment([Pos2::new(sep_x, r.top() + 11.0), Pos2::new(sep_x, r.bottom() - 11.0)], Stroke::new(1.0_f32, pal.border.gamma_multiply(a)));
+            let x_c = if x_resp.hovered() { pal.txt } else { pal.txt_dim };
+            icon::draw(&p, Icon::Close, Rect::from_center_size(x_r.center() - Vec2::new(2.0, 0.0), Vec2::splat(14.0)), x_c.gamma_multiply(a));
+            let x_resp = x_resp.on_hover_text(tr("Dismiss"));
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 reader.scroll_to = Some((back, 0.0));
                 reader.link_back = None;
+            } else if x_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || left <= 0.0 {
+                reader.link_back = None;
+            } else if left < BACK_FADE {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left - BACK_FADE));
             }
         }
         // The scroll handle. On a phone: not while selecting or marking text
@@ -4852,7 +4981,8 @@ fn book_shift(r: &Reader, now: f64) -> f32 {
 /// turned sideways by a swipe, a tap near either edge (phone), the arrow
 /// keys, the wheel, or the arrows at the sides (desktop). Returns the page
 /// view's rectangle.
-fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Nav, forced_offset: Option<f32>, viewport: Rect, now: f64) -> Rect {
+#[allow(clippy::too_many_arguments)]
+fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Nav, wheel: (Vec2, Vec2), forced_offset: Option<f32>, viewport: Rect, now: f64) -> Rect {
     let n = reader.page_count;
     let zoom = f.zoom;
     let two = book_two(reader, viewport.size());
@@ -4914,28 +5044,36 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         scroll_delta = 0.0;
     }
 
-    // Wheel and trackpad: one turn per gesture. A gesture that scrolled
-    // within a tall page never turns it, so its glide can't overshoot onto
-    // the next page; the next gesture at the edge does.
-    let (wheel, cmd, hover) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.command, i.pointer.hover_pos()));
-    if !cmd && hover.is_some_and(|p| viewport.contains(p)) {
-        if now - reader.book_wheel_at > 0.2 {
-            reader.book_wheel = 0.0;
-            reader.book_wheel_used = false;
+    // Mouse wheel: every notch turns one page, once the page's edge is in
+    // view (a page taller than the view scrolls first). Trackpad: one turn
+    // per swipe of the fingers; a swipe that scrolled within a tall page
+    // doesn't turn it. Neither counts the glide that follows.
+    let (notches, pad) = wheel;
+    let hover = ui.input(|i| i.pointer.hover_pos());
+    if hover.is_some_and(|p| viewport.contains(p)) {
+        let n = notches.y + if fits_x { notches.x } else { 0.0 };
+        if n < 0.0 && at_bottom {
+            turn = 1;
+        } else if n > 0.0 && at_top {
+            turn = -1;
+            back_to_bottom = !fits_y;
         }
-        if wheel != Vec2::ZERO {
+        if pad != Vec2::ZERO {
+            if now - reader.book_wheel_at > 0.25 {
+                reader.book_wheel = 0.0;
+                reader.book_wheel_used = false;
+            }
             reader.book_wheel_at = now;
-        }
-        let edge = (wheel.y < 0.0 && at_bottom) || (wheel.y > 0.0 && at_top);
-        if wheel.y != 0.0 && !edge {
-            reader.book_wheel_used = true;
-        }
-        let d = if edge { wheel.y } else { 0.0 } + if fits_x { wheel.x } else { 0.0 };
-        reader.book_wheel += d;
-        if !reader.book_wheel_used && reader.book_wheel.abs() >= 50.0 {
-            turn = if reader.book_wheel < 0.0 { 1 } else { -1 };
-            back_to_bottom = !fits_y && turn < 0 && wheel.y > 0.0;
-            reader.book_wheel_used = true;
+            let edge = (pad.y < 0.0 && at_bottom) || (pad.y > 0.0 && at_top);
+            if pad.y != 0.0 && !edge {
+                reader.book_wheel_used = true;
+            }
+            reader.book_wheel += if edge { pad.y } else { 0.0 } + if fits_x { pad.x } else { 0.0 };
+            if !reader.book_wheel_used && reader.book_wheel.abs() >= 50.0 {
+                turn = if reader.book_wheel < 0.0 { 1 } else { -1 };
+                back_to_bottom = !fits_y && turn < 0;
+                reader.book_wheel_used = true;
+            }
         }
     }
 
@@ -5028,6 +5166,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         reader.book_drag = None;
         reader.book_slide0 = shift + turn as f32 * pitch;
         reader.book_t0 = now;
+        reader.book_stop_glide = true;
         reader.last_scroll_at = now; // shows the page number
         cur = t;
         turned = true;

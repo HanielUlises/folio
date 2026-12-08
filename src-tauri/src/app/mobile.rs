@@ -20,6 +20,7 @@ pub(super) struct ReaderActions {
     pub fit: Option<Fit>,
     pub tone: Option<Tone>,
     pub book: Option<bool>,
+    pub share: bool,
 }
 
 /// Height of the touch top bar.
@@ -742,7 +743,7 @@ impl Folio {
         let topics = self.data.topics.clone();
         let tags = self.data.tags.clone();
         let mut close = false;
-        let (mut open, mut rename, mut remove, mut new_topic, mut new_tag) = (false, false, false, false, false);
+        let (mut open, mut rename, mut remove, mut new_topic, mut new_tag, mut share) = (false, false, false, false, false, false);
         let mut flip_topic: Option<String> = None;
         let mut flip_tag: Option<String> = None;
         let dismiss = bottom_sheet(ctx, &pal, "m-card-menu", |ui| {
@@ -754,6 +755,7 @@ impl Folio {
             ui.add_space(6.0);
             open = sheet_row(ui, &pal, Icon::File, pal.txt, tr("Open"), true).clicked();
             rename = sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked();
+            share = sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked();
             sheet_section(ui, &pal, tr("Topics"));
             for t in &topics {
                 if sheet_toggle(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, pdf.in_topic(&t.id)).clicked() {
@@ -786,6 +788,10 @@ impl Folio {
         }
         if open {
             self.open_reader(&pdf);
+            close = true;
+        }
+        if share {
+            self.share_pdf(ctx, &pdf.id, &pdf.path, true);
             close = true;
         }
         if rename {
@@ -848,6 +854,10 @@ impl Folio {
             }
             if sheet_row(ui, &pal, Icon::SaveCopy, pal.txt, tr("Save a copy"), true).clicked() {
                 a.save_copy = true;
+                close = true;
+            }
+            if sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked() {
+                a.share = true;
                 close = true;
             }
             if in_library.is_some() && sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked() {

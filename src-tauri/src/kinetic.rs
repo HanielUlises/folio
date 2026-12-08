@@ -38,6 +38,13 @@ pub struct Kinetic {
 }
 
 impl Kinetic {
+    /// End any glide at once (a page turned under it).
+    pub fn stop(&mut self) {
+        self.vel = Vec2::ZERO;
+        self.pad_vel = Vec2::ZERO;
+        self.pad_active = false;
+    }
+
     /// Rewrite this frame's wheel events. `speed` scales all scrolling.
     /// Returns true while gliding (the caller should repaint).
     /// Scrolling without the glide: a wheel notch moves a fixed step at once.

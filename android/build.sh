@@ -26,15 +26,24 @@ else
     KS_PASS="$CARGO_APK_RELEASE_KEYSTORE_PASSWORD"
 fi
 
-# cargo-apk can't compile Java, so add Folio's one class (java/) here: build
-# it, put classes.dex in the APK, then align and sign it again.
+# cargo-apk can't compile Java or declare a content provider, so finish
+# the APK here: build Folio's classes (java/) into classes.dex, add the share
+# provider to the manifest cargo-apk wrote, package the manifest and
+# resources again with it, add the native libraries and the classes, then
+# align and sign.
 BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
 JAR="$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)/android.jar"
 OUT=target/java
+APKDIR="$(dirname "$APK")"
 rm -rf "$OUT" && mkdir -p "$OUT/classes"
 javac --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/folio/pdf/*.java
 "$BT/d8" --release --min-api 30 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
-cp "$APK" "$OUT/unsigned.apk"
+PROVIDER='<provider android:name="com.folio.pdf.ShareProvider" android:authorities="com.folio.pdf.share" android:exported="false" android:grantUriPermissions="true"/>'
+sed "s#</application>#$PROVIDER</application>#" "$APKDIR/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+grep -q ShareProvider "$OUT/AndroidManifest.xml"
+"$BT/aapt" package -f -M "$OUT/AndroidManifest.xml" -S res -I "$JAR" -F "$OUT/unsigned.apk"
+ROOT="$PWD"
+(cd "$APKDIR" && zip -q -r "$ROOT/$OUT/unsigned.apk" lib)
 (cd "$OUT" && zip -q -j unsigned.apk classes.dex)
 "$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 KS_PASS="$KS_PASS" "$BT/apksigner" sign --ks "$KS" --ks-pass env:KS_PASS --out "$APK" "$OUT/aligned.apk"
