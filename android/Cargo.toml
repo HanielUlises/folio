@@ -54,7 +54,10 @@ icon = "@mipmap/ic_launcher"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
 
 [package.metadata.android.application.activity]
-config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode|density|smallestScreenSize"
+# Handle every configuration change in place. A NativeActivity that Android
+# recreates instead never comes back with winit (it waits forever for the old
+# instance to shut down), so nothing may trigger a relaunch.
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|touchscreen|uiMode|density|locale|layoutDirection|fontScale|fontWeightAdjustment|colorMode|mcc|mnc|grammaticalGender"
 launch_mode = "singleTask"
 
 # "Open with Folio" for PDFs from file managers, mail, browsers…
