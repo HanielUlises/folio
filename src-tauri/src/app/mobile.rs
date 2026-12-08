@@ -22,7 +22,7 @@ pub(super) struct ReaderActions {
 }
 
 /// Height of the touch top bar.
-const TOP_H: f32 = 54.0;
+pub(super) const TOP_H: f32 = 54.0;
 /// Height of the reader's bottom tool bar.
 const BOTTOM_H: f32 = 60.0;
 
@@ -320,6 +320,10 @@ impl Folio {
     pub(super) fn ui_mobile_reader_bars(&mut self, ctx: &egui::Context) -> ReaderActions {
         let pal = self.pal;
         let mut a = ReaderActions::default();
+        // Reading with the bars hidden (tap the page to bring them back).
+        if self.m_immersive {
+            return a;
+        }
         let unsaved = self.reader_unsaved();
         let cur_tone = self.tone;
         let mut toggle_sheet = false;

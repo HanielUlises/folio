@@ -326,6 +326,10 @@ struct Reader {
     /// When the page view last scrolled, for the floating page indicator.
     last_scroll_at: f64,
     last_offset: f32,
+    /// Scroll offset to apply next frame (touch scroll handle, bars hiding).
+    set_offset: Option<f32>,
+    /// Touch: where on the scroll handle the finger grabbed it.
+    lever_grab: Option<f32>,
 }
 
 pub struct Folio {
@@ -384,6 +388,8 @@ pub struct Folio {
     /// Touch layout: the library search box is showing.
     m_search: bool,
     m_search_focus: bool,
+    /// Touch reader: bars hidden so only the page shows (tap the page).
+    m_immersive: bool,
 }
 
 impl Folio {
@@ -447,6 +453,7 @@ impl Folio {
             kb_shown: false,
             m_search: false,
             m_search_focus: false,
+            m_immersive: false,
         }
     }
 
@@ -928,7 +935,10 @@ impl Folio {
             thumb_follow: 0,
             last_scroll_at: -10.0,
             last_offset: 0.0,
+            set_offset: None,
+            lever_grab: None,
         });
+        self.m_immersive = false;
         self.view = View::Reader;
     }
 
@@ -1253,11 +1263,13 @@ impl eframe::App for Folio {
             // Keep clear of Android's status and navigation bars (apps are
             // drawn edge to edge underneath them).
             let (top, bottom) = self.safe_insets(ctx);
+            // With the reader's bars hidden, the strips blend into the page view.
+            let strip = if matches!(self.view, View::Reader) && self.m_immersive { pal.page_bg } else { pal.panel };
             if top > 0.0 {
-                egui::TopBottomPanel::top("safe-top").exact_height(top).show_separator_line(false).frame(egui::Frame::new().fill(pal.panel)).show(ctx, |_| {});
+                egui::TopBottomPanel::top("safe-top").exact_height(top).show_separator_line(false).frame(egui::Frame::new().fill(strip)).show(ctx, |_| {});
             }
             if bottom > 0.0 {
-                egui::TopBottomPanel::bottom("safe-bottom").exact_height(bottom).show_separator_line(false).frame(egui::Frame::new().fill(pal.panel)).show(ctx, |_| {});
+                egui::TopBottomPanel::bottom("safe-bottom").exact_height(bottom).show_separator_line(false).frame(egui::Frame::new().fill(strip)).show(ctx, |_| {});
             }
             match self.view {
                 View::Library => self.ui_mobile_library(ctx),
@@ -2367,7 +2379,15 @@ impl Folio {
             let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let busy = self.reader.as_ref().is_some_and(|r| r.find.open || r.pending_delete.is_some() || r.selection.is_some());
             if back && !busy && !self.show_outline && self.browser.is_none() {
-                want_close = true;
+                if self.m_immersive {
+                    // First Back brings the bars back.
+                    self.m_immersive = false;
+                    if let Some(r) = &mut self.reader {
+                        r.set_offset = Some(r.scroll_offset + mobile::TOP_H);
+                    }
+                } else {
+                    want_close = true;
+                }
             }
         } else {
         egui::TopBottomPanel::top("reader-tb")
@@ -2937,8 +2957,13 @@ impl Folio {
         // must run before we snapshot `zoom`, and it may force a scroll offset.
         let mut forced_offset = self.apply_scroll_zoom(ctx, viewport_top, now);
 
+        let mobile = self.mobile;
+        let mut toggle_bars = false;
         let Some(reader) = self.reader.as_mut() else { return };
         reader.viewport = viewport.size();
+        if let Some(off) = reader.set_offset.take() {
+            forced_offset = Some(off.max(0.0));
+        }
 
         if let Some(err) = &reader.open_failed {
             ui.centered_and_justified(|ui| {
@@ -3025,6 +3050,10 @@ impl Folio {
             .auto_shrink([false, false])
             // In Pan mode a drag moves the page; otherwise drags select text.
             .drag_to_scroll(tool == ReaderTool::Pan);
+        if mobile {
+            // Phones get a grabbable handle instead (below).
+            area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        }
         if let Some(off) = forced_offset {
             area = area.vertical_scroll_offset(off);
         }
@@ -3056,8 +3085,16 @@ impl Folio {
 
                     // In Pan mode the page only senses hover, so drags fall
                     // through to the scroll area and move the page.
-                    let sense = if tool == ReaderTool::Pan { Sense::hover() } else { Sense::click_and_drag() };
+                    // On a phone a tap (not a drag) hides or shows the bars.
+                    let sense = match tool {
+                        ReaderTool::Pan if mobile => Sense::click(),
+                        ReaderTool::Pan => Sense::hover(),
+                        _ => Sense::click_and_drag(),
+                    };
                     let (rect, resp) = ui.allocate_exact_size(disp, sense);
+                    if mobile && tool == ReaderTool::Pan && resp.clicked() {
+                        toggle_bars = true;
+                    }
                     let visible = clip.intersects(rect);
                     // Current page = the first one reaching past the reading line.
                     if !first_visible_set && rect.bottom() > ref_line {
@@ -3375,6 +3412,18 @@ impl Folio {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
 
+        if mobile {
+            scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, top_visible_page, page_count, now);
+            if toggle_bars {
+                // Keep the text where it is on screen while the top bar
+                // appears or disappears above it.
+                let shift = mobile::TOP_H;
+                let off = reader.scroll_offset + if self.m_immersive { shift } else { -shift };
+                reader.set_offset = Some(off);
+                self.m_immersive = !self.m_immersive;
+            }
+        }
+
         if let Some(sel) = new_selection {
             reader.selection = Some(sel);
             reader.pending_delete = None; // starting a selection dismisses the prompt
@@ -3441,6 +3490,80 @@ impl Folio {
         for e in edits {
             self.edit(e);
         }
+    }
+}
+
+// ── Touch scroll handle ─────────────────────────────────────────────────────
+
+/// The phone's scroll handle: a slim bar on the right edge of the page view
+/// that grows into a grip while scrolling. Drag it like a lever to race
+/// through the document; a bubble shows the page you'll land on.
+#[allow(clippy::too_many_arguments)]
+fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_off: f32, page: u32, pages: u32, now: f64) {
+    if max_off <= 1.0 {
+        return;
+    }
+    let (grip_w, grip_h) = (28.0, 56.0);
+    let top = view.top() + 8.0;
+    let travel = (view.height() - 16.0 - grip_h).max(1.0);
+    let frac = (r.scroll_offset / max_off).clamp(0.0, 1.0);
+    let y = top + frac * travel;
+    let grip = Rect::from_min_size(Pos2::new(view.right() - grip_w - 4.0, y), Vec2::new(grip_w, grip_h));
+    // Generous touch area around the grip.
+    let zone = Rect::from_min_max(Pos2::new(view.right() - 48.0, y - 12.0), Pos2::new(view.right(), y + grip_h + 12.0));
+    let resp = ui.interact(zone, egui::Id::new("scroll-lever"), Sense::drag());
+
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            r.lever_grab = Some(p.y - y);
+        }
+    }
+    let dragging = resp.dragged();
+    if dragging {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let grab = r.lever_grab.unwrap_or(grip_h / 2.0);
+            let f = ((p.y - grab - top) / travel).clamp(0.0, 1.0);
+            r.set_offset = Some(f * max_off);
+            r.last_scroll_at = now;
+            ui.ctx().request_repaint();
+        }
+    } else {
+        r.lever_grab = None;
+    }
+
+    // Slim and faint at rest; a full grip while scrolling or held.
+    let since = now - r.last_scroll_at;
+    let active = dragging || since < 1.6;
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("scroll-lever-paint")));
+    if !active {
+        let bar = Rect::from_min_size(Pos2::new(view.right() - 7.0, y + 8.0), Vec2::new(3.5, grip_h - 16.0));
+        p.rect_filled(bar, CornerRadius::same(2), pal.txt_dim.gamma_multiply(0.45));
+        return;
+    }
+    let alpha = if dragging || since < 1.0 { 1.0 } else { ((1.6 - since) / 0.6) as f32 };
+    let fill = if dragging { pal.accent } else { pal.panel };
+    p.rect_filled(grip.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(14), Color32::from_black_alpha((60.0 * alpha) as u8));
+    p.rect_filled(grip, CornerRadius::same(14), fill.gamma_multiply(0.96 * alpha));
+    p.rect_stroke(grip, CornerRadius::same(14), Stroke::new(1.0_f32, pal.border.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+    let ink = if dragging { Color32::BLACK } else { pal.txt }.gamma_multiply(alpha);
+    let c = grip.center();
+    icon::draw(&p, Icon::ChevronUp, Rect::from_center_size(c - Vec2::new(0.0, 11.0), Vec2::splat(16.0)), ink);
+    icon::draw(&p, Icon::Chevron, Rect::from_center_size(c + Vec2::new(0.0, 11.0), Vec2::splat(16.0)), ink);
+
+    if dragging {
+        let text = format!("Page {page} of {pages}");
+        let galley = p.layout_no_wrap(text, egui::FontId::proportional(15.0), pal.txt);
+        let bubble = Rect::from_min_size(
+            Pos2::new(grip.left() - 14.0 - galley.size().x - 28.0, grip.center().y - galley.size().y / 2.0 - 10.0),
+            galley.size() + Vec2::new(28.0, 20.0),
+        );
+        p.rect_filled(bubble.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(10), Color32::from_black_alpha(60));
+        p.rect_filled(bubble, CornerRadius::same(10), pal.panel);
+        p.rect_stroke(bubble, CornerRadius::same(10), Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        p.galley(bubble.min + Vec2::new(14.0, 10.0), galley, pal.txt);
+    }
+    if active {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
 }
 
@@ -4112,7 +4235,7 @@ fn drive_row(ui: &mut egui::Ui, pal: Pal, f: &crate::drive::DriveFile) -> RowAct
 const DANGER: Color32 = Color32::from_rgb(0xd0, 0x4f, 0x4f);
 
 /// Multiplier on wheel / trackpad scrolling (egui's default felt sluggish).
-const SCROLL_SPEED: f32 = 1.5;
+const SCROLL_SPEED: f32 = 2.0;
 const DIALOG_W: f32 = 360.0;
 
 /// Dim everything behind a modal dialog and swallow clicks meant for it.
