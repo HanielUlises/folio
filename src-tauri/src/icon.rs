@@ -126,9 +126,16 @@ impl Icon {
     }
 }
 
-fn uri(name: &str) -> String {
-    format!("bytes://folio-icon/{name}.svg")
+/// The icon's address at one pixel size. egui caches textures by address
+/// alone, so each size needs its own, or every use of an icon would share
+/// the first size it was drawn at and be stretched (blurry on 1× screens).
+fn uri(name: &str, px: u32) -> String {
+    format!("bytes://folio-icon/{px}/{name}.svg")
 }
+
+/// The recoloured SVG sources, and which (icon, size) pairs egui knows.
+static SVGS: std::sync::OnceLock<std::collections::HashMap<&'static str, std::sync::Arc<[u8]>>> = std::sync::OnceLock::new();
+static SIZES: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Register the SVG loader and the icon set. Call once at startup.
 ///
@@ -137,11 +144,16 @@ fn uri(name: &str) -> String {
 /// exactly the tint colour.
 pub fn install(ctx: &egui::Context) {
     egui_extras::install_image_loaders(ctx);
-    for icon in Icon::ALL {
-        let (name, bytes) = icon.svg();
-        let svg = String::from_utf8_lossy(bytes).replace("currentColor", "#ffffff");
-        ctx.include_bytes(uri(name), svg.into_bytes());
-    }
+    SVGS.get_or_init(|| {
+        Icon::ALL
+            .iter()
+            .map(|icon| {
+                let (name, bytes) = icon.svg();
+                let svg = String::from_utf8_lossy(bytes).replace("currentColor", "#ffffff");
+                (name, std::sync::Arc::from(svg.into_bytes()))
+            })
+            .collect()
+    });
 }
 
 /// Draw `icon` centred in `rect`, tinted `color`, inscribed in the largest
@@ -157,7 +169,17 @@ pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
     let min = Pos2::new(((c.x - size / 2.0) * ppp).round() / ppp, ((c.y - size / 2.0) * ppp).round() / ppp);
     let target = Rect::from_min_size(min, Vec2::splat(size));
     let (name, _) = icon.svg();
-    match ctx.try_load_texture(&uri(name), egui::TextureOptions::LINEAR, SizeHint::Size(px as u32, px as u32)) {
+    let px = px as u32;
+    let u = uri(name, px);
+    {
+        let mut known = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.contains(&(name, px)) {
+            let Some(svg) = SVGS.get().and_then(|m| m.get(name)) else { return };
+            ctx.include_bytes(u.clone(), egui::load::Bytes::Shared(svg.clone()));
+            known.push((name, px));
+        }
+    }
+    match ctx.try_load_texture(&u, egui::TextureOptions::LINEAR, SizeHint::Size(px, px)) {
         Ok(TexturePoll::Ready { texture }) => {
             p.image(texture.id, target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), color);
         }
