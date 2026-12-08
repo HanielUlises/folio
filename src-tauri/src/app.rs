@@ -4,6 +4,11 @@ use crate::engine::{self, MatchRects, Req, Res, SaveHighlight, Tone, Worker};
 use crate::icon::{self, Icon};
 use crate::model::*;
 use crate::pdf::{CharBox, OutlineItem};
+use crate::platform;
+
+mod browser;
+mod mobile;
+use browser::{FileBrowser, PickFor};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
 
@@ -133,7 +138,7 @@ enum ReaderTool {
     Highlight, // drag to select text and highlight it in one gesture
 }
 
-/// How the "All PDFs" view arranges cards.
+/// How the "All documents" view arranges cards.
 #[derive(Clone, Copy, PartialEq)]
 enum LibLayout {
     Grouped, // sectioned by topic, ISOTYPE-style folders
@@ -370,6 +375,15 @@ pub struct Folio {
     side_tab: SideTab,
     /// How pages are coloured (normal / sepia / night).
     tone: Tone,
+    /// Folio's own file browser, where there is no native dialog (Android).
+    browser: Option<FileBrowser>,
+    /// Touch layout (phones).
+    mobile: bool,
+    /// Whether the on-screen keyboard was last asked to show.
+    kb_shown: bool,
+    /// Touch layout: the library search box is showing.
+    m_search: bool,
+    m_search_focus: bool,
 }
 
 impl Folio {
@@ -380,6 +394,11 @@ impl Folio {
         }
         let pal = Pal::from_name(&data.theme);
         let tone = Tone::from_name(&data.page_tone);
+        let mobile = platform::is_mobile();
+        if mobile {
+            // Slightly larger everything, for fingers.
+            cc.egui_ctx.set_zoom_factor(1.1);
+        }
         setup_style(&cc.egui_ctx, &pal, Pal::is_dark(&data.theme));
         icon::install(&cc.egui_ctx);
         let worker = Worker::spawn(cc.egui_ctx.clone());
@@ -404,8 +423,8 @@ impl Folio {
             pending_topic_pdf: None,
             toast: None,
             card_w: 156.0,
-            show_sidebar: true,
-            show_outline: true,
+            show_sidebar: !mobile,
+            show_outline: !mobile,
             lib_layout: LibLayout::Grouped,
             show_topics: true,
             show_tags: true,
@@ -423,6 +442,11 @@ impl Folio {
             logo: load_logo(&cc.egui_ctx),
             side_tab: SideTab::Contents,
             tone,
+            browser: None,
+            mobile,
+            kb_shown: false,
+            m_search: false,
+            m_search_focus: false,
         }
     }
 
@@ -608,7 +632,7 @@ impl Folio {
         }
         if let Some(f) = save_file {
             // Save a Drive PDF to a location the user chooses on this device.
-            if let Some(dest) = rfd::FileDialog::new().set_file_name(&f.name).add_filter("PDF", &["pdf"]).save_file() {
+            if let Some(dest) = platform::save_as(&f.name, "PDF", "pdf", None) {
                 self.toast(ctx, "Saving…");
                 match self.drive.fetch_to_cache(&f) {
                     Ok(cache) => match std::fs::copy(&cache, &dest) {
@@ -672,7 +696,7 @@ impl Folio {
 
     /// A library entry for `path`, filed under the topic or tag being viewed.
     fn new_entry(&self, path: &std::path::Path) -> PdfEntry {
-        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled").to_string();
+        let name = one_line(path.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled"));
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let added_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -728,8 +752,19 @@ impl Folio {
 
     /// File → Open: pick a PDF and read it.
     fn open_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+        if platform::builtin_picker() {
+            self.browser = Some(FileBrowser::new(PickFor::Open));
+        } else if let Some(path) = platform::pick_pdf() {
             self.open_path(ctx, path);
+        }
+    }
+
+    /// "Add PDFs": choose files to add to the library.
+    fn add_dialog(&mut self, ctx: &egui::Context) {
+        if platform::builtin_picker() {
+            self.browser = Some(FileBrowser::new(PickFor::Add));
+        } else if let Some(files) = platform::pick_pdfs() {
+            self.add_pdfs(ctx, files);
         }
     }
 
@@ -765,13 +800,7 @@ impl Folio {
         }
         let dest = if copy {
             let original = std::path::Path::new(&r.path);
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter("PDF", &["pdf"])
-                .set_file_name(format!("{} (annotated).pdf", r.name));
-            if let Some(dir) = original.parent() {
-                dialog = dialog.set_directory(dir);
-            }
-            let Some(mut dest) = dialog.save_file() else { return };
+            let Some(mut dest) = platform::save_as(&format!("{} (annotated).pdf", r.name), "PDF", "pdf", original.parent()) else { return };
             if dest.extension().is_none() {
                 dest.set_extension("pdf");
             }
@@ -882,7 +911,8 @@ impl Folio {
             jump_input: String::new(),
             tool: ReaderTool::Pan,
             collapsed: HashSet::new(),
-            fit: None,
+            // On a phone, pages always open filling the width.
+            fit: if self.mobile { Some(Fit::Width) } else { None },
             pending_zoom: None,
             zoom_changed_at: 0.0,
             restore_page: pos.map(|p| p.page).filter(|&p| p > 1),
@@ -1111,10 +1141,20 @@ impl Folio {
 }
 
 impl eframe::App for Folio {
-    /// In screenshot mode (debug builds), ignore all user input so the capture
-    /// is deterministic and the test window cannot act on stray keystrokes.
-    #[cfg(debug_assertions)]
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Scroll a little faster than egui's default, for both mouse wheels
+        // and trackpads. Ctrl/⌘ + wheel is zoom and keeps its speed.
+        for e in &mut raw_input.events {
+            if let egui::Event::MouseWheel { delta, modifiers, .. } = e {
+                if !modifiers.ctrl && !modifiers.command {
+                    *delta *= SCROLL_SPEED;
+                }
+            }
+        }
+        // In screenshot mode (debug builds), ignore all user input so the
+        // capture is deterministic and the test window cannot act on stray
+        // keystrokes.
+        #[cfg(debug_assertions)]
         if std::env::var_os("FOLIO_SCREENSHOT").is_some() {
             raw_input.events.retain(|e| matches!(e, egui::Event::Screenshot { .. }));
             raw_input.hovered_files.clear();
@@ -1209,6 +1249,21 @@ impl eframe::App for Folio {
         // While files hover over the window, show a drop hint.
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
+        if self.mobile {
+            // Keep clear of Android's status and navigation bars (apps are
+            // drawn edge to edge underneath them).
+            let (top, bottom) = self.safe_insets(ctx);
+            if top > 0.0 {
+                egui::TopBottomPanel::top("safe-top").exact_height(top).show_separator_line(false).frame(egui::Frame::new().fill(pal.panel)).show(ctx, |_| {});
+            }
+            if bottom > 0.0 {
+                egui::TopBottomPanel::bottom("safe-bottom").exact_height(bottom).show_separator_line(false).frame(egui::Frame::new().fill(pal.panel)).show(ctx, |_| {});
+            }
+            match self.view {
+                View::Library => self.ui_mobile_library(ctx),
+                View::Reader => self.ui_reader(ctx),
+            }
+        } else {
         // top bar
         let mut pick_theme: Option<&str> = None;
         let mut want_open = false;
@@ -1331,9 +1386,18 @@ impl eframe::App for Folio {
             View::Library => self.ui_library(ctx),
             View::Reader => self.ui_reader(ctx),
         }
+        } // desktop layout
 
         // modals
         self.ui_modals(ctx);
+        self.ui_browser(ctx);
+
+        // Android: bring up the on-screen keyboard while a text box has focus.
+        let typing = ctx.wants_keyboard_input();
+        if typing != self.kb_shown {
+            platform::set_keyboard(typing);
+            self.kb_shown = typing;
+        }
 
         // toast
         if let Some(t) = self.toast.clone() {
@@ -1444,7 +1508,7 @@ impl Folio {
                     }
                     ui.add_space(2.0);
                     let (title, title_icon) = match &self.filter {
-                        Filter::All => ("All PDFs".to_string(), Some(Icon::Library)),
+                        Filter::All => ("All documents".to_string(), Some(Icon::Library)),
                         Filter::Unsorted => ("Unsorted".to_string(), Some(Icon::Inbox)),
                         Filter::Topic(id) => (self.data.topic(id).map(|t| t.name.clone()).unwrap_or_default(), Some(Icon::Folder)),
                         Filter::Tag(id) => (self.data.tag(id).map(|t| t.name.clone()).unwrap_or_default(), Some(Icon::Tag)),
@@ -1457,9 +1521,7 @@ impl Folio {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(egui::Button::new(egui::RichText::new("+  Add PDFs").color(Color32::BLACK)).fill(pal.accent)).clicked() {
-                            if let Some(files) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
-                                self.add_pdfs(ctx, files);
-                            }
+                            self.add_dialog(ctx);
                         }
                         ui.add_space(10.0);
                         // search with a magnifier
@@ -1548,7 +1610,35 @@ impl Folio {
             ui.add_space(14.0);
             ui.label(egui::RichText::new("A calm place to read and keep your PDFs").color(pal.txt).size(17.0));
             ui.add_space(4.0);
-            ui.label(egui::RichText::new("Open a document to start reading, or build a library to keep them together.").color(pal.txt_dim).size(12.5));
+            let sub = "Open a document to start reading, or build a library to keep them together, o algo.";
+            if self.mobile {
+                ui.add_sized(Vec2::new((ui.available_width() - 40.0).min(320.0), 36.0), egui::Label::new(egui::RichText::new(sub).color(pal.txt_dim).size(13.0)).wrap());
+                ui.add_space(26.0);
+                // Stacked, full-width buttons for thumbs.
+                let w = (ui.available_width() - 40.0).min(300.0);
+                let primary = egui::Button::image_and_text(
+                    egui::Image::new(egui::ImageSource::Uri("bytes://folio-icon/folder-open.svg".into())).tint(Color32::BLACK).fit_to_exact_size(Vec2::splat(18.0)),
+                    egui::RichText::new("Open a PDF").color(Color32::BLACK).size(15.0).strong(),
+                )
+                .fill(pal.accent)
+                .min_size(Vec2::new(w, 50.0))
+                .corner_radius(CornerRadius::same(25));
+                if ui.add(primary).clicked() {
+                    open = true;
+                }
+                ui.add_space(12.0);
+                let secondary = egui::Button::image_and_text(
+                    egui::Image::new(egui::ImageSource::Uri("bytes://folio-icon/plus.svg".into())).tint(pal.txt).fit_to_exact_size(Vec2::splat(18.0)),
+                    egui::RichText::new("Add to library").color(pal.txt).size(15.0),
+                )
+                .min_size(Vec2::new(w, 50.0))
+                .corner_radius(CornerRadius::same(25));
+                if ui.add(secondary).clicked() {
+                    add = true;
+                }
+                return;
+            }
+            ui.label(egui::RichText::new(sub).color(pal.txt_dim).size(12.5));
             ui.add_space(22.0);
             // Natural-width buttons with generous padding, centred as a pair.
             ui.spacing_mut().button_padding = Vec2::new(20.0, 11.0);
@@ -1582,9 +1672,7 @@ impl Folio {
             self.open_dialog(ctx);
         }
         if add {
-            if let Some(files) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
-                self.add_pdfs(ctx, files);
-            }
+            self.add_dialog(ctx);
         }
     }
 
@@ -1666,7 +1754,7 @@ impl Folio {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
             // filter rows
             let all_n = self.data.pdfs.len();
-            self.sidebar_row(ui, "All PDFs", Icon::Library, pal.txt_dim, all_n, matches!(self.filter, Filter::All), Filter::All, false);
+            self.sidebar_row(ui, "All documents", Icon::Library, pal.txt_dim, all_n, matches!(self.filter, Filter::All), Filter::All, false);
             let uns = self.data.pdfs.iter().filter(|p| p.topic_ids.is_empty()).count();
             if uns > 0 {
                 self.sidebar_row(ui, "Unsorted", Icon::Inbox, pal.txt_dim, uns, matches!(self.filter, Filter::Unsorted), Filter::Unsorted, false);
@@ -1753,24 +1841,12 @@ impl Folio {
             }
             if self.show_tags {
                 let tags = self.data.tags.clone();
-                ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
                     for t in &tags {
+                        // Same row style as topics: tag icon in the tag's colour.
                         let active = matches!(&self.filter, Filter::Tag(id) if id == &t.id);
-                        let col = parse_hex(&t.color);
-                        // A pill: painted colour dot + name (the font has no "●").
-                        let font = egui::FontId::proportional(12.0);
-                        let name = fit_text(ui.painter(), &t.name, &font, (ui.available_width() - 34.0).max(40.0));
-                        let text_w = ui.painter().layout_no_wrap(name.clone(), font.clone(), Color32::WHITE).size().x;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 30.0, 24.0), Sense::click());
-                        let p = ui.painter();
-                        p.rect_filled(rect, CornerRadius::same(12), if active { col.gamma_multiply(0.18) } else if resp.hovered() { pal.card_hov } else { pal.card });
-                        p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, if active { col } else { pal.border }), egui::StrokeKind::Inside);
-                        p.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 4.0, col);
-                        p.text(Pos2::new(rect.left() + 21.0, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if active { pal.txt } else { pal.txt_dim });
-                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            self.filter = if active { Filter::All } else { Filter::Tag(t.id.clone()) };
-                        }
+                        let count = self.data.pdfs.iter().filter(|p| p.tag_ids.contains(&t.id)).count();
+                        let resp = self.sidebar_row(ui, &t.name, Icon::Tag, parse_hex(&t.color), count, active, Filter::Tag(t.id.clone()), false);
                         resp.context_menu(|ui| {
                             if ui.button("Delete tag").clicked() {
                                 self.data.pdfs.iter_mut().for_each(|p| p.tag_ids.retain(|x| x != &t.id));
@@ -1794,14 +1870,16 @@ impl Folio {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Export").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().set_file_name("folio-library.json").add_filter("JSON", &["json"]).save_file() {
+                        if let Some(path) = platform::save_as("folio-library.json", "JSON", "json", None) {
                             if let Ok(js) = serde_json::to_string_pretty(&self.data) {
-                                let _ = std::fs::write(&path, js);
+                                if std::fs::write(&path, js).is_ok() && platform::builtin_picker() {
+                                    self.notify(ui.ctx(), ToastKind::Success, "Library exported", Some(path.display().to_string()));
+                                }
                             }
                         }
                     }
                     if ui.button("Import").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                        if let Some(path) = platform::pick_json() {
                             if let Ok(txt) = std::fs::read_to_string(&path) {
                                 if let Ok(incoming) = serde_json::from_str::<AppData>(&txt) {
                                     merge_into(&mut self.data, incoming);
@@ -1906,7 +1984,7 @@ impl Folio {
         }
     }
 
-    /// "All PDFs", grouped into topic sections (a PDF may appear under several).
+    /// "All documents", grouped into topic sections (a PDF may appear under several).
     fn ui_grouped(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pdfs: &[PdfEntry]) {
         let topics = self.data.topics.clone();
         for t in &topics {
@@ -1944,7 +2022,9 @@ impl Folio {
     fn ui_card(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, pdf: &PdfEntry, w: f32, cover_h: f32, salt: &str) -> egui::Response {
         let pal = self.pal;
         let total_h = cover_h + 46.0;
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, total_h), Sense::click_and_drag());
+        // On touch screens a drag scrolls the library; reordering is desktop-only.
+        let sense = if self.mobile { Sense::click() } else { Sense::click_and_drag() };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, total_h), sense);
         let dragging = self.drag_pdf.as_deref() == Some(pdf.id.as_str());
         if resp.drag_started() {
             self.drag_pdf = Some(pdf.id.clone());
@@ -2052,10 +2132,18 @@ impl Folio {
 
     fn card_menu(&mut self, ui: &mut egui::Ui, pdf: &PdfEntry) {
         let pal = self.pal;
-        if ui.button("Open").clicked() {
-            self.open_reader(pdf);
-            ui.close_menu();
-        }
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            if ui.button("Open").clicked() {
+                self.open_reader(pdf);
+                ui.close_menu();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon::button(ui, Icon::Trash, 24.0, DANGER, DANGER.gamma_multiply(0.18)).on_hover_text("Remove from library").clicked() {
+                    remove = true;
+                }
+            });
+        });
         ui.separator();
         ui.label(egui::RichText::new("Topics").color(pal.txt_dim).size(10.0));
         let topics = self.data.topics.clone();
@@ -2088,8 +2176,7 @@ impl Folio {
                 self.save();
             }
         }
-        ui.separator();
-        if ui.button("Remove from library").clicked() {
+        if remove {
             let path = pdf.path.clone();
             self.data.pdfs.retain(|p| p.id != pdf.id);
             self.data.highlights.remove(&pdf.id);
@@ -2264,6 +2351,25 @@ impl Folio {
         let mut toggle_outline = false;
         let mut tone_set: Option<Tone> = None;
         let cur_tone = self.tone;
+        if self.mobile {
+            let a = self.ui_mobile_reader_bars(ctx);
+            want_save |= a.save;
+            want_save_copy |= a.save_copy;
+            want_close |= a.close;
+            want_find |= a.find;
+            want_undo |= a.undo;
+            want_redo |= a.redo;
+            do_copy |= a.copy;
+            fit_set = fit_set.or(a.fit);
+            tone_set = tone_set.or(a.tone);
+            // Back (Escape on Android) closes the find bar, a pending
+            // delete or the selection first (handled below), then the document.
+            let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let busy = self.reader.as_ref().is_some_and(|r| r.find.open || r.pending_delete.is_some() || r.selection.is_some());
+            if back && !busy && !self.show_outline && self.browser.is_none() {
+                want_close = true;
+            }
+        } else {
         egui::TopBottomPanel::top("reader-tb")
             .exact_height(40.0)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)))
@@ -2441,6 +2547,8 @@ impl Folio {
                 });
             });
 
+        } // desktop toolbar
+
         // ── Apply toolbar / keyboard actions ─────────────────────────────────
         if let Some(t) = tone_set {
             self.set_tone(t);
@@ -2596,8 +2704,11 @@ impl Folio {
                 });
         }
 
-        // Okular-style contents panel: jump-to-page + table of contents.
-        if self.show_outline {
+        // Okular-style contents panel: jump-to-page + table of contents. On a
+        // phone it is a sheet over the page instead.
+        if self.mobile {
+            self.ui_mobile_sheet(ctx);
+        } else if self.show_outline {
             egui::SidePanel::left("outline")
                 .default_width(240.0)
                 .width_range(170.0..=440.0)
@@ -3160,6 +3271,38 @@ impl Folio {
                                         edits.push(Edit::Add(make_highlight(cur.page, cur.start, cur.end, &hl_color)));
                                     }
                                     new_selection = Some(Selection { page: cur.page, start: cur.start, end: cur.end, text });
+                                }
+                            }
+                        }
+
+                        // A small highlighter button under the end of a finished
+                        // selection (Select tool), to highlight it in one tap.
+                        if tool == ReaderTool::Select && !resp.dragged() {
+                            if let Some(sel) = reader.selection.as_ref().filter(|s| s.page == idx + 1 && !s.text.is_empty()) {
+                                if let Some(&(_, _, x1, y1)) = selection_rects(chars, lines, sel.start, sel.end).last() {
+                                    let pos = Pos2::new(
+                                        (rect.left() + x1 * zoom - 14.0).clamp(rect.left(), rect.right() - 28.0),
+                                        rect.top() + y1 * zoom + 6.0,
+                                    );
+                                    if ui.clip_rect().contains(pos) && ui.clip_rect().contains(pos + Vec2::splat(28.0)) {
+                                        let clicked = egui::Area::new(egui::Id::new(("sel-hl", idx)))
+                                            .order(egui::Order::Foreground)
+                                            .fixed_pos(pos)
+                                            .show(ui.ctx(), |ui| {
+                                                let (r, b) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                                let p = ui.painter();
+                                                p.circle_filled(r.center() + Vec2::new(0.0, 1.5), 14.0, Color32::from_black_alpha(55));
+                                                p.circle_filled(r.center(), 14.0, if b.hovered() { pal.card_hov } else { pal.panel });
+                                                p.circle_stroke(r.center(), 14.0, Stroke::new(1.0_f32, pal.border));
+                                                icon::draw(p, Icon::Marker, r.shrink(7.5), parse_hex(&hl_color));
+                                                b.on_hover_text("Highlight").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                                            })
+                                            .inner;
+                                        if clicked {
+                                            edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, &hl_color)));
+                                            deselect = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3967,6 +4110,9 @@ fn drive_row(ui: &mut egui::Ui, pal: Pal, f: &crate::drive::DriveFile) -> RowAct
 
 /// Accent for destructive actions.
 const DANGER: Color32 = Color32::from_rgb(0xd0, 0x4f, 0x4f);
+
+/// Multiplier on wheel / trackpad scrolling (egui's default felt sluggish).
+const SCROLL_SPEED: f32 = 1.5;
 const DIALOG_W: f32 = 360.0;
 
 /// Dim everything behind a modal dialog and swallow clicks meant for it.
@@ -4059,6 +4205,9 @@ fn dialog_buttons(ui: &mut egui::Ui, pal: &Pal, primary: &str, enabled: bool, da
 /// never spill out of their box. Layouts are cached by egui, so repeating this
 /// every frame is cheap.
 fn fit_text(p: &egui::Painter, s: &str, font: &egui::FontId, max_w: f32) -> String {
+    // Always one line: a newline (some file names and PDF titles have them)
+    // would otherwise break the label and run it into whatever is below.
+    let s = &one_line(s);
     let width = |t: String| p.layout_no_wrap(t, font.clone(), Color32::WHITE).size().x;
     if width(s.to_string()) <= max_w {
         return s.to_string();

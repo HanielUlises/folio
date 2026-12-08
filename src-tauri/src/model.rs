@@ -126,10 +126,7 @@ pub struct AppData {
 
 impl AppData {
     pub fn data_file() -> PathBuf {
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("com.folio.pdf")
-            .join("folio-data.json")
+        crate::paths::data_dir().join("folio-data.json")
     }
 
     pub fn load() -> Self {
@@ -138,8 +135,12 @@ impl AppData {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        // Migrate old single-topic entries into the multi-topic list.
+        // Migrate old single-topic entries into the multi-topic list, and
+        // keep display names on one line.
         for p in &mut data.pdfs {
+            if p.name.contains(char::is_whitespace) {
+                p.name = one_line(&p.name);
+            }
             if let Some(id) = p.legacy_topic_id.take() {
                 if !p.topic_ids.contains(&id) {
                     p.topic_ids.push(id);
@@ -170,6 +171,11 @@ impl AppData {
     pub fn tag(&self, id: &str) -> Option<&Tag> {
         self.tags.iter().find(|t| t.id == id)
     }
+}
+
+/// `s` on a single line: newlines, tabs and runs of spaces become one space.
+pub fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Milliseconds since the Unix epoch.

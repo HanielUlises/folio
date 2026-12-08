@@ -137,6 +137,25 @@ drop older Macs. Check the deployment target of both slices before bumping it.
 
 Xcode command line tools are required (`xcode-select --install`).
 
+## Android (preview)
+
+The same app runs on Android phones with a touch layout: a cover grid with
+filter tabs and "Continue reading", a reader with the tools at the bottom
+within thumb reach, and the contents, pages and highlights panel as a sheet.
+PDFs are opened from Folio's own file browser (it asks once for "All files
+access") or from other apps through "Open with".
+
+Building it needs the Android SDK and NDK, `cargo install cargo-apk` and the
+Rust targets `aarch64-linux-android` and `x86_64-linux-android`:
+
+```sh
+cd android
+./build.sh          # target/release/apk/folio.apk (phones and emulators)
+adb install -r target/release/apk/folio.apk
+```
+
+`FOLIO_MOBILE=1` previews the touch layout on a desktop.
+
 ## Google Drive (experimental)
 
 Folio can connect to Google Drive to browse and open your PDFs directly. This

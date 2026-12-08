@@ -8,14 +8,15 @@
 //! so dragging `Folio.app` to /Applications *is* the registration. See
 //! `scripts/bundle-macos.sh`, which builds that bundle.
 
-#[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "android"))), target_os = "windows"))]
 use std::path::Path;
 
 /// Register the app in the OS launcher if not already done. Safe to call every
 /// startup: it only writes when something is missing or has changed.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn ensure_registered() {
     let Ok(exe) = std::env::current_exe() else { return };
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     linux_register(&exe);
     #[cfg(target_os = "windows")]
     windows_register(&exe);
@@ -23,7 +24,7 @@ pub fn ensure_registered() {
 }
 
 /// Write `bytes` to `path` when absent or a different size (icon upgrades).
-#[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "android"))), target_os = "windows"))]
 fn write_if_changed(path: &Path, bytes: &[u8]) {
     let current = std::fs::metadata(path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
     if !current {
@@ -35,7 +36,7 @@ fn write_if_changed(path: &Path, bytes: &[u8]) {
 }
 
 /// Install a `.desktop` entry and hicolor icons under `~/.local/share`.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 fn linux_register(exe: &Path) {
     let Some(data) = dirs::data_dir() else { return };
     let exec = exe.display().to_string();

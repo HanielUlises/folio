@@ -41,6 +41,7 @@ pub enum Icon {
     Error,
     File,     // a document
     Trash,    // delete
+    Back,     // go back (chevron pointing left)
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -51,12 +52,13 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 32] = [
+    const ALL: [Icon; 33] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
         Icon::Redo, Icon::FitWidth, Icon::FitPage, Icon::ChevronUp, Icon::Close, Icon::Copy,
         Icon::Success, Icon::Info, Icon::Warning, Icon::Error, Icon::File, Icon::Trash,
+        Icon::Back,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -93,6 +95,7 @@ impl Icon {
             Icon::Error => lucide!("circle-exclamation-point"),
             Icon::File => lucide!("file-text"),
             Icon::Trash => lucide!("trash"),
+            Icon::Back => lucide!("chevron-left"),
         }
     }
 }

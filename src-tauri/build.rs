@@ -12,6 +12,14 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // On Android pdfium ships inside the APK (lib/<abi>/libpdfium.so) and is
+    // loaded from there by name, so nothing is embedded.
+    if target_os == "android" {
+        let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("pdfium_embedded.bin");
+        fs::write(out, b"").unwrap();
+        return;
+    }
     let libname = match target_os.as_str() {
         "windows" => "pdfium.dll",
         "macos" => "libpdfium.dylib",

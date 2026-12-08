@@ -45,6 +45,9 @@ fn strip_quarantine(path: &std::path::Path) {
 /// locations. The extracted copy is reused across runs when it already matches
 /// the embedded bytes.
 fn extracted_pdfium_dir() -> Option<PathBuf> {
+    if EMBEDDED_PDFIUM.is_empty() {
+        return None;
+    }
     let libname = Pdfium::pdfium_platform_library_name();
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -112,6 +115,11 @@ impl Engine {
         // whereas the extracted fallback below is not, and Gatekeeper may
         // refuse to load it. The embedded copy is the last resort, so a bare
         // executable still works with no library shipped alongside it.
+        // Android: the library is packaged in the APK and found by name.
+        #[cfg(target_os = "android")]
+        if let Ok(b) = Pdfium::bind_to_library("libpdfium.so") {
+            return Ok(Self { pdfium: Box::leak(Box::new(Pdfium::new(b))) });
+        }
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(d) = std::env::var_os("FOLIO_PDFIUM_DIR") {
             dirs.push(PathBuf::from(d));

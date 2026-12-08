@@ -510,10 +510,7 @@ fn io_message(e: &std::io::Error) -> String {
 // ── Cover disk cache ─────────────────────────────────────────────────────────
 
 fn cover_cache_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("com.folio.pdf")
-        .join("covers")
+    crate::paths::cache_dir().join("covers")
 }
 
 /// Cache key: a stable hash of path + mtime + size, so a replaced file
