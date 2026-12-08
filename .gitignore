@@ -49,3 +49,5 @@ src-tauri/pdfium/pdfium.dll
 
 .tmp/
 .cache/
+# Local assistant settings
+.claude/
