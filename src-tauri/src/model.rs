@@ -122,6 +122,24 @@ pub struct AppData {
     /// How pages are coloured: "normal" (default), "sepia" or "night".
     #[serde(default)]
     pub page_tone: String,
+    /// Interface language: "en", "es", or "" to follow the system.
+    #[serde(default)]
+    pub lang: String,
+    /// Interface size (1.0 = normal; 0 means not set).
+    #[serde(default)]
+    pub ui_scale: f32,
+    /// Wheel scroll speed: "slow", "fast", or "" for normal.
+    #[serde(default)]
+    pub scroll_speed: String,
+    /// Turn off the glide after scrolling.
+    #[serde(default)]
+    pub no_inertia: bool,
+    /// "Continue reading" folded away in the library.
+    #[serde(default)]
+    pub hide_recent: bool,
+    /// Delete without asking first.
+    #[serde(default)]
+    pub no_confirm: bool,
 }
 
 impl AppData {

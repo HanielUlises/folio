@@ -7,6 +7,7 @@
 //! (`app::FileBrowser`) over shared storage, which needs the "All files access"
 //! permission.
 
+use crate::i18n::tr;
 use std::path::{Path, PathBuf};
 
 /// True when Folio picks files with its own browser rather than native
@@ -33,12 +34,12 @@ pub fn storage_root() -> PathBuf {
 /// Shortcuts shown at the top of the file browser: `(label, folder)`.
 pub fn quick_places() -> Vec<(&'static str, PathBuf)> {
     let root = storage_root();
-    let mut v = vec![("Downloads", root.join("Download")), ("Documents", root.join("Documents"))];
+    let mut v = vec![(tr("Downloads"), root.join("Download")), (tr("Documents"), root.join("Documents"))];
     if !cfg!(target_os = "android") {
         v[0].1 = dirs::download_dir().unwrap_or_else(|| root.join("Downloads"));
         v[1].1 = dirs::document_dir().unwrap_or_else(|| root.join("Documents"));
     }
-    v.push((if cfg!(target_os = "android") { "Phone" } else { "Home" }, root));
+    v.push((if cfg!(target_os = "android") { tr("Phone") } else { tr("Home") }, root));
     v.retain(|(_, p)| p.is_dir());
     v
 }
@@ -220,6 +221,56 @@ pub fn take_view_intent() -> Option<PathBuf> {
 }
 
 /// Whether Folio may read PDFs in shared storage. Always true on desktops.
+/// Height of the on-screen keyboard in physical pixels (0 when hidden).
+/// Asked at most every 100 ms: it is read every frame.
+pub fn keyboard_px() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<(Instant, f32)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, px)) = *last {
+            if at.elapsed() < Duration::from_millis(100) {
+                return px;
+            }
+        }
+        let px = android::with_env(|env, act| {
+            use jni::objects::JValue;
+            let win = env.call_method(act, "getWindow", "()Landroid/view/Window;", &[])?.l()?;
+            let decor = env.call_method(&win, "getDecorView", "()Landroid/view/View;", &[])?.l()?;
+            let insets = env.call_method(&decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;", &[])?.l()?;
+            if insets.is_null() {
+                return Ok(0.0);
+            }
+            let ime = env.call_static_method("android/view/WindowInsets$Type", "ime", "()I", &[])?.i()?;
+            let r = env.call_method(&insets, "getInsets", "(I)Landroid/graphics/Insets;", &[JValue::Int(ime)])?.l()?;
+            Ok(env.get_field(&r, "bottom", "I")?.i()? as f32)
+        })
+        .unwrap_or(0.0);
+        *last = Some((Instant::now(), px));
+        px
+    }
+    #[cfg(not(target_os = "android"))]
+    0.0
+}
+
+/// The system language as a BCP 47 tag ("es-MX", "en-US").
+pub fn locale() -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        android::with_env(|env, _| {
+            let l = env.call_static_method("java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[])?.l()?;
+            let tag = env.call_method(&l, "toLanguageTag", "()Ljava/lang/String;", &[])?.l()?;
+            android::string(env, tag)
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        sys_locale::get_locale()
+    }
+}
+
 pub fn has_file_access() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -228,6 +279,30 @@ pub fn has_file_access() -> bool {
     }
     #[cfg(not(target_os = "android"))]
     true
+}
+
+/// Open a web address in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use jni::objects::JValue;
+        android::with_env(|env, act| {
+            let s = env.new_string(url)?;
+            let uri = env.call_static_method("android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&s)])?.l()?;
+            let action = env.new_string("android.intent.action.VIEW")?;
+            let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[JValue::Object(&action), JValue::Object(&uri)])?;
+            env.call_method(act, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
+            Ok(())
+        });
+    }
+    // On Windows, `explorer.exe <url>` launches the default browser with the URL
+    // intact. `cmd /C start` would split the OAuth URL on its many `&` chars.
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 /// Open the system screen where the user can grant "All files access".

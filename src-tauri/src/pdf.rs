@@ -90,6 +90,26 @@ pub struct CharBox {
     pub h: f32,
 }
 
+/// Where a link in a page goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    /// A page of this document (0-based), and a spot on it in points from the
+    /// top when the link names one (citations, references, sections).
+    Page(u32, Option<f32>),
+    /// A web address.
+    Url(String),
+}
+
+/// A clickable area of a page, in page points with a top-left origin.
+#[derive(Clone, Debug)]
+pub struct LinkBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub target: LinkTarget,
+}
+
 /// One entry in a document's table of contents (outline / bookmarks).
 #[derive(Clone, Debug)]
 pub struct OutlineItem {
@@ -180,7 +200,7 @@ impl Engine {
             .load_pdf_from_byte_vec(bytes, None)
             .map_err(|e| match e {
                 PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
-                    "This PDF is password-protected, which Folio does not support yet.".to_string()
+                    crate::i18n::tr("This PDF has a password. Folio can't open those yet.").to_string()
                 }
                 other => format!("{other:?}"),
             })?;
@@ -274,6 +294,59 @@ impl Doc {
     /// sit exactly on the glyphs. This accounts for the crop box (glyph coords
     /// are in page user space, which may have a non-zero origin) and for page
     /// rotation (pdfium renders rotated; the text layout is not).
+    /// The page's links (internal jumps and web addresses) with their areas.
+    pub fn links(&self, page_index: u32) -> Vec<LinkBox> {
+        let pages = self.inner.pages();
+        let Ok(page) = pages.get(page_index as u16) else {
+            return Vec::new();
+        };
+        let (box_left, box_bottom, box_right, box_top) = self.effective_box(&page);
+        let bw = (box_right - box_left).max(1.0);
+        let bh = (box_top - box_bottom).max(1.0);
+        let rot = page_rotation_degrees(&page);
+        // A destination's spot as points from the top of its page.
+        let spot = |d: &PdfDestination| -> Option<f32> {
+            let idx = d.page_index().ok()?;
+            let y = match d.view_settings().ok()? {
+                PdfDestinationViewSettings::SpecificCoordinatesAndZoom(_, Some(y), _) => y.value,
+                PdfDestinationViewSettings::FitPageHorizontallyToWindow(Some(y)) => y.value,
+                PdfDestinationViewSettings::FitBoundsHorizontallyToWindow(Some(y)) => y.value,
+                _ => return None,
+            };
+            let target = pages.get(idx).ok()?;
+            let (_, _, _, top) = self.effective_box(&target);
+            Some((top - y).max(0.0))
+        };
+        let mut out = Vec::new();
+        for link in page.links().iter() {
+            let Ok(r) = link.rect() else { continue };
+            let local = |d: &PdfDestination| d.page_index().ok().map(|i| LinkTarget::Page(i as u32, spot(d)));
+            let mut target = link.destination().as_ref().and_then(local);
+            if target.is_none() {
+                if let Some(a) = link.action() {
+                    if let Some(l) = a.as_local_destination_action() {
+                        target = l.destination().ok().as_ref().and_then(local);
+                    } else if let Some(u) = a.as_uri_action() {
+                        target = u.uri().ok().filter(|u| !u.is_empty()).map(LinkTarget::Url);
+                    }
+                }
+            }
+            let Some(target) = target else { continue };
+            let (ul, ur) = (r.left().value - box_left, r.right().value - box_left);
+            let (vb, vt) = (r.bottom().value - box_bottom, r.top().value - box_bottom);
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (u, v) in [(ul, vb), (ur, vb), (ul, vt), (ur, vt)] {
+                let (x, y) = map_rot(u, v, bw, bh, rot);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+            out.push(LinkBox { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0), target });
+        }
+        out
+    }
+
     pub fn char_boxes(&self, page_index: u32) -> Vec<CharBox> {
         let pages = self.inner.pages();
         let Ok(page) = pages.get(page_index as u16) else {

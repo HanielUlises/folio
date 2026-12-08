@@ -41,9 +41,8 @@ fn touch_icon(ui: &mut egui::Ui, pal: &Pal, ic: Icon, color: Color32, active: bo
 impl Folio {
     /// Space taken by the system's status and navigation bars, in points.
     pub(super) fn safe_insets(&self, ctx: &egui::Context) -> (f32, f32) {
-        let ppp = ctx.pixels_per_point();
-        let (t, b) = platform::system_bar_px();
-        (t / ppp, b / ppp)
+        let (t, _) = platform::system_bar_px();
+        (t / ctx.pixels_per_point(), bottom_inset(ctx))
     }
 
     /// The screen minus the system bars.
@@ -60,7 +59,6 @@ impl Folio {
         let mut want_open = false;
         let mut want_add = false;
         let mut want_export = false;
-        let mut pick_theme: Option<&str> = None;
 
         egui::TopBottomPanel::top("m-top")
             .exact_height(TOP_H)
@@ -73,28 +71,9 @@ impl Folio {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let more = touch_icon(ui, &pal, Icon::DotsV, pal.txt, false);
-                        let more_id = ui.make_persistent_id("m-lib-more");
-                        if more.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(more_id));
+                        if touch_icon(ui, &pal, Icon::DotsV, pal.txt, false).clicked() {
+                            self.m_menu = Some(MMenu::Library);
                         }
-                        egui::popup_below_widget(ui, more_id, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                            ui.set_min_width(200.0);
-                            ui.spacing_mut().button_padding = Vec2::new(10.0, 9.0);
-                            if ui.button("Open a PDF").clicked() {
-                                want_open = true;
-                            }
-                            if ui.button("Export library").clicked() {
-                                want_export = true;
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("Theme").color(pal.txt_dim).size(11.0));
-                            for (name, label) in [("dark", "Dark"), ("light", "Light"), ("sepia", "Sepia")] {
-                                if ui.selectable_label(self.data.theme == name || (name == "dark" && self.data.theme.is_empty()), label).clicked() {
-                                    pick_theme = Some(name);
-                                }
-                            }
-                        });
                         if touch_icon(ui, &pal, Icon::Search, pal.txt, self.m_search).clicked() {
                             self.m_search = !self.m_search;
                             self.m_search_focus = self.m_search;
@@ -117,7 +96,7 @@ impl Folio {
                             .id(egui::Id::new("m-search-box"))
                             .vertical_align(egui::Align::Center)
                             .margin(egui::Margin::symmetric(12, 0))
-                            .hint_text(egui::RichText::new("Search your library").color(pal.txt_dim.gamma_multiply(0.6))),
+                            .hint_text(egui::RichText::new(tr("Search")).color(pal.txt_dim.gamma_multiply(0.6))),
                     );
                     if self.m_search_focus {
                         resp.request_focus();
@@ -143,20 +122,38 @@ impl Folio {
                     if pdfs.is_empty() {
                         ui.add_space(50.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(if self.search.is_empty() { "Nothing here yet" } else { "No matches" }).color(pal.txt).size(15.0));
+                            ui.label(egui::RichText::new(if self.search.is_empty() { tr("Nothing here yet") } else { tr("No matches") }).color(pal.txt).size(15.0));
                         });
                         return;
                     }
                     let title = match &self.filter {
-                        Filter::All => "All documents".to_string(),
-                        Filter::Unsorted => "Unsorted".to_string(),
+                        Filter::All => tr("All documents").to_string(),
+                        Filter::Unsorted => tr("Unsorted").to_string(),
+                        Filter::Reading => tr("Continue reading").to_string(),
                         Filter::Topic(id) => self.data.topic(id).map(|t| t.name.clone()).unwrap_or_default(),
                         Filter::Tag(id) => self.data.tag(id).map(|t| t.name.clone()).unwrap_or_default(),
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(title).color(pal.txt).size(15.0).strong());
+                    let mut rename_topic = None;
+                    let row_w = ui.available_width();
+                    ui.allocate_ui_with_layout(Vec2::new(row_w, 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let topic = if let Filter::Topic(id) = &self.filter { Some(id.clone()) } else { None };
+                        let title = fit_text(ui.painter(), &title, &egui::FontId::proportional(15.0), ui.available_width() - if topic.is_some() { 90.0 } else { 40.0 });
+                        let t = ui.add(egui::Label::new(egui::RichText::new(title).color(pal.txt).size(15.0).strong()).sense(if topic.is_some() { Sense::click() } else { Sense::hover() }));
                         ui.label(egui::RichText::new(pdfs.len().to_string()).color(pal.txt_dim).size(13.0));
+                        // In a topic: its name and a pencil both rename it.
+                        if let Some(id) = topic {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (r, pen) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                                icon::draw(ui.painter(), Icon::Rename, Rect::from_center_size(r.center(), Vec2::splat(18.0)), pal.txt_dim.gamma_multiply(0.8));
+                                if pen.clicked() || t.clicked() {
+                                    rename_topic = Some(id);
+                                }
+                            });
+                        }
                     });
+                    if let Some(id) = rename_topic {
+                        self.start_topic_rename(&id);
+                    }
                     ui.add_space(10.0);
                     let gap = 12.0;
                     let avail = ui.available_width();
@@ -194,8 +191,28 @@ impl Folio {
                 });
         }
 
-        if let Some(t) = pick_theme {
-            self.set_theme(ctx, t);
+        // The ⋮ and card sheets, before Back is handled below.
+        match self.m_menu.clone() {
+            Some(MMenu::Library) => {
+                let (dismiss, act) = self.ui_mobile_lib_menu(ctx);
+                if dismiss || act.is_some() {
+                    self.m_menu = None;
+                }
+                match act {
+                    Some(LibAction::Open) => want_open = true,
+                    Some(LibAction::Add) => want_add = true,
+                    Some(LibAction::Export) => want_export = true,
+                    Some(LibAction::Import) => self.import_dialog(ctx),
+                    Some(LibAction::Settings) => self.settings_open = true,
+                    #[cfg(feature = "drive")]
+                    Some(LibAction::Drive) => self.drive_click(ctx),
+                    #[cfg(not(feature = "drive"))]
+                    Some(LibAction::Drive) => {}
+                    None => {}
+                }
+            }
+            Some(MMenu::Card(id)) => self.ui_mobile_card_menu(ctx, &id),
+            _ => {}
         }
         if want_open {
             self.open_dialog(ctx);
@@ -204,16 +221,11 @@ impl Folio {
             self.add_dialog(ctx);
         }
         if want_export {
-            if let Some(path) = platform::save_as("folio-library.json", "JSON", "json", None) {
-                match serde_json::to_string_pretty(&self.data).map(|js| std::fs::write(&path, js)) {
-                    Ok(Ok(())) => self.notify(ctx, ToastKind::Success, "Library exported", Some(path.display().to_string())),
-                    _ => self.notify(ctx, ToastKind::Error, "Couldn't export the library", None),
-                }
-            }
+            self.export_library(ctx);
         }
         // Back (Escape on Android): close search, then clear the filter, then
         // leave the app as Android users expect.
-        if self.browser.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if self.browser.is_none() && !self.modal_open() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.m_search {
                 self.m_search = false;
                 self.search.clear();
@@ -229,19 +241,24 @@ impl Folio {
     fn ui_mobile_filters(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let mut set = None;
+        let mut rename: Option<String> = None;
         egui::ScrollArea::horizontal().id_salt("m-chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if browser::chip(ui, &pal, "All", matches!(self.filter, Filter::All), None).clicked() {
+                if browser::chip(ui, &pal, tr("All"), matches!(self.filter, Filter::All), None).clicked() {
                     set = Some(Filter::All);
                 }
                 let unsorted = self.data.pdfs.iter().any(|p| p.topic_ids.is_empty());
-                if unsorted && browser::chip(ui, &pal, "Unsorted", matches!(self.filter, Filter::Unsorted), None).clicked() {
+                if unsorted && browser::chip(ui, &pal, tr("Unsorted"), matches!(self.filter, Filter::Unsorted), None).clicked() {
                     set = Some(Filter::Unsorted);
                 }
                 for t in &self.data.topics {
                     let active = matches!(&self.filter, Filter::Topic(id) if id == &t.id);
-                    if browser::chip(ui, &pal, &t.name, active, Some(parse_hex(&t.color))).clicked() {
+                    let chip = browser::chip(ui, &pal, &t.name, active, Some(parse_hex(&t.color)));
+                    // Hold a topic to rename it.
+                    if chip.long_touched() || chip.secondary_clicked() {
+                        rename = Some(t.id.clone());
+                    } else if chip.clicked() {
                         set = Some(if active { Filter::All } else { Filter::Topic(t.id.clone()) });
                     }
                 }
@@ -255,6 +272,9 @@ impl Folio {
         });
         if let Some(f) = set {
             self.filter = f;
+        }
+        if let Some(id) = rename {
+            self.start_topic_rename(&id);
         }
     }
 
@@ -272,8 +292,20 @@ impl Folio {
             return;
         }
         recent.sort_by(|a, b| b.1.opened.cmp(&a.1.opened));
-        recent.truncate(8);
-        ui.label(egui::RichText::new("Continue reading").color(pal.txt).size(15.0).strong());
+        let total = recent.len();
+        recent.truncate(RECENT_SHOWN);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("Continue reading")).color(pal.txt).size(15.0).strong());
+            if total > RECENT_SHOWN {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(110.0, 44.0), Sense::click());
+                    ui.painter().text(r.right_center() - Vec2::new(4.0, 0.0), egui::Align2::RIGHT_CENTER, trf!("See all ({n})", n = total), egui::FontId::proportional(14.0), pal.accent);
+                    if resp.clicked() {
+                        self.filter = Filter::Reading;
+                    }
+                });
+            }
+        });
         ui.add_space(8.0);
         let card_w = (ui.available_width() * 0.82).min(300.0);
         let mut open = None;
@@ -298,7 +330,7 @@ impl Folio {
                     let font = egui::FontId::proportional(14.0);
                     p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &pdf.name, &font, w), font, pal.txt);
                     let pct = (pos.progress() * 100.0).round() as i32;
-                    p.text(Pos2::new(x, rect.top() + 38.0), egui::Align2::LEFT_TOP, format!("Page {} of {} · {pct}%", pos.page, pos.pages), egui::FontId::proportional(12.0), pal.txt_dim);
+                    p.text(Pos2::new(x, rect.top() + 38.0), egui::Align2::LEFT_TOP, trf!("Page {page} of {pages} · {pct}%", page = pos.page, pages = pos.pages, pct = pct), egui::FontId::proportional(12.0), pal.txt_dim);
                     let track = Rect::from_min_size(Pos2::new(x, rect.bottom() - 22.0), Vec2::new(w, 4.0));
                     p.rect_filled(track, CornerRadius::same(2), pal.border);
                     p.rect_filled(Rect::from_min_size(track.min, Vec2::new(w * pos.progress().max(0.02), 4.0)), CornerRadius::same(2), pal.accent);
@@ -320,19 +352,22 @@ impl Folio {
     pub(super) fn ui_mobile_reader_bars(&mut self, ctx: &egui::Context) -> ReaderActions {
         let pal = self.pal;
         let mut a = ReaderActions::default();
-        // Reading with the bars hidden (tap the page to bring them back).
-        if self.m_immersive {
-            return a;
-        }
+        // Reading with the bars hidden (tap the page): they slide away.
+        let shown = !self.m_immersive;
         let unsaved = self.reader_unsaved();
         let cur_tone = self.tone;
         let mut toggle_sheet = false;
+        let mut open_menu = false;
+        // The ⋮ sheet first, so it takes Back before the reader does.
+        if self.m_menu == Some(MMenu::Reader) {
+            self.ui_mobile_reader_menu(ctx, &mut a, unsaved, cur_tone);
+        }
         let Some(r) = &mut self.reader else { return a };
 
         egui::TopBottomPanel::top("m-reader-top")
             .exact_height(TOP_H)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(4, 0)))
-            .show(ctx, |ui| {
+            .show_animated(ctx, shown, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if touch_icon(ui, &pal, Icon::Back, pal.txt, false).clicked() {
@@ -345,65 +380,9 @@ impl Folio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let more = touch_icon(ui, &pal, Icon::DotsV, pal.txt, false);
-                        let more_id = ui.make_persistent_id("m-reader-more");
                         if more.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(more_id));
+                            open_menu = true;
                         }
-                        egui::popup_below_widget(ui, more_id, &more, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-                            ui.set_min_width(230.0);
-                            ui.spacing_mut().button_padding = Vec2::new(10.0, 9.0);
-                            let mut close = false;
-                            if ui.add_enabled(unsaved && !r.saving, egui::Button::new("Save highlights into the PDF")).clicked() {
-                                a.save = true;
-                                close = true;
-                            }
-                            if ui.button("Save an annotated copy").clicked() {
-                                a.save_copy = true;
-                                close = true;
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                if ui.add_enabled(!r.undo.is_empty(), egui::Button::new("Undo")).clicked() {
-                                    a.undo = true;
-                                }
-                                if ui.add_enabled(!r.redo.is_empty(), egui::Button::new("Redo")).clicked() {
-                                    a.redo = true;
-                                }
-                            });
-                            ui.separator();
-                            if ui.selectable_label(r.fit == Some(Fit::Width), "Fit width").clicked() {
-                                a.fit = Some(Fit::Width);
-                                close = true;
-                            }
-                            if ui.selectable_label(r.fit == Some(Fit::Page), "Fit page").clicked() {
-                                a.fit = Some(Fit::Page);
-                                close = true;
-                            }
-                            ui.separator();
-                            ui.label(egui::RichText::new("Page colour").color(pal.txt_dim).size(11.0));
-                            ui.horizontal(|ui| {
-                                for (t, fill, label) in [
-                                    (Tone::Normal, Color32::WHITE, "Normal"),
-                                    (Tone::Sepia, Color32::from_rgb(0xf4, 0xec, 0xd8), "Sepia"),
-                                    (Tone::Night, Color32::from_rgb(0x1e, 0x1e, 0x21), "Night"),
-                                ] {
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(66.0, 52.0), Sense::click());
-                                    let c = rect.center() - Vec2::new(0.0, 8.0);
-                                    ui.painter().circle_filled(c, 13.0, fill);
-                                    ui.painter().circle_stroke(c, 13.0, Stroke::new(1.0_f32, pal.border));
-                                    if cur_tone == t {
-                                        ui.painter().circle_stroke(c, 16.0, Stroke::new(2.0_f32, pal.accent));
-                                    }
-                                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 7.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), pal.txt_dim);
-                                    if resp.clicked() {
-                                        a.tone = Some(t);
-                                    }
-                                }
-                            });
-                            if close {
-                                ui.memory_mut(|m| m.close_popup());
-                            }
-                        });
                         if unsaved {
                             let c = more.rect.right_top() + Vec2::new(-12.0, 12.0);
                             ui.painter().circle_filled(c, 4.0, pal.accent);
@@ -421,7 +400,7 @@ impl Folio {
                 .exact_height(48.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(16, 0)))
                 .show_separator_line(false)
-                .show(ctx, |ui| {
+                .show_animated(ctx, shown, |ui| {
                     ui.horizontal_centered(|ui| {
                         if r.tool == ReaderTool::Highlight {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -440,7 +419,7 @@ impl Folio {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let btn = egui::Button::image_and_text(
                                     egui::Image::new(egui::ImageSource::Uri("bytes://folio-icon/copy.svg".into())).tint(pal.txt).fit_to_exact_size(Vec2::splat(16.0)),
-                                    egui::RichText::new("Copy").size(14.0),
+                                    egui::RichText::new(tr("Copy")).size(14.0),
                                 )
                                 .min_size(Vec2::new(90.0, 36.0))
                                 .corner_radius(CornerRadius::same(18));
@@ -456,7 +435,7 @@ impl Folio {
         egui::TopBottomPanel::bottom("m-reader-bottom")
             .exact_height(BOTTOM_H)
             .frame(egui::Frame::new().fill(pal.panel))
-            .show(ctx, |ui| {
+            .show_animated(ctx, shown, |ui| {
                 let w = ui.available_width();
                 let items: [(Icon, bool); 5] = [
                     (Icon::Contents, self.show_outline),
@@ -497,6 +476,9 @@ impl Folio {
         if toggle_sheet {
             self.show_outline = !self.show_outline;
         }
+        if open_menu {
+            self.m_menu = Some(MMenu::Reader);
+        }
         a
     }
 
@@ -536,4 +518,418 @@ impl Folio {
             self.show_outline = false;
         }
     }
+}
+
+// ── Sheets ─────────────────────────────────────────────────────────────────
+
+/// Which ⋮ sheet is open on a phone.
+#[derive(Clone, PartialEq)]
+pub(super) enum MMenu {
+    Library,
+    Reader,
+    /// A document card's actions (its id).
+    Card(String),
+}
+
+pub(super) enum LibAction {
+    Open,
+    Add,
+    Export,
+    Import,
+    Settings,
+    #[cfg_attr(not(feature = "drive"), allow(dead_code))]
+    Drive,
+}
+
+/// Space taken at the bottom of the screen: the navigation bar, or the
+/// on-screen keyboard while it is up (the window doesn't shrink for it).
+pub(super) fn bottom_inset(ctx: &egui::Context) -> f32 {
+    let (_, nav) = platform::system_bar_px();
+    let now = nav.max(platform::keyboard_px()) / ctx.pixels_per_point();
+    // Hold still while a finger is on the screen (and on the frame it lifts).
+    // Touching a button takes the focus from a text box, which drops the
+    // keyboard at once; if a sheet sitting on the keyboard dropped with it,
+    // the button would slide out from under the finger and the tap would miss.
+    let key = egui::Id::new("bottom-inset");
+    let held = ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+    match ctx.data(|d| d.get_temp::<f32>(key)) {
+        Some(last) if held => last,
+        _ => {
+            ctx.data_mut(|d| d.insert_temp(key, now));
+            now
+        }
+    }
+}
+
+/// A panel rising from the bottom edge, full width, with a grab handle.
+/// Sits on top of the keyboard when it is up. Used for menus and dialogs.
+pub(super) fn sheet_frame<R>(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let screen = ctx.screen_rect();
+    let w = screen.width().min(560.0);
+    // Slide up from below the screen edge as it opens.
+    let t = appear(ctx, id, 0.22);
+    let h = ctx.memory(|m| m.area_rect(egui::Id::new(id))).map_or(360.0, |r| r.height());
+    // Reach down behind the navigation bar (so the dimmed backdrop leaves no
+    // seam under the sheet), but sit on top of the keyboard when it is up.
+    let nav = platform::system_bar_px().1 / ctx.pixels_per_point();
+    // The keyboard's height is measured from the screen's bottom edge.
+    let inset = bottom_inset(ctx);
+    let lift = if inset > nav + 0.5 { inset } else { 0.0 };
+    let under = if lift > 0.0 { 0.0 } else { nav };
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -lift + (1.0 - t) * (h + 20.0)])
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(pal.panel)
+                .corner_radius(CornerRadius { nw: 20, ne: 20, sw: 0, se: 0 })
+                .inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 14 + under.round() as i8 })
+                .shadow(egui::Shadow { offset: [0, -2], blur: 24, spread: 0, color: Color32::from_black_alpha(90) })
+                .show(ui, |ui| {
+                    ui.set_width(w - 32.0);
+                    // An area's content is limited to last frame's size, which
+                    // would keep the sheet from ever growing: give it its full
+                    // room first (this resets the cursor, so before the handle).
+                    ui.set_max_height(screen.height() * 0.9);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+                    let handle = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 5.0), Vec2::new(36.0, 4.0));
+                    ui.painter().rect_filled(handle, CornerRadius::same(2), pal.txt_dim.gamma_multiply(0.4));
+                    add(ui)
+                })
+                .inner
+        })
+        .inner
+}
+
+/// A menu sheet over a dimmed screen. Returns true when it should close
+/// (a tap outside it, or Back).
+fn bottom_sheet(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut dismiss = backdrop(ctx, &format!("{id}-backdrop"));
+    dismiss |= ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let max_h = ctx.screen_rect().height() * 0.75;
+    sheet_frame(ctx, pal, id, |ui| {
+        egui::ScrollArea::vertical().id_salt((id, "scroll")).max_height(max_h).auto_shrink([false, true]).show(ui, add);
+    });
+    dismiss
+}
+
+/// A full-width menu row: icon and label, 52 pt tall.
+fn sheet_row(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool) -> egui::Response {
+    sheet_row_ex(ui, pal, ic, tint, label, enabled, None)
+}
+
+/// A row that switches something on and off (a tick on the right).
+fn sheet_toggle(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, on: bool) -> egui::Response {
+    sheet_row_ex(ui, pal, ic, tint, label, true, Some(on))
+}
+
+fn sheet_row_ex(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool, on: Option<bool>) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), sense);
+    let p = ui.painter();
+    if enabled && resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::same(10), pal.card_hov);
+    }
+    let alpha = if enabled { 1.0 } else { 0.35 };
+    icon::draw(p, ic, Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(22.0)), tint.gamma_multiply(alpha));
+    let right = if on.is_some() { 44.0 } else { 8.0 };
+    let font = egui::FontId::proportional(16.0);
+    let text = fit_text(p, label, &font, rect.width() - 52.0 - right);
+    p.text(Pos2::new(rect.left() + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, pal.txt.gamma_multiply(alpha));
+    if let Some(on) = on {
+        let c = Pos2::new(rect.right() - 22.0, rect.center().y);
+        if on {
+            icon::draw(p, Icon::Success, Rect::from_center_size(c, Vec2::splat(24.0)), pal.accent);
+        } else {
+            p.circle_stroke(c, 10.0, Stroke::new(1.5_f32, pal.txt_dim.gamma_multiply(0.6)));
+        }
+    }
+    resp
+}
+
+/// The Google Drive row: Drive's own mark, in colour once signed in.
+#[cfg(feature = "drive")]
+fn drive_row(ui: &mut egui::Ui, pal: &Pal, connected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+    let p = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        p.rect_filled(rect, CornerRadius::same(10), pal.card_hov);
+    }
+    icon::draw_drive(p, Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(20.0)), connected);
+    p.text(Pos2::new(rect.left() + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, "Google Drive", egui::FontId::proportional(16.0), pal.txt);
+    resp
+}
+
+/// A small heading between groups of rows.
+fn sheet_section(ui: &mut egui::Ui, pal: &Pal, label: &str) {
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(label).color(pal.txt_dim).size(12.5).strong());
+    });
+    ui.add_space(2.0);
+}
+
+/// A square button with an icon over a short label (a row of these at the
+/// top of the reader's sheet).
+fn sheet_tile(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, w: f32, enabled: bool, active: bool) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 68.0), sense);
+    let p = ui.painter();
+    let bg = if active {
+        pal.accent.gamma_multiply(0.18)
+    } else if enabled && resp.is_pointer_button_down_on() {
+        pal.card_hov
+    } else {
+        pal.card
+    };
+    p.rect_filled(rect.shrink(2.0), CornerRadius::same(12), bg);
+    let tint = if active { pal.accent } else { pal.txt }.gamma_multiply(if enabled { 1.0 } else { 0.35 });
+    icon::draw(p, ic, Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 25.0), Vec2::splat(22.0)), tint);
+    let font = egui::FontId::proportional(12.0);
+    let text = fit_text(p, label, &font, w - 10.0);
+    p.text(Pos2::new(rect.center().x, rect.bottom() - 15.0), egui::Align2::CENTER_CENTER, text, font, pal.txt_dim.gamma_multiply(if enabled { 1.0 } else { 0.5 }));
+    resp
+}
+
+impl Folio {
+    /// Any dialog or sheet that should get Back before the screen behind it.
+    pub(super) fn modal_open(&self) -> bool {
+        #[cfg(feature = "drive")]
+        if self.drive.browsing {
+            return true;
+        }
+        self.settings_open || self.m_menu.is_some() || self.confirm.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+    }
+
+    /// Library ⋮: open, add, export, import, Drive and settings.
+    fn ui_mobile_lib_menu(&mut self, ctx: &egui::Context) -> (bool, Option<LibAction>) {
+        let pal = self.pal;
+        let mut act = None;
+        let dismiss = bottom_sheet(ctx, &pal, "m-lib-menu", |ui| {
+            if sheet_row(ui, &pal, Icon::Open, pal.txt, tr("Open a PDF"), true).clicked() {
+                act = Some(LibAction::Open);
+            }
+            if sheet_row(ui, &pal, Icon::Plus, pal.txt, tr("Add PDFs"), true).clicked() {
+                act = Some(LibAction::Add);
+            }
+            if sheet_row(ui, &pal, Icon::Export, pal.txt, tr("Export library"), true).clicked() {
+                act = Some(LibAction::Export);
+            }
+            if sheet_row(ui, &pal, Icon::Import, pal.txt, tr("Import library"), true).clicked() {
+                act = Some(LibAction::Import);
+            }
+            #[cfg(feature = "drive")]
+            if drive_row(ui, &pal, matches!(self.drive.status, crate::drive::Status::Connected(_))).clicked() {
+                act = Some(LibAction::Drive);
+            }
+            if sheet_row(ui, &pal, Icon::Settings, pal.txt, tr("Settings"), true).clicked() {
+                act = Some(LibAction::Settings);
+            }
+            ui.add_space(6.0);
+        });
+        (dismiss, act)
+    }
+
+    /// A document's actions: open, rename, topics, tags, remove.
+    fn ui_mobile_card_menu(&mut self, ctx: &egui::Context, id: &str) {
+        let pal = self.pal;
+        let Some(pdf) = self.data.pdfs.iter().find(|p| p.id == id).cloned() else {
+            self.m_menu = None;
+            return;
+        };
+        let topics = self.data.topics.clone();
+        let tags = self.data.tags.clone();
+        let mut close = false;
+        let (mut open, mut rename, mut remove, mut new_topic, mut new_tag) = (false, false, false, false, false);
+        let mut flip_topic: Option<String> = None;
+        let mut flip_tag: Option<String> = None;
+        let dismiss = bottom_sheet(ctx, &pal, "m-card-menu", |ui| {
+            // The document's name, in full (it may be long).
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(one_line(&pdf.name)).color(pal.txt).size(16.0).strong()).wrap());
+            });
+            ui.add_space(6.0);
+            open = sheet_row(ui, &pal, Icon::File, pal.txt, tr("Open"), true).clicked();
+            rename = sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked();
+            sheet_section(ui, &pal, tr("Topics"));
+            for t in &topics {
+                if sheet_toggle(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, pdf.in_topic(&t.id)).clicked() {
+                    flip_topic = Some(t.id.clone());
+                }
+            }
+            new_topic = sheet_row(ui, &pal, Icon::Plus, pal.accent, tr("New topic…"), true).clicked();
+            sheet_section(ui, &pal, tr("Tags"));
+            for t in &tags {
+                if sheet_toggle(ui, &pal, Icon::Tag, parse_hex(&t.color), &t.name, pdf.tag_ids.contains(&t.id)).clicked() {
+                    flip_tag = Some(t.id.clone());
+                }
+            }
+            new_tag = sheet_row(ui, &pal, Icon::Plus, pal.accent, &format!("{}…", tr("New tag")), true).clicked();
+            ui.add_space(6.0);
+            ui.separator();
+            remove = sheet_row(ui, &pal, Icon::Trash, DANGER, tr("Remove from library"), true).clicked();
+        });
+        if let Some(t) = flip_topic {
+            if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == id) {
+                if p.in_topic(&t) { p.topic_ids.retain(|x| x != &t); } else { p.topic_ids.push(t); }
+            }
+            self.save();
+        }
+        if let Some(t) = flip_tag {
+            if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == id) {
+                if p.tag_ids.contains(&t) { p.tag_ids.retain(|x| x != &t); } else { p.tag_ids.push(t); }
+            }
+            self.save();
+        }
+        if open {
+            self.open_reader(&pdf);
+            close = true;
+        }
+        if rename {
+            self.start_rename(&pdf);
+            close = true;
+        }
+        if new_topic || new_tag {
+            self.edit_name.clear();
+            self.edit_color = PALETTE[0].to_string();
+            if new_topic {
+                self.show_new_topic = true;
+                self.pending_topic_pdf = Some(pdf.id.clone());
+            } else {
+                self.show_new_tag = true;
+                self.pending_tag_pdf = Some(pdf.id.clone());
+            }
+            close = true;
+        }
+        if remove {
+            self.confirm = Some(Confirm::RemovePdf(pdf.id.clone()));
+            close = true;
+        }
+        if close || dismiss {
+            self.m_menu = None;
+        }
+    }
+
+    /// Reader ⋮: undo/redo and fit as tiles, then save, copy, rename and the
+    /// page colour.
+    fn ui_mobile_reader_menu(&mut self, ctx: &egui::Context, a: &mut ReaderActions, unsaved: bool, cur_tone: Tone) {
+        let pal = self.pal;
+        let Some(r) = self.reader.as_ref() else { return };
+        let (can_undo, can_redo, fit, saving) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving);
+        let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
+        let mut close = false;
+        let mut rename = false;
+        let dismiss = bottom_sheet(ctx, &pal, "m-reader-menu", |ui| {
+            let w = ((ui.available_width() - 3.0 * 8.0) / 4.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if sheet_tile(ui, &pal, Icon::Undo, tr("Undo"), w, can_undo, false).clicked() {
+                    a.undo = true;
+                }
+                if sheet_tile(ui, &pal, Icon::Redo, tr("Redo"), w, can_redo, false).clicked() {
+                    a.redo = true;
+                }
+                if sheet_tile(ui, &pal, Icon::FitWidth, tr("Width"), w, true, fit == Some(Fit::Width)).clicked() {
+                    a.fit = Some(Fit::Width);
+                }
+                if sheet_tile(ui, &pal, Icon::FitPage, tr("Whole page"), w, true, fit == Some(Fit::Page)).clicked() {
+                    a.fit = Some(Fit::Page);
+                }
+            });
+            ui.add_space(8.0);
+            let save_label = if saving { tr("Saving…") } else { tr("Save into the PDF") };
+            if sheet_row(ui, &pal, Icon::Save, if unsaved { pal.accent } else { pal.txt }, save_label, unsaved && !saving).clicked() {
+                a.save = true;
+                close = true;
+            }
+            if sheet_row(ui, &pal, Icon::SaveCopy, pal.txt, tr("Save a copy"), true).clicked() {
+                a.save_copy = true;
+                close = true;
+            }
+            if in_library.is_some() && sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked() {
+                rename = true;
+                close = true;
+            }
+            sheet_section(ui, &pal, tr("Page colour"));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (t, fill, label) in [
+                    (Tone::Normal, Color32::WHITE, tr("Normal")),
+                    (Tone::Sepia, Color32::from_rgb(0xf4, 0xec, 0xd8), tr("Sepia")),
+                    (Tone::Night, Color32::from_rgb(0x1e, 0x1e, 0x21), tr("Night")),
+                ] {
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 62.0), Sense::click());
+                    let c = rect.center() - Vec2::new(0.0, 9.0);
+                    ui.painter().circle_filled(c, 15.0, fill);
+                    ui.painter().circle_stroke(c, 15.0, Stroke::new(1.0_f32, pal.border));
+                    if cur_tone == t {
+                        ui.painter().circle_stroke(c, 18.5, Stroke::new(2.0_f32, pal.accent));
+                    }
+                    let font = egui::FontId::proportional(12.0);
+                    let text = fit_text(ui.painter(), label, &font, rect.width() - 4.0);
+                    ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 8.0), egui::Align2::CENTER_CENTER, text, font, pal.txt_dim);
+                    if resp.clicked() {
+                        a.tone = Some(t);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        });
+        if rename {
+            if let Some(pdf) = in_library {
+                self.start_rename(&pdf);
+            }
+        }
+        if close || dismiss {
+            self.m_menu = None;
+        }
+    }
+}
+
+/// 0 → 1 over `dur` seconds from when `id` was first shown (eased out), so
+/// something drawn every frame can animate in. Restarts after it has been
+/// off screen.
+pub(super) fn appear(ctx: &egui::Context, id: &str, dur: f64) -> f32 {
+    let key = egui::Id::new((id, "appear"));
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let (start, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, 0));
+    let start = if last + 3 < pass { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(key, (start, pass)));
+    let t = ((now - start) / dur).clamp(0.0, 1.0) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// A wide touch button with its icon and label centred together, that dims
+/// a little while pressed.
+pub(super) fn wide_button(ui: &mut egui::Ui, pal: &Pal, ic: Option<Icon>, label: &str, fill: Color32, ink: Color32, size: Vec2, strong: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let pressed = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+    let p = ui.painter();
+    let r = rect.shrink(pressed * 1.5);
+    let radius = CornerRadius::same((r.height() / 2.0).min(255.0) as u8);
+    p.rect_filled(r, radius, fill.gamma_multiply(1.0 - 0.15 * pressed));
+    if fill == Color32::TRANSPARENT || fill == pal.card {
+        p.rect_stroke(r, radius, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    }
+    let font = egui::FontId::proportional(16.0);
+    let icon_w = if ic.is_some() { 26.0 } else { 0.0 };
+    let text = fit_text(p, label, &font, r.width() - 40.0 - icon_w);
+    let galley = p.layout_no_wrap(text, font, ink);
+    let x0 = r.center().x - (icon_w + galley.size().x) / 2.0;
+    if let Some(ic) = ic {
+        icon::draw(p, ic, Rect::from_center_size(Pos2::new(x0 + 9.0, r.center().y), Vec2::splat(18.0)), ink);
+    }
+    let pos = Pos2::new(x0 + icon_w, r.center().y - galley.size().y / 2.0);
+    if strong {
+        // A faux-bold: the label drawn twice, a hair apart.
+        p.galley(pos + Vec2::new(0.4, 0.0), galley.clone(), ink);
+    }
+    p.galley(pos, galley, ink);
+    resp
 }

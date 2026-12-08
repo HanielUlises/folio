@@ -1,0 +1,339 @@
+//! Translations. English is the source language: every string on screen is
+//! written in English and passed through [`tr`] (or [`trf!`] when it has
+//! `{placeholders}`), which looks up the current language's version.
+//!
+//! The language follows the system unless the user picks one (stored in
+//! `AppData::lang`). A test checks that every `tr("…")` / `trf!("…")` in the
+//! source has a Spanish entry, so nothing is left in English by accident.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    En,
+    Es,
+}
+
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+pub fn lang() -> Lang {
+    match LANG.load(Ordering::Relaxed) {
+        1 => Lang::Es,
+        _ => Lang::En,
+    }
+}
+
+/// Apply the saved choice: "en", "es", or "" for the system language.
+pub fn apply(choice: &str) {
+    let l = match choice {
+        "en" => Lang::En,
+        "es" => Lang::Es,
+        _ => system(),
+    };
+    LANG.store(if l == Lang::Es { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+/// The system's language, if Folio speaks it (English otherwise).
+pub fn system() -> Lang {
+    let tag = crate::platform::locale().unwrap_or_default().to_ascii_lowercase();
+    if tag.starts_with("es") { Lang::Es } else { Lang::En }
+}
+
+/// The current language's version of an English UI string.
+pub fn tr(en: &'static str) -> &'static str {
+    match lang() {
+        Lang::En => en,
+        Lang::Es => ES.get(en).copied().unwrap_or(en),
+    }
+}
+
+/// Fill `{name}` placeholders in a (translated) template.
+pub fn fill(template: &str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+    let mut out = template.to_string();
+    for (k, v) in args {
+        out = out.replace(&format!("{{{k}}}"), &v.to_string());
+    }
+    out
+}
+
+/// `trf!("Added {n} PDFs", n = count)`: translate, then fill placeholders.
+#[macro_export]
+macro_rules! trf {
+    ($s:literal $(, $k:ident = $v:expr)* $(,)?) => {
+        $crate::i18n::fill($crate::i18n::tr($s), &[$((stringify!($k), &$v as &dyn std::fmt::Display)),*])
+    };
+}
+
+/// A tooltip with its keyboard shortcut: "Save (Ctrl+S)". Phones have no
+/// keyboard shortcuts, so there it is just the label.
+pub fn tip(label: &'static str, keys: &str) -> String {
+    let label = tr(label);
+    if crate::platform::is_mobile() {
+        label.to_string()
+    } else if cfg!(target_os = "macos") {
+        format!("{label} ({})", keys.replace("Ctrl", "Cmd"))
+    } else {
+        format!("{label} ({keys})")
+    }
+}
+
+/// Spanish, keyed by the English text. Friendly, short, "tú".
+static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    [
+        // Library
+        ("Library", "Biblioteca"),
+        ("All documents", "Todos los documentos"),
+        ("All", "Todos"),
+        ("Unsorted", "Sin tema"),
+        ("Topics", "Temas"),
+        ("Tags", "Etiquetas"),
+        ("TOPICS", "TEMAS"),
+        ("TAGS", "ETIQUETAS"),
+        ("Continue reading", "Seguir leyendo"),
+        ("Page {page} of {pages} · {pct}%", "Página {page} de {pages} · {pct}%"),
+        ("Page {page} of {pages}", "Página {page} de {pages}"),
+        ("Page {p} / {n}", "Página {p} / {n}"),
+        ("Page {p}", "Página {p}"),
+        ("Page", "Página"),
+        ("Search", "Buscar"),
+        ("Search…", "Buscar…"),
+        ("Nothing here yet", "Aún no hay nada"),
+        ("No matches", "Sin resultados"),
+        ("Try other words", "Prueba con otras palabras"),
+        ("Add PDFs, or file some here from a card's menu", "Agrega PDFs, o mueve alguno aquí desde el menú de una tarjeta"),
+        ("Grouped by topic", "Agrupados por tema"),
+        ("One grid", "Todo junto"),
+        ("Sidebar", "Barra lateral"),
+        ("Add PDFs", "Agregar PDFs"),
+        ("Open a PDF", "Abrir un PDF"),
+        ("Add to library", "Agregar a la biblioteca"),
+        ("A calm place to read and keep your PDFs", "Un lugar tranquilo para leer y guardar tus PDFs"),
+        ("Open a PDF to read, or build a library, o algo.", "Abre un PDF para leer, o arma una biblioteca, or sum."),
+        ("or drop PDFs here", "o suelta PDFs aquí"),
+        ("Drop one PDF to open it, or more to add them", "Suelta un PDF para abrirlo, o varios para agregarlos"),
+        ("{p} PDFs · {t} topics · {g} tags", "{p} PDFs · {t} temas · {g} etiquetas"),
+        ("{size} · {n} topics", "{size} · {n} temas"),
+        ("missing", "falta"),
+        ("Open", "Abrir"),
+        ("Rename", "Cambiar nombre"),
+        ("Remove from library", "Quitar de la biblioteca"),
+        ("New topic…", "Tema nuevo…"),
+        ("No topics yet", "Aún no hay temas"),
+        ("No tags yet", "Aún no hay etiquetas"),
+        ("Colour", "Color"),
+        ("Delete topic", "Borrar tema"),
+        ("Delete tag", "Borrar etiqueta"),
+        ("Delete “{name}”?", "¿Borrar “{name}”?"),
+        ("It's empty.", "Está vacío."),
+        ("Your PDF stays in the library.", "Tu PDF se queda en la biblioteca."),
+        ("Its {n} PDFs stay in the library.", "Sus {n} PDFs se quedan en la biblioteca."),
+        ("New topic", "Tema nuevo"),
+        ("Topic name", "Nombre del tema"),
+        ("New tag", "Etiqueta nueva"),
+        ("Tag name", "Nombre de la etiqueta"),
+        ("Create", "Crear"),
+        ("Cancel", "Cancelar"),
+        ("Delete", "Borrar"),
+        ("Rename document", "Cambiar nombre"),
+        ("Rename topic", "Renombrar tema"),
+        ("Remove “{name}”?", "¿Quitar “{name}”?"),
+        ("The file stays on your device.", "El archivo se queda en tu dispositivo."),
+        ("Remove", "Quitar"),
+        ("Your documents stay. Only the tag goes.", "Tus documentos se quedan. Solo se va la etiqueta."),
+        ("Name", "Nombre"),
+        ("Export library", "Exportar biblioteca"),
+        ("Import library", "Importar biblioteca"),
+        ("Library exported", "Biblioteca exportada"),
+        ("Library imported", "Biblioteca importada"),
+        ("Export failed", "No se pudo exportar"),
+        ("Import failed", "No se pudo importar"),
+        ("1 PDF added", "1 PDF agregado"),
+        ("{n} PDFs added", "{n} PDFs agregados"),
+        ("Already in your library", "Ya está en tu biblioteca"),
+        ("{a} added, {d} already there", "{a} agregados, {d} ya estaban"),
+        ("Add 1 PDF", "Agregar 1 PDF"),
+        ("Add {n} PDFs", "Agregar {n} PDFs"),
+        ("Pick PDFs to add", "Elige PDFs para agregar"),
+        // Appearance & language
+        ("Theme", "Tema"),
+        ("Dark", "Oscuro"),
+        ("Light", "Claro"),
+        ("Sepia", "Sepia"),
+        ("Language", "Idioma"),
+        ("System", "Sistema"),
+        ("Page colour", "Color de página"),
+        ("Normal", "Normal"),
+        ("Night", "Noche"),
+        // Reader
+        ("Contents", "Índice"),
+        ("CONTENTS", "ÍNDICE"),
+        ("Pages", "Páginas"),
+        ("Highlights ({n})", "Resaltados ({n})"),
+        ("No contents", "Sin índice"),
+        ("Try the Pages tab", "Prueba la pestaña Páginas"),
+        ("Save", "Guardar"),
+        ("Save into the PDF", "Guardar en el PDF"),
+        ("Nothing to save", "Nada que guardar"),
+        ("Save a copy", "Guardar una copia"),
+        ("Save a copy…", "Guardar una copia…"),
+        ("Saving…", "Guardando…"),
+        ("Saved “{name}”", "Se guardó “{name}”"),
+        ("Couldn't save “{name}”", "No se pudo guardar “{name}”"),
+        ("Try “Save a copy” instead.", "Prueba “Guardar una copia”."),
+        ("Unsaved", "Sin guardar"),
+        ("Saved in Folio. Save to write them into the PDF.", "Guardados en Folio. Guarda para escribirlos en el PDF."),
+        ("Find", "Buscar"),
+        ("Find…", "Buscar…"),
+        ("Find in document", "Buscar en el documento"),
+        ("Searching…", "Buscando…"),
+        ("{c} of {n}", "{c} de {n}"),
+        ("{n} matches", "{n} resultados"),
+        ("Previous", "Anterior"),
+        ("Next", "Siguiente"),
+        ("Close", "Cerrar"),
+        ("More", "Más"),
+        ("Undo", "Deshacer"),
+        ("Redo", "Rehacer"),
+        ("Undone", "Deshecho"),
+        ("Redone", "Rehecho"),
+        ("Zoom in", "Acercar"),
+        ("Zoom out", "Alejar"),
+        ("Fit width", "Ajustar al ancho"),
+        ("Fit page", "Página completa"),
+        ("Width", "Ancho"),
+        ("Whole page", "Página"),
+        ("Move", "Mover"),
+        ("Select", "Seleccionar"),
+        ("Highlight", "Resaltar"),
+        ("Select some text", "Selecciona texto"),
+        ("Copy", "Copiar"),
+        ("Copied", "Copiado"),
+        ("Delete this highlight?", "¿Borrar este resaltado?"),
+        ("Ctrl+Z brings it back.", "Ctrl+Z lo recupera."),
+        ("Delete highlight", "Borrar resaltado"),
+        ("No highlights yet", "Aún no hay resaltados"),
+        ("Pick the marker and drag over text.", "Elige el marcador y arrastra sobre el texto."),
+        ("(highlight)", "(resaltado)"),
+        ("Opening…", "Abriendo…"),
+        ("Back to page {n}", "Volver a la página {n}"),
+        ("Settings", "Ajustes"),
+        ("See all ({n})", "Ver todo ({n})"),
+        ("Hide", "Ocultar"),
+        ("Show", "Mostrar"),
+        ("Full screen", "Pantalla completa"),
+        ("Leave full screen", "Salir de pantalla completa"),
+        ("Appearance", "Apariencia"),
+        ("Interface size", "Tamaño de la interfaz"),
+        ("Bigger text and buttons, for large screens.", "Texto y botones más grandes, para pantallas grandes."),
+        ("Reading", "Lectura"),
+        ("Scroll speed", "Velocidad de desplazamiento"),
+        ("Slow", "Lenta"),
+        ("Fast", "Rápida"),
+        ("Smooth scrolling", "Desplazamiento suave"),
+        ("The page keeps gliding a little after you scroll.", "La página sigue deslizándose un poco al soltar."),
+        ("Ask before deleting", "Preguntar antes de borrar"),
+        ("Data folder", "Carpeta de datos"),
+        ("Connecting to Drive…", "Conectando con Drive…"),
+        ("Not set up on this device.", "No está configurado en este equipo."),
+        ("Not connected.", "Sin conectar."),
+        ("Not connected: {e}", "Sin conectar: {e}"),
+        ("Connected as {who}", "Conectado como {who}"),
+        ("Browse Drive", "Ver Drive"),
+        ("Connect", "Conectar"),
+        ("About", "Acerca de"),
+        ("Free and open source, under the MIT licence.", "Libre y de código abierto, con licencia MIT."),
+        ("Can't open this PDF", "No se puede abrir este PDF"),
+        ("File not found", "No se encontró el archivo"),
+        // Files
+        ("Can't open this folder", "No se puede abrir esta carpeta"),
+        ("Folio can't see your files yet", "Folio aún no puede ver tus archivos"),
+        ("Let Folio see your PDFs", "Deja que Folio vea tus PDFs"),
+        ("Folio needs file access to open your PDFs.", "Folio necesita acceso a tus archivos para abrir tus PDFs."),
+        ("Allow access", "Permitir acceso"),
+        ("Nothing here", "No hay nada aquí"),
+        ("Downloads", "Descargas"),
+        ("Documents", "Documentos"),
+        ("Phone", "Teléfono"),
+        ("Home", "Inicio"),
+        // Errors from saving and opening
+        ("This PDF has a password. Folio can't open those yet.", "Este PDF tiene contraseña. Folio aún no puede abrirlos."),
+        ("This PDF is signed. Saving into it would break the signature, so save a copy.", "Este PDF está firmado. Guardar en él rompería la firma, así que guarda una copia."),
+        ("Couldn't write the PDF ({e})", "No se pudo escribir el PDF ({e})"),
+        ("That file name won't work.", "Ese nombre de archivo no sirve."),
+        ("Folio can't write there", "Folio no puede escribir ahí"),
+        ("That place is read-only", "Ese lugar es de solo lectura"),
+        ("The disk is full", "El disco está lleno"),
+        ("That folder is gone", "Esa carpeta ya no existe"),
+        ("Couldn't write the file ({e})", "No se pudo escribir el archivo ({e})"),
+        // Google Drive (experimental)
+        ("Signed in as {who}", "Conectado como {who}"),
+        ("Pick a PDF", "Elige un PDF"),
+        ("Account", "Cuenta"),
+        ("Switch account…", "Cambiar de cuenta…"),
+        ("Disconnect", "Desconectar"),
+        ("Loading your PDFs…", "Cargando tus PDFs…"),
+        ("RECENT", "RECIENTES"),
+        ("Couldn't load. Try Refresh.", "No se pudo cargar. Prueba Actualizar."),
+        ("ALL · {n}", "TODOS · {n}"),
+        ("Refresh", "Actualizar"),
+        ("Drive disconnected", "Drive desconectado"),
+        ("Saved", "Guardado"),
+        ("Loading from Drive", "Cargando desde Drive"),
+        ("Google Drive · {who}\nClick to browse", "Google Drive · {who}\nHaz clic para explorar"),
+        ("Connecting to Drive…\nClick to cancel", "Conectando con Drive…\nHaz clic para cancelar"),
+        ("Drive isn't connected\n{e}\nClick to connect", "Drive no está conectado\n{e}\nHaz clic para conectar"),
+        ("Connect Google Drive", "Conectar Google Drive"),
+        ("Google Drive isn't set up", "Google Drive no está configurado"),
+        ("Add drive-credentials.json at {hint}", "Pon drive-credentials.json en {hint}"),
+        ("Save to device…", "Guardar en el dispositivo…"),
+    ]
+    .into_iter()
+    .collect()
+});
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `tr("…")` and `trf!("…"` literal in the source has a Spanish entry.
+    #[test]
+    fn every_string_is_translated() {
+        let mut missing = Vec::new();
+        let mut stack = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") || p.ends_with("i18n.rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).unwrap();
+                for open in ["tr(\"", "trf!(\"", "tip(\""] {
+                    for (i, _) in src.match_indices(open) {
+                        let rest = &src[i + open.len()..];
+                        // `tr` must be a whole word (not `str("`, `attr("`).
+                        if open == "tr(\"" && src[..i].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                            continue;
+                        }
+                        let Some(end) = rest.find('"') else { continue };
+                        let key = rest[..end].replace("\\n", "\n");
+                        if !ES.contains_key(key.as_str()) {
+                            missing.push(format!("{}: {key:?}", p.file_name().unwrap().to_string_lossy()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "missing Spanish for:\n{}", missing.join("\n"));
+    }
+
+    #[test]
+    fn fill_replaces_placeholders() {
+        assert_eq!(fill("{a} of {b}", &[("a", &1), ("b", &"two")]), "1 of two");
+    }
+}

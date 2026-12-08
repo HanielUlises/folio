@@ -11,6 +11,8 @@ pub(super) enum PickFor {
     Open,
     /// Add any number of PDFs to the library.
     Add,
+    /// Pick a library file (.json) to merge in.
+    Import,
 }
 
 struct Entry {
@@ -46,7 +48,7 @@ impl FileBrowser {
         // Without "All files access" Android still lists a folder but hides
         // other apps' files, which would look like an empty folder.
         if !platform::has_file_access() {
-            self.error = Some("Folio doesn't have access to your files yet".into());
+            self.error = Some(tr("Folio can't see your files yet").into());
             return;
         }
         match std::fs::read_dir(&self.dir) {
@@ -59,7 +61,8 @@ impl FileBrowser {
                     let path = e.path();
                     let meta = std::fs::metadata(&path).ok();
                     let dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                    let pdf = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("pdf"));
+                    let want = if self.mode == PickFor::Import { "json" } else { "pdf" };
+                    let pdf = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case(want));
                     if dir || pdf {
                         self.entries.push(Entry { name, path, dir, size: meta.map_or(0, |m| m.len()) });
                     }
@@ -151,8 +154,9 @@ impl Folio {
                             }
                         }
                         let title = match b.mode {
-                            PickFor::Open => "Open a PDF",
-                            PickFor::Add => "Add PDFs",
+                            PickFor::Open => tr("Open a PDF"),
+                            PickFor::Add => tr("Add PDFs"),
+                            PickFor::Import => tr("Import library"),
                         };
                         ui.painter().text(Pos2::new(up_rect.right() + 8.0, bar.top() + 18.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(16.0), pal.txt);
                         let place = display_dir(&b.dir);
@@ -195,27 +199,23 @@ impl Folio {
                                     icon::draw(ui.painter(), Icon::Folder, ir, pal.txt_dim.gamma_multiply(0.6));
                                     ui.add_space(12.0);
                                     if platform::has_file_access() {
-                                        ui.label(egui::RichText::new("This folder can't be opened").color(pal.txt).size(15.0));
+                                        ui.label(egui::RichText::new(tr("Can't open this folder")).color(pal.txt).size(15.0));
                                         ui.add_space(4.0);
                                         ui.label(egui::RichText::new(err).color(pal.txt_dim).size(12.0));
                                     } else {
-                                        ui.label(egui::RichText::new("Let Folio see your PDFs").color(pal.txt).size(16.0));
+                                        ui.label(egui::RichText::new(tr("Let Folio see your PDFs")).color(pal.txt).size(16.0));
                                         ui.add_space(6.0);
                                         ui.add_sized(
                                             Vec2::new((rect.width() - 60.0).min(340.0), 40.0),
                                             egui::Label::new(
-                                                egui::RichText::new("To open documents from Downloads and other folders, allow Folio to access files on this device.")
+                                                egui::RichText::new(tr("Folio needs file access to open your PDFs."))
                                                     .color(pal.txt_dim)
                                                     .size(12.5),
                                             )
                                             .wrap(),
                                         );
                                         ui.add_space(16.0);
-                                        let btn = egui::Button::new(egui::RichText::new("Allow access").color(Color32::BLACK).size(15.0).strong())
-                                            .fill(pal.accent)
-                                            .min_size(Vec2::new(200.0, 46.0))
-                                            .corner_radius(CornerRadius::same(23));
-                                        if ui.add(btn).clicked() {
+                                        if mobile::wide_button(ui, &pal, None, tr("Allow access"), pal.accent, Color32::BLACK, Vec2::new(220.0, 48.0), true).clicked() {
                                             platform::request_file_access();
                                         }
                                     }
@@ -227,7 +227,7 @@ impl Folio {
                                 if b.entries.is_empty() {
                                     ui.add_space(40.0);
                                     ui.vertical_centered(|ui| {
-                                        ui.label(egui::RichText::new("No PDFs or folders here").color(pal.txt_dim).size(13.0));
+                                        ui.label(egui::RichText::new(tr("Nothing here")).color(pal.txt_dim).size(13.0));
                                     });
                                 }
                                 let mut go_to = None;
@@ -276,7 +276,7 @@ impl Folio {
                                 }
                                 if let Some(f) = pick {
                                     match b.mode {
-                                        PickFor::Open => outcome = Outcome::Done(vec![f]),
+                                        PickFor::Open | PickFor::Import => outcome = Outcome::Done(vec![f]),
                                         PickFor::Add => {
                                             if let Some(i) = b.selected.iter().position(|x| x == &f) {
                                                 b.selected.remove(i);
@@ -295,9 +295,9 @@ impl Folio {
                             ui.painter().rect_filled(foot, CornerRadius::ZERO, pal.panel);
                             let n = b.selected.len();
                             let label = match n {
-                                0 => "Select PDFs to add".to_string(),
-                                1 => "Add 1 PDF".to_string(),
-                                n => format!("Add {n} PDFs"),
+                                0 => tr("Pick PDFs to add").to_string(),
+                                1 => tr("Add 1 PDF").to_string(),
+                                n => trf!("Add {n} PDFs", n = n),
                             };
                             let btn_rect = foot.shrink2(Vec2::new(16.0, 12.0));
                             let resp = ui.interact(btn_rect, egui::Id::new("fb-add"), if n > 0 { Sense::click() } else { Sense::hover() });
@@ -336,10 +336,15 @@ impl Folio {
                         self.open_path(ctx, f);
                     }
                 }
+                PickFor::Import => {
+                    if let Some(f) = files.into_iter().next() {
+                        self.import_library(ctx, &f);
+                    }
+                }
                 PickFor::Add => {
                     let n = files.len();
                     self.add_pdfs(ctx, files);
-                    self.notify(ctx, ToastKind::Success, &if n == 1 { "Added 1 PDF".to_string() } else { format!("Added {n} PDFs") }, None);
+                    self.notify(ctx, ToastKind::Success, &if n == 1 { tr("1 PDF added").to_string() } else { trf!("{n} PDFs added", n = n) }, None);
                 }
             },
         }
@@ -370,7 +375,7 @@ fn display_dir(dir: &Path) -> String {
     let root = platform::storage_root();
     match dir.strip_prefix(&root) {
         Ok(rest) => {
-            let base = if cfg!(target_os = "android") { "Phone" } else { "Home" };
+            let base = if cfg!(target_os = "android") { tr("Phone") } else { tr("Home") };
             std::iter::once(base.to_string())
                 .chain(rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()))
                 .collect::<Vec<_>>()

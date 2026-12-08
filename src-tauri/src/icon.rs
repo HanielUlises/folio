@@ -42,6 +42,18 @@ pub enum Icon {
     File,     // a document
     Trash,    // delete
     Back,     // go back (chevron pointing left)
+    Rename,   // pencil
+    Export,   // download
+    Import,   // upload
+    ZoomIn,
+    ZoomOut,
+    Language,
+    Palette,  // page colour / theme
+    Settings, // settings (gear)
+    Maximize, // enter full screen
+    Minimize, // leave full screen
+    Recent,   // continue reading (history)
+    SaveCopy, // save to a new file
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -52,13 +64,15 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 33] = [
+    const ALL: [Icon; 45] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
         Icon::Redo, Icon::FitWidth, Icon::FitPage, Icon::ChevronUp, Icon::Close, Icon::Copy,
         Icon::Success, Icon::Info, Icon::Warning, Icon::Error, Icon::File, Icon::Trash,
-        Icon::Back,
+        Icon::Back, Icon::Rename, Icon::Export, Icon::Import, Icon::ZoomIn, Icon::ZoomOut,
+        Icon::Language, Icon::Palette, Icon::SaveCopy, Icon::Settings,
+        Icon::Maximize, Icon::Minimize, Icon::Recent,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -96,6 +110,18 @@ impl Icon {
             Icon::File => lucide!("file-text"),
             Icon::Trash => lucide!("trash"),
             Icon::Back => lucide!("chevron-left"),
+            Icon::Rename => lucide!("pencil"),
+            Icon::Export => lucide!("download"),
+            Icon::Import => lucide!("upload"),
+            Icon::ZoomIn => lucide!("zoom-in"),
+            Icon::ZoomOut => lucide!("zoom-out"),
+            Icon::Language => lucide!("languages"),
+            Icon::Palette => lucide!("palette"),
+            Icon::Settings => lucide!("settings"),
+            Icon::Maximize => lucide!("expand"),
+            Icon::Minimize => lucide!("shrink"),
+            Icon::Recent => lucide!("history"),
+            Icon::SaveCopy => lucide!("file-down"),
         }
     }
 }

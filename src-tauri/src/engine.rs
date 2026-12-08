@@ -10,6 +10,11 @@
 //! Covers are additionally cached to disk as PNGs keyed by path + mtime + size,
 //! so a library opens instantly on every launch after the first.
 
+use crate::i18n::tr;
+use crate::trf;
+
+/// Why saving into a signed PDF is refused (the app checks for this one).
+pub const SIGNED: &str = "This PDF is signed. Saving into it would break the signature, so save a copy.";
 use crate::pdf::{normalize_query, CharBox, Doc, Engine, OutlineItem};
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
@@ -177,6 +182,7 @@ pub enum Res {
         path: String,
         page: u32,
         chars: Vec<CharBox>,
+        links: Vec<crate::pdf::LinkBox>,
     },
     Cover {
         id: String,
@@ -402,11 +408,11 @@ fn handle(
             let result = ensure_open(engine, open, &path)
                 .and_then(|d| {
                     if in_place && d.is_signed() {
-                        Err("This PDF is digitally signed, and saving into it would break the signature. Use “Save a copy…” instead.".to_string())
+                        Err(tr(SIGNED).to_string())
                     } else {
                         // pdfium's own errors are opaque codes; say what failed.
                         d.save_with_highlights(&highlights)
-                            .map_err(|e| format!("The PDF could not be written ({e})"))
+                            .map_err(|e| trf!("Couldn't write the PDF ({e})", e = e))
                     }
                 })
                 .and_then(|bytes| write_atomically(&dest, &bytes));
@@ -440,7 +446,8 @@ fn handle(
         Req::Chars { path, page } => {
             if let Some(d) = current(open, &path) {
                 let chars = d.char_boxes(page);
-                let _ = tx.send(Res::Chars { path, page, chars });
+                let links = d.links(page);
+                let _ = tx.send(Res::Chars { path, page, chars, links });
                 ctx.request_repaint();
             }
         }
@@ -479,7 +486,7 @@ fn current<'a>(open: &'a Option<(String, Doc)>, path: &str) -> Option<&'a Doc> {
 /// never leave a truncated PDF behind.
 fn write_atomically(dest: &str, bytes: &[u8]) -> Result<(), String> {
     let dest = std::path::Path::new(dest);
-    let name = dest.file_name().ok_or("That is not a valid file name.")?.to_string_lossy();
+    let name = dest.file_name().ok_or(tr("That file name won't work."))?.to_string_lossy();
     let tmp = dest.with_file_name(format!(".{name}.folio-tmp"));
     std::fs::write(&tmp, bytes).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -499,11 +506,11 @@ fn write_atomically(dest: &str, bytes: &[u8]) -> Result<(), String> {
 fn io_message(e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
     match e.kind() {
-        PermissionDenied => "Folio doesn't have permission to write there".to_string(),
-        ReadOnlyFilesystem => "That location is read-only".to_string(),
-        StorageFull => "The disk is full".to_string(),
-        NotFound => "The folder no longer exists".to_string(),
-        _ => format!("The file could not be written ({e})"),
+        PermissionDenied => tr("Folio can't write there").to_string(),
+        ReadOnlyFilesystem => tr("That place is read-only").to_string(),
+        StorageFull => tr("The disk is full").to_string(),
+        NotFound => tr("That folder is gone").to_string(),
+        _ => trf!("Couldn't write the file ({e})", e = e),
     }
 }
 

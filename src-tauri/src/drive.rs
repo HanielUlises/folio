@@ -23,9 +23,17 @@ const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=user";
 // ── Paths ────────────────────────────────────────────────────────────────────
 
 fn data_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("com.folio.pdf")
+    crate::paths::data_dir()
 }
-fn creds_path() -> PathBuf { data_dir().join("drive-credentials.json") }
+/// Where to put `drive-credentials.json`. On a phone the app's own folder
+/// can't be reached, so there it goes in Downloads.
+fn creds_path() -> PathBuf {
+    if cfg!(target_os = "android") {
+        crate::platform::storage_root().join("Download").join("drive-credentials.json")
+    } else {
+        data_dir().join("drive-credentials.json")
+    }
+}
 fn tokens_path() -> PathBuf { data_dir().join("drive-tokens.json") }
 fn recents_path() -> PathBuf { data_dir().join("drive-recents.json") }
 /// Where downloaded Drive PDFs are cached for offline reading.
@@ -52,7 +60,16 @@ impl Credentials {
         ) {
             return Some(Self { client_id: id, client_secret: secret });
         }
-        serde_json::from_str(&std::fs::read_to_string(creds_path()).ok()?).ok()
+        if let Some(c) = std::fs::read_to_string(creds_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            return Some(c);
+        }
+        // A build can carry its own OAuth client (Google treats an installed
+        // app's client secret as not confidential): set both variables when
+        // building.
+        match (option_env!("FOLIO_GOOGLE_CLIENT_ID"), option_env!("FOLIO_GOOGLE_CLIENT_SECRET")) {
+            (Some(id), Some(secret)) if !id.is_empty() => Some(Self { client_id: id.into(), client_secret: secret.into() }),
+            _ => None,
+        }
     }
 }
 
@@ -492,14 +509,7 @@ fn get_auth(url: &str, token: &str) -> Result<String, String> {
 }
 
 fn open_browser(url: &str) {
-    // On Windows, `explorer.exe <url>` launches the default browser with the URL
-    // intact. `cmd /C start` would split the OAuth URL on its many `&` chars.
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    crate::platform::open_url(url);
 }
 
 /// Block until the browser hits the loopback redirect, then return the `code`.

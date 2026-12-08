@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2021"
 description = "Folio — a fast, native PDF reader and organiser (pure Rust, egui)"
 default-run = "folio"
@@ -51,6 +51,7 @@ getrandom = { version = "0.2", optional = true }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 # Native file dialogs (Android uses Folio's own file browser instead).
 rfd = "0.15"
+sys-locale = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "=0.31", default-features = false, features = ["wayland", "x11"] }
@@ -74,6 +75,7 @@ ndk-context = "0.1"
 [features]
 # Networked Google Drive support. Off by default so the standard build stays
 # fully offline with no TLS/HTTP dependencies.
+default = ["drive"]
 drive = ["dep:ureq", "dep:sha2", "dep:base64", "dep:getrandom"]
 
 [profile.release]
