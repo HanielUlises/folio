@@ -20,6 +20,86 @@ const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const ABOUT_URL: &str = "https://www.googleapis.com/drive/v3/about?fields=user";
 
+// ── Problems ─────────────────────────────────────────────────────────────────
+
+/// Why a Drive action failed, in terms the person can act on. The raw error
+/// (HTTP status, response body, socket error) goes to stderr for debugging and
+/// never onto the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Problem {
+    NotSetUp,
+    Offline,
+    SignInTimedOut,
+    SignInCancelled,
+    SignInFailed,
+    SessionExpired,
+    NoAccess,
+    NotFound,
+    Busy,
+    GoogleDown,
+    SaveFailed,
+    Unexpected,
+}
+
+impl Problem {
+    /// One short line for the screen.
+    pub fn message(self) -> &'static str {
+        use crate::i18n::tr;
+        match self {
+            Problem::NotSetUp => tr("Drive isn't set up on this device."),
+            Problem::Offline => tr("No internet connection."),
+            Problem::SignInTimedOut => tr("Sign-in took too long. Try again."),
+            Problem::SignInCancelled => tr("Sign-in was cancelled."),
+            Problem::SignInFailed => tr("Couldn't sign in. Try again."),
+            Problem::SessionExpired => tr("Your session expired. Connect again."),
+            Problem::NoAccess => tr("Google didn't allow access to Drive."),
+            Problem::NotFound => tr("That file is no longer in your Drive."),
+            Problem::Busy => tr("Drive is busy. Try again in a minute."),
+            Problem::GoogleDown => tr("Drive isn't responding. Try again later."),
+            Problem::SaveFailed => tr("Couldn't save the file there."),
+            Problem::Unexpected => tr("Something went wrong with Drive. Try again."),
+        }
+    }
+}
+
+/// Note the technical detail for whoever runs Folio from a terminal.
+fn log(what: &str, detail: impl std::fmt::Display) {
+    eprintln!("folio: drive: {what}: {detail}");
+}
+
+/// A failed request, sorted into what it means for the person.
+fn http_problem(e: ureq::Error) -> Problem {
+    match e {
+        ureq::Error::Status(code, r) => {
+            let body = r.into_string().unwrap_or_default();
+            log(&format!("HTTP {code}"), body.chars().take(300).collect::<String>());
+            match code {
+                400 if body.contains("invalid_grant") => Problem::SessionExpired,
+                401 => Problem::SessionExpired,
+                403 if body.contains("ateLimitExceeded") => Problem::Busy,
+                403 => Problem::NoAccess,
+                404 => Problem::NotFound,
+                429 => Problem::Busy,
+                500..=599 => Problem::GoogleDown,
+                _ => Problem::Unexpected,
+            }
+        }
+        ureq::Error::Transport(t) => {
+            log("network", &t);
+            match t.kind() {
+                ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io => Problem::Offline,
+                _ => Problem::Unexpected,
+            }
+        }
+    }
+}
+
+/// A response that didn't look the way Google documents it.
+fn bad_reply(e: impl std::fmt::Display) -> Problem {
+    log("unexpected reply", e);
+    Problem::Unexpected
+}
+
 // ── Paths ────────────────────────────────────────────────────────────────────
 
 fn data_dir() -> PathBuf {
@@ -60,8 +140,13 @@ impl Credentials {
         ) {
             return Some(Self { client_id: id, client_secret: secret });
         }
-        if let Some(c) = std::fs::read_to_string(creds_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) {
-            return Some(c);
+        if let Some(v) = std::fs::read_to_string(creds_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+            // Folio's own {"client_id", "client_secret"}, or the file Google's
+            // console downloads, which wraps them in "installed".
+            let inner = if v.get("installed").is_some() { &v["installed"] } else { &v };
+            if let Ok(c) = serde_json::from_value::<Self>(inner.clone()) {
+                return Some(c);
+            }
         }
         // A build can carry its own OAuth client (Google treats an installed
         // app's client secret as not confidential): set both variables when
@@ -103,40 +188,52 @@ impl Tokens {
 
 // ── OAuth flow ───────────────────────────────────────────────────────────────
 
-/// Run the full interactive consent flow and return freshly minted tokens.
-/// Opens the system browser and waits for the loopback redirect.
-pub fn connect(creds: &Credentials) -> Result<Tokens, String> {
+/// A sign-in waiting for the browser to come back with a code.
+pub struct Pending {
+    listener: TcpListener,
+    verifier: String,
+    redirect: String,
+    /// The Google consent page to open (or copy) in a browser.
+    pub url: String,
+}
+
+/// Prepare the consent flow: a loopback listener and the URL to open.
+pub fn begin(creds: &Credentials) -> Result<Pending, Problem> {
     // PKCE verifier/challenge.
     let mut raw = [0u8; 48];
-    getrandom::getrandom(&mut raw).map_err(|e| e.to_string())?;
+    getrandom::getrandom(&mut raw).map_err(bad_reply)?;
     let verifier = b64url(&raw);
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
 
     // Loopback listener on an ephemeral port.
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(bad_reply)?;
+    let port = listener.local_addr().map_err(bad_reply)?.port();
     let redirect = format!("http://127.0.0.1:{port}");
 
-    let auth = format!(
+    let url = format!(
         "{AUTH_URL}?client_id={}&redirect_uri={}&response_type=code&scope={}\
          &code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=select_account%20consent",
         enc(&creds.client_id), enc(&redirect), enc(SCOPE), challenge,
     );
-    open_browser(&auth);
+    Ok(Pending { listener, verifier, redirect, url })
+}
 
-    let code = wait_for_code(&listener)?;
+/// Wait for the browser's redirect and trade the code for tokens.
+fn finish(creds: &Credentials, p: Pending) -> Result<Tokens, Problem> {
+    let code = wait_for_code(&p.listener)?;
 
     let body = post_form(TOKEN_URL, &[
         ("client_id", &creds.client_id),
         ("client_secret", &creds.client_secret),
         ("code", &code),
-        ("code_verifier", &verifier),
+        ("code_verifier", &p.verifier),
         ("grant_type", "authorization_code"),
-        ("redirect_uri", &redirect),
-    ])?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        ("redirect_uri", &p.redirect),
+    ])
+    .map_err(|e| if e == Problem::SessionExpired { Problem::SignInFailed } else { e })?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(bad_reply)?;
     let tokens = Tokens {
-        access_token: v["access_token"].as_str().ok_or("no access_token in response")?.to_string(),
+        access_token: v["access_token"].as_str().ok_or_else(|| bad_reply("no access_token"))?.to_string(),
         refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(),
         expiry: now() + v["expires_in"].as_u64().unwrap_or(3600),
         email: String::new(),
@@ -146,16 +243,16 @@ pub fn connect(creds: &Credentials) -> Result<Tokens, String> {
 }
 
 /// Exchange a refresh token for a new access token.
-pub fn refresh(creds: &Credentials, refresh_token: &str) -> Result<Tokens, String> {
+pub fn refresh(creds: &Credentials, refresh_token: &str) -> Result<Tokens, Problem> {
     let body = post_form(TOKEN_URL, &[
         ("client_id", &creds.client_id),
         ("client_secret", &creds.client_secret),
         ("refresh_token", refresh_token),
         ("grant_type", "refresh_token"),
     ])?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(bad_reply)?;
     let tokens = Tokens {
-        access_token: v["access_token"].as_str().ok_or("no access_token in refresh")?.to_string(),
+        access_token: v["access_token"].as_str().ok_or_else(|| bad_reply("no access_token in refresh"))?.to_string(),
         refresh_token: refresh_token.to_string(),
         expiry: now() + v["expires_in"].as_u64().unwrap_or(3600),
         // Preserve the cached account name across token refreshes.
@@ -166,22 +263,22 @@ pub fn refresh(creds: &Credentials, refresh_token: &str) -> Result<Tokens, Strin
 }
 
 /// Ensure a usable access token, refreshing if the current one has expired.
-fn ensure(creds: &Credentials, tokens: &Tokens) -> Result<Tokens, String> {
+fn ensure(creds: &Credentials, tokens: &Tokens) -> Result<Tokens, Problem> {
     if tokens.fresh() {
         Ok(tokens.clone())
     } else if !tokens.refresh_token.is_empty() {
         refresh(creds, &tokens.refresh_token)
     } else {
-        Err("session expired; reconnect".into())
+        Err(Problem::SessionExpired)
     }
 }
 
 // ── Drive v3 client ──────────────────────────────────────────────────────────
 
 /// The signed-in account's email address (confirms the connection).
-pub fn account_email(access_token: &str) -> Result<String, String> {
+pub fn account_email(access_token: &str) -> Result<String, Problem> {
     let body = get_auth(ABOUT_URL, access_token)?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(bad_reply)?;
     Ok(v["user"]["emailAddress"].as_str().unwrap_or("unknown").to_string())
 }
 
@@ -196,12 +293,12 @@ pub struct DriveFile {
 }
 
 /// List the user's PDF files (most-recently-modified first).
-pub fn list_pdfs(access_token: &str) -> Result<Vec<DriveFile>, String> {
+pub fn list_pdfs(access_token: &str) -> Result<Vec<DriveFile>, Problem> {
     let url = "https://www.googleapis.com/drive/v3/files\
         ?q=mimeType%3D%27application%2Fpdf%27%20and%20trashed%3Dfalse\
         &fields=files(id,name,size,modifiedTime)&pageSize=200&orderBy=modifiedTime%20desc";
     let body = get_auth(url, access_token)?;
-    let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&body).map_err(bad_reply)?;
     let files = v["files"].as_array().map(|a| {
         a.iter().map(|f| DriveFile {
             id: f["id"].as_str().unwrap_or_default().to_string(),
@@ -214,20 +311,21 @@ pub fn list_pdfs(access_token: &str) -> Result<Vec<DriveFile>, String> {
 }
 
 /// Download a file's bytes to `dest`, creating parent directories as needed.
-pub fn download(access_token: &str, id: &str, dest: &Path) -> Result<(), String> {
+pub fn download(access_token: &str, id: &str, dest: &Path) -> Result<(), Problem> {
     let url = format!("https://www.googleapis.com/drive/v3/files/{id}?alt=media");
-    match ureq::get(&url).set("Authorization", &format!("Bearer {access_token}")).call() {
-        Ok(r) => {
-            let mut buf = Vec::new();
-            r.into_reader().read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            if let Some(p) = dest.parent() {
-                let _ = std::fs::create_dir_all(p);
-            }
-            std::fs::write(dest, buf).map_err(|e| e.to_string())
-        }
-        Err(ureq::Error::Status(c, r)) => Err(format!("HTTP {c}: {}", r.into_string().unwrap_or_default())),
-        Err(e) => Err(e.to_string()),
+    let r = ureq::get(&url).set("Authorization", &format!("Bearer {access_token}")).call().map_err(http_problem)?;
+    let mut buf = Vec::new();
+    r.into_reader().read_to_end(&mut buf).map_err(|e| {
+        log("download cut off", e);
+        Problem::Offline
+    })?;
+    if let Some(p) = dest.parent() {
+        let _ = std::fs::create_dir_all(p);
     }
+    std::fs::write(dest, buf).map_err(|e| {
+        log("cache write", e);
+        Problem::SaveFailed
+    })
 }
 
 // ── UI-facing async state ────────────────────────────────────────────────────
@@ -236,14 +334,15 @@ pub enum Status {
     Disconnected,
     Connecting,
     Connected(String), // account email
-    Error(String),
+    Error(Problem),
 }
 
 /// Result of a background job the UI is waiting on.
 enum Job {
     Connected(Tokens, String),
+    ConnectFailed(Problem),
     Listed(Vec<DriveFile>),
-    Failed(String),
+    ListFailed(Problem),
 }
 
 pub struct DriveState {
@@ -254,7 +353,7 @@ pub struct DriveState {
     /// Silent background refresh of the signed-in account name; never flips the
     /// connection to an error state if it fails.
     account_rx: Option<Receiver<(Tokens, String)>>,
-    download_rx: Option<Receiver<Result<(DriveFile, PathBuf), String>>>,
+    download_rx: Option<Receiver<Result<(DriveFile, PathBuf), Problem>>>,
     /// Filename currently downloading (drives the loading overlay).
     pub downloading: Option<String>,
     /// A finished download the UI should now open in the reader.
@@ -263,6 +362,14 @@ pub struct DriveState {
     /// Recently opened Drive documents, most-recent first (quick access).
     pub recents: Vec<DriveFile>,
     pub browsing: bool,
+    /// Why the document list couldn't be loaded (shown in the picker).
+    pub list_problem: Option<Problem>,
+    /// A failure the UI should show once as a notification.
+    pub notice: Option<Problem>,
+    /// The consent page of a sign-in in progress, so it can be copied.
+    pub sign_in_url: Option<String>,
+    /// A sign-in just finished: the UI comes forward and shows the files.
+    pub just_connected: bool,
 }
 
 impl DriveState {
@@ -270,7 +377,7 @@ impl DriveState {
         let creds = Credentials::load();
         let tokens = Tokens::load();
         let status = match (&creds, &tokens) {
-            (None, _) => Status::Error("no drive-credentials.json".into()),
+            (None, _) => Status::Error(Problem::NotSetUp),
             (Some(_), Some(t)) if !t.email.is_empty() => Status::Connected(t.email.clone()),
             (Some(_), Some(_)) => Status::Connected("Google Drive".into()),
             (Some(_), None) => Status::Disconnected,
@@ -291,6 +398,10 @@ impl DriveState {
             files: Vec::new(),
             recents,
             browsing: false,
+            list_problem: None,
+            notice: None,
+            sign_in_url: None,
+            just_connected: false,
         };
         // Confirm the real account name in the background when we have a session.
         if s.creds.is_some() && s.tokens.is_some() {
@@ -328,19 +439,30 @@ impl DriveState {
         });
     }
 
-    /// Start the interactive connect flow on a background thread.
-    pub fn connect(&mut self) {
+    /// Start the sign-in: `open` gets the consent page's address (to open it
+    /// in a browser, or copy it), then a background thread waits for Google
+    /// to send the browser back.
+    pub fn connect(&mut self, open: impl FnOnce(&str)) {
         let Some(creds) = self.creds.clone() else {
-            self.status = Status::Error("no credentials configured".into());
+            self.status = Status::Error(Problem::NotSetUp);
             return;
         };
+        let pending = match begin(&creds) {
+            Ok(p) => p,
+            Err(e) => {
+                self.status = Status::Error(e);
+                return;
+            }
+        };
+        open(&pending.url);
+        self.sign_in_url = Some(pending.url.clone());
         self.status = Status::Connecting;
         let (tx, rx) = std::sync::mpsc::channel();
         self.rx = Some(rx);
         std::thread::spawn(move || {
-            let job = match connect(&creds).and_then(|t| account_email(&t.access_token).map(|e| (t, e))) {
+            let job = match finish(&creds, pending).and_then(|t| account_email(&t.access_token).map(|e| (t, e))) {
                 Ok((t, email)) => Job::Connected(t, email),
-                Err(e) => Job::Failed(e),
+                Err(e) => Job::ConnectFailed(e),
             };
             let _ = tx.send(job);
         });
@@ -349,16 +471,17 @@ impl DriveState {
     /// Fetch the user's PDFs on a background thread.
     pub fn browse(&mut self) {
         let (Some(creds), Some(tokens)) = (self.creds.clone(), self.tokens.clone()) else {
-            self.status = Status::Error("connect first".into());
+            self.status = Status::Error(Problem::SessionExpired);
             return;
         };
         self.browsing = true;
+        self.list_problem = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let job = match ensure(&creds, &tokens).and_then(|t| list_pdfs(&t.access_token)) {
                 Ok(files) => Job::Listed(files),
-                Err(e) => Job::Failed(e),
+                Err(e) => Job::ListFailed(e),
             };
             let _ = tx.send(job);
         });
@@ -369,6 +492,7 @@ impl DriveState {
     pub fn cancel(&mut self) {
         self.rx = None;
         self.browsing = false;
+        self.sign_in_url = None;
         self.status = match &self.tokens {
             Some(t) if !t.email.is_empty() => Status::Connected(t.email.clone()),
             Some(_) => Status::Connected("Google Drive".into()),
@@ -385,6 +509,8 @@ impl DriveState {
         self.rx = None;
         self.account_rx = None;
         self.browsing = false;
+        self.sign_in_url = None;
+        self.list_problem = None;
         self.status = Status::Disconnected;
     }
 
@@ -405,7 +531,7 @@ impl DriveState {
     /// overlay). When done, [`poll`] sets `just_downloaded` for the UI to open.
     pub fn start_download(&mut self, file: DriveFile) {
         let (Some(creds), Some(tokens)) = (self.creds.clone(), self.tokens.clone()) else {
-            self.status = Status::Error("connect first".into());
+            self.status = Status::Error(Problem::SessionExpired);
             return;
         };
         self.downloading = Some(file.name.clone());
@@ -426,10 +552,10 @@ impl DriveState {
     }
 
     /// Download a chosen file to the cache and return its local path.
-    pub fn fetch_to_cache(&self, file: &DriveFile) -> Result<PathBuf, String> {
+    pub fn fetch_to_cache(&self, file: &DriveFile) -> Result<PathBuf, Problem> {
         let (creds, tokens) = (
-            self.creds.as_ref().ok_or("no credentials")?,
-            self.tokens.as_ref().ok_or("not connected")?,
+            self.creds.as_ref().ok_or(Problem::NotSetUp)?,
+            self.tokens.as_ref().ok_or(Problem::SessionExpired)?,
         );
         let tok = ensure(creds, tokens)?;
         let dest = cache_dir().join(format!("{}.pdf", file.id));
@@ -437,6 +563,18 @@ impl DriveState {
             download(&tok.access_token, &file.id, &dest)?;
         }
         Ok(dest)
+    }
+
+    /// Record a failure while signed in. An expired session signs out (the
+    /// next connect starts fresh); anything else keeps the connection.
+    pub fn fail(&mut self, e: Problem) {
+        if e == Problem::SessionExpired {
+            let _ = std::fs::remove_file(tokens_path());
+            self.tokens = None;
+            self.files.clear();
+            self.status = Status::Error(e);
+        }
+        self.list_problem = Some(e);
     }
 
     /// Poll for completed background work; call once per frame.
@@ -449,10 +587,16 @@ impl DriveState {
                         t.email = email.clone();
                         t.save();
                         self.tokens = Some(t);
+                        self.sign_in_url = None;
                         self.status = Status::Connected(email);
+                        self.just_connected = true;
+                    }
+                    Job::ConnectFailed(e) => {
+                        self.sign_in_url = None;
+                        self.status = Status::Error(e);
                     }
                     Job::Listed(files) => self.files = files,
-                    Job::Failed(e) => self.status = Status::Error(e),
+                    Job::ListFailed(e) => self.fail(e),
                 }
             }
         }
@@ -463,7 +607,10 @@ impl DriveState {
                 self.downloading = None;
                 match res {
                     Ok(done) => self.just_downloaded = Some(done),
-                    Err(e) => self.status = Status::Error(e),
+                    Err(e) => {
+                        self.notice = Some(e);
+                        self.fail(e);
+                    }
                 }
             }
         }
@@ -493,29 +640,25 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<String, String> {
-    match ureq::post(url).send_form(fields) {
-        Ok(r) => r.into_string().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(c, r)) => Err(format!("HTTP {c}: {}", r.into_string().unwrap_or_default())),
-        Err(e) => Err(e.to_string()),
-    }
+fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<String, Problem> {
+    let r = ureq::post(url).send_form(fields).map_err(http_problem)?;
+    r.into_string().map_err(|e| {
+        log("reply cut off", e);
+        Problem::Offline
+    })
 }
-fn get_auth(url: &str, token: &str) -> Result<String, String> {
-    match ureq::get(url).set("Authorization", &format!("Bearer {token}")).call() {
-        Ok(r) => r.into_string().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(c, r)) => Err(format!("HTTP {c}: {}", r.into_string().unwrap_or_default())),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn open_browser(url: &str) {
-    crate::platform::open_url(url);
+fn get_auth(url: &str, token: &str) -> Result<String, Problem> {
+    let r = ureq::get(url).set("Authorization", &format!("Bearer {token}")).call().map_err(http_problem)?;
+    r.into_string().map_err(|e| {
+        log("reply cut off", e);
+        Problem::Offline
+    })
 }
 
 /// Block until the browser hits the loopback redirect, then return the `code`.
 /// Times out so a consent that is abandoned (blocked app, closed tab) never
 /// leaves the connect flow — and the UI control — stuck forever.
-fn wait_for_code(listener: &TcpListener) -> Result<String, String> {
+fn wait_for_code(listener: &TcpListener) -> Result<String, Problem> {
     listener.set_nonblocking(true).ok();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut stream = loop {
@@ -523,16 +666,16 @@ fn wait_for_code(listener: &TcpListener) -> Result<String, String> {
             Ok((s, _)) => break s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() > deadline {
-                    return Err("timed out waiting for Google authorization".into());
+                    return Err(Problem::SignInTimedOut);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(bad_reply(e)),
         }
     };
     stream.set_nonblocking(false).ok();
     let mut buf = [0u8; 8192];
-    let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+    let n = stream.read(&mut buf).map_err(bad_reply)?;
     let req = String::from_utf8_lossy(&buf[..n]);
     let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
     let query = path.splitn(2, '?').nth(1).unwrap_or("");
@@ -548,21 +691,36 @@ fn wait_for_code(listener: &TcpListener) -> Result<String, String> {
     }
 
     let ok = code.is_some();
-    let msg = if ok {
-        "Folio is now connected to Google Drive. You can close this tab."
+    let (title, line) = if ok {
+        ("Connected to Google Drive", "You can go back to Folio.")
     } else {
-        "Authorization failed. You can close this tab and try again."
+        ("Not connected", "Go back to Folio to try again.")
+    };
+    // On a phone, a button that switches back to the app.
+    let back = if cfg!(target_os = "android") {
+        "<p><a href='intent:#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;package=com.folio.pdf;end' \
+         style='display:inline-block;margin-top:1.5em;padding:.8em 2em;border-radius:10px;background:#d8a53a;color:#111;text-decoration:none;font-weight:600'>Back to Folio</a></p>"
+    } else {
+        ""
     };
     let html = format!(
-        "<html><body style='font-family:sans-serif;text-align:center;margin-top:4em'>\
-         <h2>{msg}</h2></body></html>"
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>\
+         <title>Folio</title></head><body style='font-family:system-ui,sans-serif;text-align:center;margin:5em 1.5em;color:#222'>\
+         <h2 style='font-weight:600'>{title}</h2><p style='color:#666'>{line}</p>{back}</body></html>"
     );
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
         html.len()
     );
-    code.ok_or_else(|| err.unwrap_or_else(|| "no authorization code returned".into()))
+    code.ok_or_else(|| match err.as_deref() {
+        Some("access_denied") => Problem::SignInCancelled,
+        Some(e) => {
+            log("sign-in refused", e);
+            Problem::SignInFailed
+        }
+        None => Problem::SignInFailed,
+    })
 }
 
 /// Percent-encode for query components (RFC 3986 unreserved set kept literal).

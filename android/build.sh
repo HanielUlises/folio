@@ -1,7 +1,7 @@
 #!/bin/sh
-# Build the Folio APK. Needs: Android SDK + NDK (ANDROID_HOME, default
-# ~/Android/Sdk), `cargo install cargo-apk`, and the Rust targets
-# aarch64-linux-android and x86_64-linux-android.
+# Build the Folio APK. Needs: Android SDK (platform, build-tools, NDK) at
+# ANDROID_HOME (default ~/Android/Sdk), a JDK, `cargo install cargo-apk`, and
+# the Rust targets aarch64-linux-android and x86_64-linux-android.
 #   ./build.sh            release APK for phones and emulators
 #   ./build.sh --debug    debug APK
 set -e
@@ -16,8 +16,26 @@ if [ -f keys/keystore.env ]; then
 fi
 if [ "$1" = "--debug" ]; then
     cargo apk build --lib
-    ls -la target/debug/apk/folio.apk
+    APK=target/debug/apk/folio.apk
+    KS="$HOME/.android/debug.keystore"
+    KS_PASS=android
 else
     cargo apk build --lib --release
-    ls -la target/release/apk/folio.apk
+    APK=target/release/apk/folio.apk
+    KS="$CARGO_APK_RELEASE_KEYSTORE"
+    KS_PASS="$CARGO_APK_RELEASE_KEYSTORE_PASSWORD"
 fi
+
+# cargo-apk can't compile Java, so add Folio's one class (java/) here: build
+# it, put classes.dex in the APK, then align and sign it again.
+BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+JAR="$(ls -d "$ANDROID_HOME"/platforms/android-* | sort -V | tail -1)/android.jar"
+OUT=target/java
+rm -rf "$OUT" && mkdir -p "$OUT/classes"
+javac --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/folio/pdf/*.java
+"$BT/d8" --release --min-api 30 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
+cp "$APK" "$OUT/unsigned.apk"
+(cd "$OUT" && zip -q -j unsigned.apk classes.dex)
+"$BT/zipalign" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+KS_PASS="$KS_PASS" "$BT/apksigner" sign --ks "$KS" --ks-pass env:KS_PASS --out "$APK" "$OUT/aligned.apk"
+ls -la "$APK"

@@ -51,3 +51,5 @@ src-tauri/pdfium/pdfium.dll
 .cache/
 # Local assistant settings
 .claude/
+# Google OAuth client for Drive (baked into builds by build.rs)
+src-tauri/drive-credentials.json

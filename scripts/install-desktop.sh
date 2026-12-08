@@ -43,10 +43,11 @@ Version=1.0
 Name=Folio
 GenericName=PDF Reader
 Comment=PDF reader and library manager
-Exec=$BIN
+Exec="$BIN" %f
 Icon=folio
 Terminal=false
 Categories=Office;Viewer;
+MimeType=application/pdf;
 StartupWMClass=folio
 Keywords=PDF;reader;library;documents;
 EOF

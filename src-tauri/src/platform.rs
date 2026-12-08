@@ -151,7 +151,8 @@ mod android {
     }
 
     /// The document another app asked Folio to open ("Open with"), copied into
-    /// the cache when it is only reachable through a content:// address.
+    /// the cache when it is only reachable through a content:// address. Each
+    /// request is handed out once: the intent is cleared after reading it.
     pub fn take_view_intent() -> Option<PathBuf> {
         with_env(|env, act| {
             let intent = env.call_method(act, "getIntent", "()Landroid/content/Intent;", &[])?.l()?;
@@ -162,14 +163,27 @@ mod android {
             if uri.is_null() {
                 return Ok(None);
             }
+            // Read once. FolioActivity (android/java) puts the next "Open
+            // with" here when Folio is already running.
+            let empty = env.new_object("android/content/Intent", "()V", &[])?;
+            env.call_method(act, "setIntent", "(Landroid/content/Intent;)V", &[JValue::Object(&empty)])?;
             let scheme = env.call_method(&uri, "getScheme", "()Ljava/lang/String;", &[])?.l()?;
             let scheme = string(env, scheme)?;
             if scheme == "file" {
                 let p = env.call_method(&uri, "getPath", "()Ljava/lang/String;", &[])?.l()?;
                 return Ok(Some(PathBuf::from(string(env, p)?)));
             }
-            let seg = env.call_method(&uri, "getLastPathSegment", "()Ljava/lang/String;", &[])?.l()?;
-            let mut name: String = string(env, seg)?
+            let resolver = env.call_method(act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
+            // The name the other app shows ("Notes.pdf"), not the address's
+            // last part (often a number).
+            let shown = display_name(env, &resolver, &uri).unwrap_or_default();
+            let seg = if shown.is_empty() {
+                let seg = env.call_method(&uri, "getLastPathSegment", "()Ljava/lang/String;", &[])?.l()?;
+                string(env, seg)?
+            } else {
+                shown
+            };
+            let mut name: String = seg
                 .rsplit(['/', ':'])
                 .next()
                 .unwrap_or("")
@@ -182,7 +196,6 @@ mod android {
             if !name.to_ascii_lowercase().ends_with(".pdf") {
                 name.push_str(".pdf");
             }
-            let resolver = env.call_method(act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])?.l()?;
             let input = env
                 .call_method(&resolver, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", &[JValue::Object(&uri)])?
                 .l()?;
@@ -205,6 +218,33 @@ mod android {
             Ok(std::fs::write(&path, bytes).ok().map(|_| path))
         })
         .flatten()
+    }
+
+    /// A content:// document's display name, from its provider.
+    fn display_name(env: &mut JNIEnv, resolver: &JObject, uri: &JObject) -> jni::errors::Result<String> {
+        let null = JObject::null();
+        let cursor = env
+            .call_method(
+                resolver,
+                "query",
+                "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+                &[JValue::Object(uri), JValue::Object(&null), JValue::Object(&null), JValue::Object(&null), JValue::Object(&null)],
+            )?
+            .l()?;
+        if cursor.is_null() {
+            return Ok(String::new());
+        }
+        let mut name = String::new();
+        if env.call_method(&cursor, "moveToFirst", "()Z", &[])?.z()? {
+            let col = env.new_string("_display_name")?;
+            let i = env.call_method(&cursor, "getColumnIndex", "(Ljava/lang/String;)I", &[JValue::Object(&col)])?.i()?;
+            if i >= 0 {
+                let s = env.call_method(&cursor, "getString", "(I)Ljava/lang/String;", &[JValue::Int(i)])?.l()?;
+                name = string(env, s)?;
+            }
+        }
+        env.call_method(&cursor, "close", "()V", &[])?;
+        Ok(name)
     }
 }
 
@@ -303,6 +343,140 @@ pub fn open_url(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+/// A profile of an installed Chromium-family browser (Chrome, Brave, Edge…),
+/// so a link can open in the one the person is signed into.
+#[cfg(feature = "drive")]
+#[derive(Clone, Debug)]
+pub struct BrowserProfile {
+    /// "Chrome", "Brave", …
+    pub browser: &'static str,
+    /// The profile's own name, as the browser shows it.
+    pub name: String,
+    /// The Google account signed into it, if any.
+    pub email: String,
+    /// The profile folder, passed as `--profile-directory`.
+    dir: String,
+    /// Seconds since the epoch the profile was last in use.
+    active: f64,
+    /// How to start this browser (program and arguments before the profile).
+    launch: Vec<String>,
+}
+
+/// Profiles of the installed Chromium-family browsers, most recently used
+/// first. Empty on phones.
+#[cfg(feature = "drive")]
+pub fn browser_profiles() -> Vec<BrowserProfile> {
+    #[cfg(target_os = "android")]
+    return Vec::new();
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut out = Vec::new();
+        for (browser, data, launch) in browsers() {
+            let Ok(text) = std::fs::read_to_string(data.join("Local State")) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let Some(cache) = v["profile"]["info_cache"].as_object() else { continue };
+            for (dir, info) in cache {
+                out.push(BrowserProfile {
+                    browser,
+                    name: crate::model::one_line(info["name"].as_str().unwrap_or(dir)),
+                    email: info["user_name"].as_str().unwrap_or_default().to_string(),
+                    dir: dir.clone(),
+                    active: info["active_time"].as_f64().unwrap_or(0.0),
+                    launch: launch.clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| b.active.total_cmp(&a.active));
+        out
+    }
+}
+
+/// Installed Chromium-family browsers: name, user-data folder, launch command.
+#[cfg(feature = "drive")]
+#[cfg(not(target_os = "android"))]
+fn browsers() -> Vec<(&'static str, std::path::PathBuf, Vec<String>)> {
+    use std::path::PathBuf;
+    let mut found = Vec::new();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let on_path = |names: &[&str]| -> Option<String> {
+            let path = std::env::var_os("PATH")?;
+            names.iter().find_map(|n| std::env::split_paths(&path).map(|d| d.join(n)).find(|p| p.is_file()).map(|p| p.display().to_string()))
+        };
+        let list: [(&str, &str, &[&str]); 5] = [
+            ("Chrome", "google-chrome", &["google-chrome-stable", "google-chrome"]),
+            ("Chromium", "chromium", &["chromium", "chromium-browser"]),
+            ("Brave", "BraveSoftware/Brave-Browser", &["brave-browser", "brave"]),
+            ("Edge", "microsoft-edge", &["microsoft-edge-stable", "microsoft-edge"]),
+            ("Vivaldi", "vivaldi", &["vivaldi-stable", "vivaldi"]),
+        ];
+        for (name, cfg, exes) in list {
+            if let Some(exe) = on_path(exes) {
+                found.push((name, home.join(".config").join(cfg), vec![exe]));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let list = [
+            ("Chrome", "Google/Chrome", "Google Chrome"),
+            ("Chromium", "Chromium", "Chromium"),
+            ("Brave", "BraveSoftware/Brave-Browser", "Brave Browser"),
+            ("Edge", "Microsoft Edge", "Microsoft Edge"),
+            ("Vivaldi", "Vivaldi", "Vivaldi"),
+        ];
+        for (name, data, app) in list {
+            if PathBuf::from(format!("/Applications/{app}.app")).exists() {
+                let launch = ["open", "-na", app, "--args"].map(String::from).to_vec();
+                found.push((name, home.join("Library/Application Support").join(data), launch));
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        let local = env("LOCALAPPDATA").unwrap_or_default();
+        let roots: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(|k| env(k)).collect();
+        let list = [
+            ("Chrome", r"Google\Chrome", r"Google\Chrome\Application\chrome.exe"),
+            ("Chromium", r"Chromium", r"Chromium\Application\chrome.exe"),
+            ("Brave", r"BraveSoftware\Brave-Browser", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ("Edge", r"Microsoft\Edge", r"Microsoft\Edge\Application\msedge.exe"),
+            ("Vivaldi", r"Vivaldi", r"Vivaldi\Application\vivaldi.exe"),
+        ];
+        for (name, data, exe) in list {
+            if let Some(exe) = roots.iter().map(|r| r.join(exe)).find(|p| p.is_file()) {
+                found.push((name, local.join(data).join("User Data"), vec![exe.display().to_string()]));
+            }
+        }
+    }
+    found
+}
+
+/// Open a web address in one particular browser profile.
+#[cfg(feature = "drive")]
+pub fn open_url_in(url: &str, profile: &BrowserProfile) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let (prog, args) = profile.launch.split_first().expect("launch command");
+        let spawned = std::process::Command::new(prog)
+            .args(args)
+            .arg(format!("--profile-directory={}", profile.dir))
+            .arg(url)
+            .spawn();
+        if spawned.is_err() {
+            open_url(url);
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = profile;
+        open_url(url);
+    }
 }
 
 /// Open the system screen where the user can grant "All files access".

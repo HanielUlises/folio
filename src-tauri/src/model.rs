@@ -140,6 +140,9 @@ pub struct AppData {
     /// Delete without asking first.
     #[serde(default)]
     pub no_confirm: bool,
+    /// Phone reader: the scroll handle is turned off.
+    #[serde(default)]
+    pub no_lever: bool,
 }
 
 impl AppData {

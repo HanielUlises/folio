@@ -12,6 +12,13 @@ on:
 permissions:
   contents: write
 
+# Google Drive OAuth client, built into the app by src-tauri/build.rs so Drive
+# works without any setup. Optional: without these secrets Drive asks for a
+# drive-credentials.json instead.
+env:
+  FOLIO_GOOGLE_CLIENT_ID: ${{ secrets.FOLIO_GOOGLE_CLIENT_ID }}
+  FOLIO_GOOGLE_CLIENT_SECRET: ${{ secrets.FOLIO_GOOGLE_CLIENT_SECRET }}
+
 jobs:
   build-linux:
     runs-on: ubuntu-22.04

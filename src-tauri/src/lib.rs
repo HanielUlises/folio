@@ -7,6 +7,8 @@ mod drive;
 mod engine;
 mod icon;
 mod i18n;
+#[cfg(not(target_os = "android"))]
+mod instance;
 mod integrate;
 mod kinetic;
 mod model;
@@ -31,10 +33,15 @@ fn window_icon() -> Option<egui::IconData> {
 /// Folio") opens the file straight away.
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> eframe::Result<()> {
-    let startup_open = std::env::args_os()
-        .skip(1)
-        .map(std::path::PathBuf::from)
-        .find(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")));
+    let startup_open = instance::file_arg();
+    // Already open? Hand it the file (or just bring it forward) and stop.
+    // Screenshot runs are separate on purpose.
+    if std::env::var_os("FOLIO_SCREENSHOT").is_none() {
+        if instance::forward(startup_open.as_deref()) {
+            return Ok(());
+        }
+        instance::listen();
+    }
 
     // Register in the OS app menu on first run (best-effort, per-user).
     integrate::ensure_registered();

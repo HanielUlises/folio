@@ -4,7 +4,7 @@
 
 [package]
 name = "folio-android"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2021"
 publish = false
 
@@ -52,8 +52,12 @@ name = "android.permission.MANAGE_EXTERNAL_STORAGE"
 label = "Folio"
 icon = "@mipmap/ic_launcher"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+# The APK carries one small Java class (java/, added by build.sh).
+has_code = true
 
 [package.metadata.android.application.activity]
+# NativeActivity that keeps "Open with" intents (java/com/folio/pdf).
+name = "com.folio.pdf.FolioActivity"
 # Handle every configuration change in place. A NativeActivity that Android
 # recreates instead never comes back with winit (it waits forever for the old
 # instance to shut down), so nothing may trigger a relaunch.

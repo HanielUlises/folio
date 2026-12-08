@@ -63,10 +63,10 @@ impl Folio {
         let mut scale: Option<f32> = None;
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
-        let (mut flip_inertia, mut flip_confirm) = (false, false);
+        let (mut flip_inertia, mut flip_confirm, mut flip_lever) = (false, false, false);
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
-        let (mut drive_go, mut drive_off) = (false, false);
+        let (mut drive_go, mut drive_off, mut copied) = (false, false, false);
 
         let t = mobile::appear(ctx, "settings", 0.2);
         let frame = egui::Frame::new()
@@ -106,7 +106,7 @@ impl Folio {
                         }
                         let cur_scale = if self.data.ui_scale > 0.0 { self.data.ui_scale } else { 1.0 };
                         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
-                        if let Some(i) = choice(ui, &pal, tr("Interface size"), Some(tr("Bigger text and buttons, for large screens.")), &labels, SCALES.iter().position(|(s, _)| (s - cur_scale).abs() < 0.01)) {
+                        if let Some(i) = choice(ui, &pal, tr("Interface size"), None, &labels, SCALES.iter().position(|(s, _)| (s - cur_scale).abs() < 0.01)) {
                             scale = Some(SCALES[i].0);
                         }
                         let codes = ["", "en", "es"];
@@ -125,7 +125,9 @@ impl Folio {
                             if let Some(i) = choice(ui, &pal, tr("Scroll speed"), None, &labels, SPEEDS.iter().position(|(k, _)| *k == self.data.scroll_speed)) {
                                 speed = Some(SPEEDS[i].0);
                             }
-                            flip_inertia = toggle(ui, &pal, tr("Smooth scrolling"), Some(tr("The page keeps gliding a little after you scroll.")), !self.data.no_inertia);
+                            flip_inertia = toggle(ui, &pal, tr("Smooth scrolling"), None, !self.data.no_inertia);
+                        } else {
+                            flip_lever = toggle(ui, &pal, tr("Scroll handle"), None, !self.data.no_lever);
                         }
 
                         section(ui, &pal, tr("Library"));
@@ -149,9 +151,9 @@ impl Folio {
                             section(ui, &pal, "Google Drive");
                             let (line, connected) = match &self.drive.status {
                                 Status::Connected(who) => (trf!("Connected as {who}", who = who), true),
-                                Status::Connecting => (tr("Connecting to Drive…").to_string(), false),
+                                Status::Connecting => (tr("Finish signing in in your browser.").to_string(), false),
                                 Status::Error(_) if self.drive.needs_credentials() => (tr("Not set up on this device.").to_string(), false),
-                                Status::Error(e) => (trf!("Not connected: {e}", e = e), false),
+                                Status::Error(e) => (e.message().to_string(), false),
                                 Status::Disconnected => (tr("Not connected.").to_string(), false),
                             };
                             ui.horizontal(|ui| {
@@ -174,6 +176,14 @@ impl Folio {
                                     _ => tr("Connect"),
                                 };
                                 drive_go = button(ui, &pal, Icon::Account, label, bh).clicked();
+                                if matches!(self.drive.status, Status::Connecting) && !mobile {
+                                    if let Some(url) = &self.drive.sign_in_url {
+                                        if button(ui, &pal, Icon::Copy, tr("Copy link"), bh).on_hover_text(tr("Paste it in any browser to sign in")).clicked() {
+                                            ui.ctx().copy_text(url.clone());
+                                            copied = true;
+                                        }
+                                    }
+                                }
                                 if connected {
                                     drive_off = button(ui, &pal, Icon::Close, tr("Disconnect"), bh).clicked();
                                 }
@@ -206,6 +216,10 @@ impl Folio {
             self.data.scroll_speed = s.to_string();
             self.save();
         }
+        if flip_lever {
+            self.data.no_lever = !self.data.no_lever;
+            self.save();
+        }
         if flip_inertia {
             self.data.no_inertia = !self.data.no_inertia;
             self.save();
@@ -234,6 +248,13 @@ impl Folio {
                     self.settings_open = false;
                 }
                 self.drive_click(ctx);
+                // The profile chooser takes over from settings.
+                if self.drive_chooser.is_some() {
+                    self.settings_open = false;
+                }
+            }
+            if copied {
+                self.toast(ctx, tr("Link copied. Paste it in a browser."));
             }
         }
         if close {
@@ -297,7 +318,12 @@ fn toggle(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, on: boo
         p.rect_filled(rect.expand2(Vec2::new(6.0, 0.0)), CornerRadius::same(8), pal.card_hov.gamma_multiply(0.6));
     }
     let text = fit_text(p, label, &font, w - 60.0);
-    p.text(Pos2::new(rect.left(), rect.top() + 6.0), egui::Align2::LEFT_TOP, text, font, pal.txt);
+    // Alone, the label lines up with the check; with help, it heads the block.
+    if hint_g.is_some() {
+        p.text(Pos2::new(rect.left(), rect.top() + 6.0), egui::Align2::LEFT_TOP, text, font, pal.txt);
+    } else {
+        p.text(Pos2::new(rect.left(), rect.center().y), egui::Align2::LEFT_CENTER, text, font, pal.txt);
+    }
     if let Some(g) = hint_g {
         p.galley(Pos2::new(rect.left(), rect.top() + 30.0), g, pal.txt_dim);
     }

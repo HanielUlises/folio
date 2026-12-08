@@ -12,6 +12,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    bake_drive_client();
 
     // On Android pdfium ships inside the APK (lib/<abi>/libpdfium.so) and is
     // loaded from there by name, so nothing is embedded.
@@ -67,4 +68,54 @@ fn main() {
             println!("cargo:warning=failed to embed Windows icon: {e}");
         }
     }
+}
+
+/// Build the Google Drive OAuth client into the app, so connecting is one
+/// click on every device (a phone has nowhere handy to put a file).
+///
+/// Taken from `$FOLIO_GOOGLE_CLIENT_ID` / `$FOLIO_GOOGLE_CLIENT_SECRET` when
+/// set, else from a `drive-credentials.json` at `$FOLIO_DRIVE_CREDENTIALS`, in
+/// this folder (git-ignored), or in this computer's Folio data folder. Google
+/// treats an installed app's client secret as not confidential. Without any
+/// of these, the app looks for the file at run time instead.
+fn bake_drive_client() {
+    println!("cargo:rerun-if-env-changed=FOLIO_GOOGLE_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=FOLIO_GOOGLE_CLIENT_SECRET");
+    println!("cargo:rerun-if-env-changed=FOLIO_DRIVE_CREDENTIALS");
+    if env::var("FOLIO_GOOGLE_CLIENT_ID").is_ok_and(|v| !v.is_empty()) {
+        return; // option_env! already sees it
+    }
+    let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    let data = if cfg!(target_os = "windows") {
+        env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default()
+    } else if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"))
+    };
+    let mut candidates = Vec::new();
+    if let Some(p) = env::var_os("FOLIO_DRIVE_CREDENTIALS") {
+        candidates.push(PathBuf::from(p));
+    }
+    candidates.push(PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("drive-credentials.json"));
+    candidates.push(data.join("com.folio.pdf").join("drive-credentials.json"));
+    for path in candidates {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let Ok(text) = fs::read_to_string(&path) else { continue };
+        // Either Folio's {"client_id", "client_secret"} or the file Google's
+        // console downloads ({"installed": {...}}): the keys are found alike.
+        if let (Some(id), Some(secret)) = (json_str(&text, "client_id"), json_str(&text, "client_secret")) {
+            println!("cargo:rustc-env=FOLIO_GOOGLE_CLIENT_ID={id}");
+            println!("cargo:rustc-env=FOLIO_GOOGLE_CLIENT_SECRET={secret}");
+            return;
+        }
+    }
+}
+
+/// The string value of `"key"` in a small JSON document.
+fn json_str(text: &str, key: &str) -> Option<String> {
+    let at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string()).filter(|v| !v.is_empty())
 }

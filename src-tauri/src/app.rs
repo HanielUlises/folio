@@ -350,6 +350,10 @@ struct Reader {
     set_offset: Option<f32>,
     /// Touch: where on the scroll handle the finger grabbed it.
     lever_grab: Option<f32>,
+    /// Touch: the handle was put away by a pinch until the next touch.
+    lever_off: bool,
+    /// Touch: when a finger last came down on the page (shows the handle).
+    lever_seen: f64,
     /// Phone: the page view's top edge last frame.
     view_top: Option<f32>,
     /// The page to go back to after following a link.
@@ -397,6 +401,9 @@ pub struct Folio {
     confirm_delete_topic: Option<String>, // topic id awaiting delete confirmation
     #[cfg(feature = "drive")]
     drive: crate::drive::DriveState,
+    /// Browser profiles to pick from before signing in to Drive.
+    #[cfg(feature = "drive")]
+    drive_chooser: Option<Vec<platform::BrowserProfile>>,
     // Linux trackpad pinch-to-zoom (winit doesn't deliver pinch on X11/Wayland).
     #[cfg(target_os = "linux")]
     pinch: crate::pinch::PinchListener,
@@ -440,6 +447,8 @@ pub struct Folio {
 
 impl Folio {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_open: Option<std::path::PathBuf>) -> Self {
+        #[cfg(not(target_os = "android"))]
+        crate::instance::set_ctx(&cc.egui_ctx);
         let mut data = AppData::load();
         i18n::apply(&data.lang);
         if data.theme.is_empty() {
@@ -488,6 +497,8 @@ impl Folio {
             confirm_delete_topic: None,
             #[cfg(feature = "drive")]
             drive: crate::drive::DriveState::new(),
+            #[cfg(feature = "drive")]
+            drive_chooser: None,
             #[cfg(target_os = "linux")]
             pinch: crate::pinch::PinchListener::spawn(cc.egui_ctx.clone()),
             #[cfg(target_os = "linux")]
@@ -617,9 +628,13 @@ impl Folio {
                         });
                     });
                 });
-                if let Status::Error(e) = &self.drive.status {
+                let problem = match &self.drive.status {
+                    Status::Error(e) => Some(*e),
+                    _ => self.drive.list_problem,
+                };
+                if let Some(e) = problem {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(egui::RichText::new(e.clone()).size(11.0).color(Color32::from_rgb(0xd9, 0x65, 0x65))).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(e.message()).size(11.0).color(Color32::from_rgb(0xd9, 0x65, 0x65))).wrap());
                 }
                 ui.add_space(8.0);
                 ui.separator();
@@ -653,7 +668,10 @@ impl Folio {
                         if self.drive.files.is_empty() {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new(tr("Couldn't load. Try Refresh.")).color(pal.txt_dim).size(12.0));
+                                // A failure is already explained in red above.
+                                if problem.is_none() {
+                                    ui.label(egui::RichText::new(tr("No PDFs in your Drive.")).color(pal.txt_dim).size(12.0));
+                                }
                             });
                         } else {
                             ui.label(egui::RichText::new(trf!("ALL · {n}", n = self.drive.files.len())).color(pal.txt_dim).size(10.0).strong());
@@ -687,7 +705,7 @@ impl Folio {
             // Forget the current account and re-run consent (with the account
             // chooser); the picker closes and reopens via the top-bar logo.
             self.drive.disconnect();
-            self.drive.connect();
+            self.drive_start();
         } else if refresh {
             self.drive.browse();
         }
@@ -705,9 +723,15 @@ impl Folio {
                             self.drive.note_opened(&f);
                             self.notify(ctx, ToastKind::Success, tr("Saved"), None);
                         }
-                        Err(e) => self.drive.status = Status::Error(e.to_string()),
+                        Err(e) => {
+                            eprintln!("folio: drive: save copy: {e}");
+                            self.notify(ctx, ToastKind::Error, crate::drive::Problem::SaveFailed.message(), None);
+                        }
                     },
-                    Err(e) => self.drive.status = Status::Error(e),
+                    Err(e) => {
+                        self.drive.fail(e);
+                        self.notify(ctx, ToastKind::Error, e.message(), None);
+                    }
                 }
             }
         }
@@ -733,7 +757,108 @@ impl Folio {
             let hint = crate::drive::credentials_hint();
             self.notify(ctx, ToastKind::Error, tr("Google Drive isn't set up"), Some(trf!("Add drive-credentials.json at {hint}", hint = hint)));
         } else {
-            self.drive.connect();
+            self.drive_start();
+        }
+    }
+
+    /// Begin signing in to Drive. With several browser profiles around, ask
+    /// which one to use first, so the sign-in lands in the right account.
+    #[cfg(feature = "drive")]
+    fn drive_start(&mut self) {
+        let profiles = platform::browser_profiles();
+        if profiles.len() > 1 {
+            self.drive_chooser = Some(profiles);
+        } else {
+            self.drive.connect(platform::open_url);
+        }
+    }
+
+    /// "Sign in with": the browser profiles, the default browser, or a link
+    /// to paste anywhere.
+    #[cfg(feature = "drive")]
+    fn ui_drive_chooser(&mut self, ctx: &egui::Context) {
+        let Some(profiles) = self.drive_chooser.clone() else { return };
+        let pal = self.pal;
+        enum Pick {
+            Profile(usize),
+            Default,
+            Copy,
+            Cancel,
+        }
+        let mut pick = None;
+        egui::Window::new("drive-chooser")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(340.0)
+            .max_width(340.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::new().fill(pal.panel).stroke(Stroke::new(1.0_f32, pal.border)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(tr("Sign in to Drive with")).color(pal.txt).size(15.0).strong());
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, p) in profiles.iter().enumerate() {
+                        let w = ui.available_width();
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(6), pal.card_hov);
+                        }
+                        let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 18.0, rect.center().y), Vec2::splat(18.0));
+                        icon::draw(ui.painter(), Icon::Account, ir, pal.txt_dim);
+                        let x = rect.left() + 36.0;
+                        let tw = rect.right() - x - 8.0;
+                        let f1 = egui::FontId::proportional(13.0);
+                        let f2 = egui::FontId::proportional(11.0);
+                        let mut sub = p.browser.to_string();
+                        if !p.email.is_empty() {
+                            sub = format!("{sub} · {}", p.email);
+                        }
+                        if i == 0 {
+                            sub = format!("{sub} · {}", tr("last used"));
+                        }
+                        let name = fit_text(ui.painter(), &p.name, &f1, tw);
+                        let sub_shown = fit_text(ui.painter(), &sub, &f2, tw);
+                        ui.painter().text(egui::pos2(x, rect.center().y - 8.0), egui::Align2::LEFT_CENTER, &name, f1, pal.txt);
+                        ui.painter().text(egui::pos2(x, rect.center().y + 9.0), egui::Align2::LEFT_CENTER, &sub_shown, f2, pal.txt_dim);
+                        let resp = if name != p.name || sub_shown != sub { resp.on_hover_text(format!("{}\n{sub}", p.name)) } else { resp };
+                        if resp.clicked() {
+                            pick = Some(Pick::Profile(i));
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Default browser")).clicked() {
+                        pick = Some(Pick::Default);
+                    }
+                    if ui.button(tr("Copy link")).on_hover_text(tr("Paste it in any browser to sign in")).clicked() {
+                        pick = Some(Pick::Copy);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr("Cancel")).clicked() {
+                            pick = Some(Pick::Cancel);
+                        }
+                    });
+                });
+            });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            pick = Some(Pick::Cancel);
+        }
+        let Some(pick) = pick else { return };
+        self.drive_chooser = None;
+        match pick {
+            Pick::Profile(i) => self.drive.connect(|url| platform::open_url_in(url, &profiles[i])),
+            Pick::Default => self.drive.connect(platform::open_url),
+            Pick::Copy => {
+                self.drive.connect(|url| ctx.copy_text(url.to_string()));
+                if self.drive.sign_in_url.is_some() {
+                    self.toast(ctx, tr("Link copied. Paste it in a browser."));
+                }
+            }
+            Pick::Cancel => {}
         }
     }
 
@@ -1129,6 +1254,8 @@ impl Folio {
             last_offset: 0.0,
             set_offset: None,
             lever_grab: None,
+            lever_off: false,
+            lever_seen: -10.0,
             view_top: None,
             link_back: None,
         });
@@ -1391,6 +1518,30 @@ impl eframe::App for Folio {
         if let Some(path) = self.startup_open.take() {
             self.open_path(ctx, path);
         }
+        // Android: "Open with" while Folio was already running. Checked when
+        // frames resume (coming back to Folio), at most twice a second.
+        #[cfg(target_os = "android")]
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static CHECKED: AtomicU64 = AtomicU64::new(0);
+            let now = ctx.input(|i| i.time);
+            if now - f64::from_bits(CHECKED.load(Ordering::Relaxed)) > 0.5 {
+                CHECKED.store(now.to_bits(), Ordering::Relaxed);
+                if let Some(path) = platform::take_view_intent() {
+                    self.open_path(ctx, path);
+                }
+            }
+        }
+        // Folio launched again ("Open with", the app menu): come forward and
+        // open what it was given.
+        #[cfg(not(target_os = "android"))]
+        while let Some(file) = crate::instance::take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(path) = file {
+                self.open_path(ctx, path);
+            }
+        }
         // Ctrl/⌘+, opens the settings.
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma))) {
             self.settings_open = !self.settings_open;
@@ -1413,7 +1564,16 @@ impl eframe::App for Folio {
                 self.drive.note_opened(&f);
                 self.open_reader_path(f.id.clone(), path.to_string_lossy().into_owned(), f.name.clone());
             }
+            if std::mem::take(&mut self.drive.just_connected) {
+                // Straight to the files: bring Folio back from the browser.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.drive.browse();
+            }
+            if let Some(e) = self.drive.notice.take() {
+                self.notify(ctx, ToastKind::Error, e.message(), None);
+            }
             self.ui_drive(ctx);
+            self.ui_drive_chooser(ctx);
             // Loading animation while a document downloads.
             if let Some(name) = self.drive.downloading.clone() {
                 egui::Area::new(egui::Id::new("drive-loading"))
@@ -1553,7 +1713,7 @@ impl eframe::App for Folio {
                             let tip = match &self.drive.status {
                                 Status::Connected(who) => trf!("Google Drive · {who}\nClick to browse", who = who),
                                 Status::Connecting => tr("Connecting to Drive…\nClick to cancel").to_string(),
-                                Status::Error(e) => trf!("Drive isn't connected\n{e}\nClick to connect", e = e),
+                                Status::Error(e) => trf!("Drive isn't connected\n{e}\nClick to connect", e = e.message()),
                                 Status::Disconnected => tr("Connect Google Drive").to_string(),
                             };
                             let resp = resp.on_hover_text(tip);
@@ -3916,7 +4076,12 @@ impl Folio {
             }
         }
         if mobile {
-            scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, top_visible_page, page_count, now);
+            // Not while selecting or marking text (the edge is needed there),
+            // nor on documents short enough to scroll by hand.
+            let lever = !self.data.no_lever && tool == ReaderTool::Pan && reader.selection.is_none() && max_off > area_out.inner_rect.height() * 2.0;
+            if lever {
+                scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, top_visible_page, page_count, now);
+            }
             if toggle_bars {
                 self.m_immersive = !self.m_immersive;
             }
@@ -3998,17 +4163,45 @@ impl Folio {
 /// The phone's scroll handle: a slim bar on the right edge of the page view
 /// that grows into a grip while scrolling. Drag it like a lever to race
 /// through the document; a bubble shows the page you'll land on.
+///
+/// It keeps out of the way: it fades out a few seconds after scrolling stops
+/// (and then takes no touches, so swipes near the edge just scroll). A touch
+/// or a scroll brings it back. Pinching to zoom puts it away until the next
+/// touch.
 #[allow(clippy::too_many_arguments)]
 fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_off: f32, page: u32, pages: u32, now: f64) {
     if max_off <= 1.0 {
         return;
     }
+    let (pinching, touched) = ui.input(|i| {
+        let pinch = i.multi_touch().is_some() || (i.zoom_delta() - 1.0).abs() > 1e-4;
+        let down = i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| view.contains(p));
+        (pinch, down)
+    });
+    if pinching {
+        r.lever_off = true;
+        r.lever_grab = None;
+    } else if touched {
+        r.lever_off = false;
+        r.lever_seen = now;
+    }
+    if r.lever_off {
+        return;
+    }
+    const GRIP: f64 = 1.6; // full grip for this long after a scroll…
+    const SLIM: f64 = 4.0; // …then a slim bar until this long…
+    const FADE: f64 = 0.6; // …fading out over the last stretch.
+    let since = now - r.last_scroll_at.max(r.lever_seen);
+    let held = r.lever_grab.is_some();
+    if !held && since >= SLIM {
+        return;
+    }
+
     let (grip_w, grip_h) = (28.0, 56.0);
     let top = view.top() + 8.0;
     let travel = (view.height() - 16.0 - grip_h).max(1.0);
     let frac = (r.scroll_offset / max_off).clamp(0.0, 1.0);
     let y = top + frac * travel;
-    let grip = Rect::from_min_size(Pos2::new(view.right() - grip_w - 4.0, y), Vec2::new(grip_w, grip_h));
     // Generous touch area around the grip.
     let zone = Rect::from_min_max(Pos2::new(view.right() - 48.0, y - 12.0), Pos2::new(view.right(), y + grip_h + 12.0));
     let resp = ui.interact(zone, egui::Id::new("scroll-lever"), Sense::drag());
@@ -4031,16 +4224,17 @@ fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_of
         r.lever_grab = None;
     }
 
-    // Slim and faint at rest; a full grip while scrolling or held.
-    let since = now - r.last_scroll_at;
-    let active = dragging || since < 1.6;
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("scroll-lever-paint")));
-    if !active {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    if !dragging && since >= GRIP {
+        // Slim and faint, then gone.
+        let fade = ((SLIM - since) / FADE).clamp(0.0, 1.0) as f32;
         let bar = Rect::from_min_size(Pos2::new(view.right() - 7.0, y + 8.0), Vec2::new(3.5, grip_h - 16.0));
-        p.rect_filled(bar, CornerRadius::same(2), pal.txt_dim.gamma_multiply(0.45));
+        p.rect_filled(bar, CornerRadius::same(2), pal.txt_dim.gamma_multiply(0.45 * fade));
         return;
     }
-    let alpha = if dragging || since < 1.0 { 1.0 } else { ((1.6 - since) / 0.6) as f32 };
+    let grip = Rect::from_min_size(Pos2::new(view.right() - grip_w - 4.0, y), Vec2::new(grip_w, grip_h));
+    let alpha = if dragging || since < 1.0 { 1.0 } else { ((GRIP - since) / 0.6) as f32 };
     let fill = if dragging { pal.accent } else { pal.panel };
     p.rect_filled(grip.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(14), Color32::from_black_alpha((60.0 * alpha) as u8));
     p.rect_filled(grip, CornerRadius::same(14), fill.gamma_multiply(0.96 * alpha));
@@ -4061,9 +4255,6 @@ fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_of
         p.rect_filled(bubble, CornerRadius::same(10), pal.panel);
         p.rect_stroke(bubble, CornerRadius::same(10), Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.7)), egui::StrokeKind::Inside);
         p.galley(bubble.min + Vec2::new(14.0, 10.0), galley, pal.txt);
-    }
-    if active {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
     }
 }
 
@@ -4886,7 +5077,6 @@ fn fit_text(p: &egui::Painter, s: &str, font: &egui::FontId, max_w: f32) -> Stri
     chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
 }
 
-#[cfg(feature = "drive")]
 /// A just-added card: a gold outline that breathes, and a band of light
 /// that sweeps across the cover twice. It fades out after `FRESH_SECS`.
 fn draw_shine(ui: &egui::Ui, pal: &Pal, rect: Rect, cover: Rect, t: f32) {
@@ -4922,6 +5112,7 @@ fn draw_shine(ui: &egui::Ui, pal: &Pal, rect: Rect, cover: Rect, t: f32) {
     ui.ctx().request_repaint();
 }
 
+#[cfg_attr(not(feature = "drive"), allow(dead_code))]
 fn elide(s: &str, max: usize) -> String {
     if s.chars().count() > max {
         let t: String = s.chars().take(max.saturating_sub(1)).collect();

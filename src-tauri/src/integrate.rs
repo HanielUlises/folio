@@ -66,6 +66,14 @@ fn linux_register(exe: &Path) {
         }
         let _ = std::fs::write(&desktop, entry);
     }
+    // File managers find "Open with" apps through this index; without
+    // Folio in it, Folio isn't offered for PDFs.
+    if let Some(dir) = desktop.parent() {
+        let indexed = std::fs::read_to_string(dir.join("mimeinfo.cache")).is_ok_and(|s| s.contains("folio.desktop"));
+        if !up_to_date || !indexed {
+            let _ = std::process::Command::new("update-desktop-database").arg(dir).spawn();
+        }
+    }
 
     let hicolor = data.join("icons").join("hicolor");
     write_if_changed(&hicolor.join("128x128/apps/folio.png"), include_bytes!("../icons/128x128.png"));
