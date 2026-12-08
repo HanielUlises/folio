@@ -144,7 +144,7 @@ static SIZES: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new
 /// exactly the tint colour.
 pub fn install(ctx: &egui::Context) {
     egui_extras::install_image_loaders(ctx);
-    SVGS.get_or_init(|| {
+    let svgs = SVGS.get_or_init(|| {
         Icon::ALL
             .iter()
             .map(|icon| {
@@ -154,6 +154,11 @@ pub fn install(ctx: &egui::Context) {
             })
             .collect()
     });
+    // Also at a size-free address, for egui widgets that load an icon
+    // themselves (`egui::Image` with a fixed size).
+    for (name, svg) in svgs {
+        ctx.include_bytes(format!("bytes://folio-icon/{name}.svg"), egui::load::Bytes::Shared(svg.clone()));
+    }
 }
 
 /// Draw `icon` centred in `rect`, tinted `color`, inscribed in the largest

@@ -63,7 +63,7 @@ impl Folio {
         let mut scale: Option<f32> = None;
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
-        let (mut flip_inertia, mut flip_confirm, mut flip_lever) = (false, false, false);
+        let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
         let (mut drive_go, mut drive_off, mut copied) = (false, false, false);
@@ -126,8 +126,10 @@ impl Folio {
                                 speed = Some(SPEEDS[i].0);
                             }
                             flip_inertia = toggle(ui, &pal, tr("Smooth scrolling"), None, !self.data.no_inertia);
-                        } else {
-                            flip_lever = toggle(ui, &pal, tr("Scroll handle"), None, !self.data.no_lever);
+                        }
+                        flip_lever = toggle(ui, &pal, tr("Scroll handle"), None, !self.data.no_lever);
+                        if !self.data.no_lever {
+                            flip_lever_page = toggle(ui, &pal, tr("Page number on the handle"), None, !self.data.no_lever_page);
                         }
 
                         section(ui, &pal, tr("Library"));
@@ -220,6 +222,10 @@ impl Folio {
             self.data.no_lever = !self.data.no_lever;
             self.save();
         }
+        if flip_lever_page {
+            self.data.no_lever_page = !self.data.no_lever_page;
+            self.save();
+        }
         if flip_inertia {
             self.data.no_inertia = !self.data.no_inertia;
             self.save();
@@ -306,7 +312,7 @@ fn choice(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, options
 
 /// An on/off setting: the label (and a hint) on the left, a tick on the
 /// right. Returns true when tapped.
-fn toggle(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, on: bool) -> bool {
+pub(super) fn toggle(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, on: bool) -> bool {
     let w = ui.available_width();
     let font = egui::FontId::proportional(15.0);
     let hint_font = egui::FontId::proportional(12.5);

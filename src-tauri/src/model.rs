@@ -125,6 +125,12 @@ pub struct AppData {
     /// Interface language: "en", "es", or "" to follow the system.
     #[serde(default)]
     pub lang: String,
+    /// The first-run language question has been answered.
+    #[serde(default)]
+    pub lang_asked: bool,
+    /// Renaming a document also renames its file.
+    #[serde(default)]
+    pub rename_file: bool,
     /// Interface size (1.0 = normal; 0 means not set).
     #[serde(default)]
     pub ui_scale: f32,
@@ -143,6 +149,9 @@ pub struct AppData {
     /// Phone reader: the scroll handle is turned off.
     #[serde(default)]
     pub no_lever: bool,
+    /// Phone reader: no "Page N of M" bubble while dragging the handle.
+    #[serde(default)]
+    pub no_lever_page: bool,
 }
 
 impl AppData {

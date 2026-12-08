@@ -450,6 +450,10 @@ impl Folio {
         #[cfg(not(target_os = "android"))]
         crate::instance::set_ctx(&cc.egui_ctx);
         let mut data = AppData::load();
+        // Someone with a library already has a language; only ask newcomers.
+        if !data.pdfs.is_empty() {
+            data.lang_asked = true;
+        }
         i18n::apply(&data.lang);
         if data.theme.is_empty() {
             data.theme = "dark".to_string();
@@ -1976,6 +1980,10 @@ impl Folio {
     /// First-run screen: the wordmark, a line of welcome, and the two ways in.
     fn ui_welcome(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = self.pal;
+        if !self.data.lang_asked {
+            self.ui_pick_language(ui);
+            return;
+        }
         let mut open = false;
         let mut add = false;
         ui.add_space((ui.available_height() * 0.22).max(30.0));
@@ -2037,6 +2045,38 @@ impl Folio {
         }
         if add {
             self.add_dialog(ctx);
+        }
+    }
+
+    /// Very first start: English or Spanish? (Changeable later in Settings.)
+    fn ui_pick_language(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let mut pick: Option<&str> = None;
+        ui.add_space((ui.available_height() * 0.24).max(30.0));
+        ui.vertical_centered(|ui| {
+            if let Some(tex) = &self.logo {
+                let h = 84.0;
+                ui.add(egui::Image::new((tex.id(), Vec2::new(h * tex.aspect_ratio(), h))).tint(pal.accent));
+            }
+            ui.add_space(18.0);
+            ui.label(egui::RichText::new("Choose your language").color(pal.txt).size(17.0));
+            ui.label(egui::RichText::new("Elige tu idioma").color(pal.txt_dim).size(15.0));
+            ui.add_space(24.0);
+            let size = if self.mobile { Vec2::new((ui.available_width() - 40.0).min(300.0), 52.0) } else { Vec2::new(240.0, 44.0) };
+            let sys_es = i18n::system() == i18n::Lang::Es;
+            for (code, label) in [("en", "English"), ("es", "Español")] {
+                // The system's language is offered first and filled in.
+                let first = (code == "es") == sys_es;
+                let (fill, ink) = if first { (pal.accent, Color32::BLACK) } else { (pal.card, pal.txt) };
+                if mobile::wide_button(ui, &pal, Some(Icon::Language), label, fill, ink, size, first).clicked() {
+                    pick = Some(code);
+                }
+                ui.add_space(12.0);
+            }
+        });
+        if let Some(code) = pick {
+            self.data.lang_asked = true;
+            self.set_lang(code);
         }
     }
 
@@ -2638,6 +2678,43 @@ impl Folio {
         self.save();
     }
 
+    /// Rename a document's file to match its new name, in the same folder.
+    /// If it's open, the reader follows it to the new path.
+    fn rename_file_on_disk(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let Some(p) = self.data.pdfs.iter().find(|p| p.id == id) else { return Ok(()) };
+        let old = std::path::PathBuf::from(&p.path);
+        let stem = file_stem_for(name);
+        if stem.is_empty() {
+            return Err(tr("That name can't be used for a file.").to_string());
+        }
+        let ext = old.extension().and_then(|e| e.to_str()).unwrap_or("pdf").to_string();
+        let new = old.with_file_name(format!("{stem}.{ext}"));
+        if new == old {
+            return Ok(());
+        }
+        // Another file of that name (not just this one in other letter case).
+        let same = |a: &std::path::Path, b: &std::path::Path| std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok();
+        if new.exists() && !same(&new, &old) {
+            return Err(trf!("“{name}” is already in that folder.", name = format!("{stem}.{ext}")));
+        }
+        std::fs::rename(&old, &new).map_err(|e| e.to_string())?;
+        let new_path = new.to_string_lossy().into_owned();
+        for p in self.data.pdfs.iter_mut().filter(|p| p.id == id) {
+            p.path = new_path.clone();
+        }
+        if let Some(r) = self.reader.as_ref().filter(|r| r.pdf_id == id) {
+            let name = r.name.clone();
+            if matches!(self.view, View::Reader) {
+                self.open_reader_path(id.to_string(), new_path, name);
+            } else {
+                // Not on screen: it reopens from the new path next time.
+                self.worker.send(Req::Close);
+                self.reader = None;
+            }
+        }
+        Ok(())
+    }
+
     fn start_rename(&mut self, pdf: &PdfEntry) {
         self.renaming = Some(pdf.id.clone());
         self.edit_name = pdf.name.clone();
@@ -2763,10 +2840,19 @@ impl Folio {
             }
         }
 
-        // Rename a document (its name in Folio; the file is left alone).
+        // Rename a document: its name in Folio, and the file too if asked.
         if let Some(id) = self.renaming.clone() {
             let mut dismiss = backdrop(ctx, "rename-backdrop");
             let mut done = false;
+            let mut flip_file = false;
+            // Only files on this device; a Drive document is a cached copy.
+            let local_ext = self
+                .data
+                .pdfs
+                .iter()
+                .find(|p| p.id == id)
+                .filter(|p| p.exists && !is_cached_copy(&p.path))
+                .map(|p| std::path::Path::new(&p.path).extension().and_then(|e| e.to_str()).unwrap_or("pdf").to_string());
             dialog(ctx, &pal, "rename", |ui| {
                 dialog_header(ui, &pal, Icon::Rename, pal.accent, tr("Rename document"), None);
                 let resp = ui.add(
@@ -2780,18 +2866,33 @@ impl Folio {
                 if ui.memory(|m| m.focused().is_none()) {
                     resp.request_focus();
                 }
+                if let Some(ext) = &local_ext {
+                    ui.add_space(4.0);
+                    let stem = file_stem_for(&self.edit_name);
+                    let hint = if stem.is_empty() { String::new() } else { format!("{stem}.{ext}") };
+                    flip_file = settings::toggle(ui, &pal, tr("Rename the file too"), (!hint.is_empty()).then_some(hint.as_str()), self.data.rename_file);
+                }
                 let valid = !self.edit_name.trim().is_empty();
                 let (ok, cancel) = dialog_buttons(ui, &pal, tr("Save"), valid, false);
                 done |= ok && valid;
                 dismiss |= cancel;
             });
+            if flip_file {
+                self.data.rename_file = !self.data.rename_file;
+                self.save();
+            }
             if done {
                 let name = one_line(self.edit_name.trim());
                 if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == id) {
                     p.name = name.clone();
                 }
                 if let Some(r) = self.reader.as_mut().filter(|r| r.pdf_id == id) {
-                    r.name = name;
+                    r.name = name.clone();
+                }
+                if self.data.rename_file && local_ext.is_some() {
+                    if let Err(e) = self.rename_file_on_disk(&id, &name) {
+                        self.notify(ctx, ToastKind::Error, tr("Couldn't rename the file"), Some(e));
+                    }
                 }
                 self.save();
                 self.renaming = None;
@@ -3666,8 +3767,8 @@ impl Folio {
             .auto_shrink([false, false])
             // In Pan mode a drag moves the page; otherwise drags select text.
             .drag_to_scroll(tool == ReaderTool::Pan);
-        if mobile {
-            // Phones get a grabbable handle instead (below).
+        if mobile || !self.data.no_lever {
+            // A grabbable handle stands in for the scroll bar (below).
             area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         }
         if let Some(off) = forced_offset {
@@ -4075,16 +4176,21 @@ impl Folio {
                 reader.link_back = None;
             }
         }
-        if mobile {
-            // Not while selecting or marking text (the edge is needed there),
-            // nor on documents short enough to scroll by hand.
-            let lever = !self.data.no_lever && tool == ReaderTool::Pan && reader.selection.is_none() && max_off > area_out.inner_rect.height() * 2.0;
-            if lever {
-                scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, top_visible_page, page_count, now);
-            }
-            if toggle_bars {
-                self.m_immersive = !self.m_immersive;
-            }
+        // The scroll handle. On a phone: not while selecting or marking text
+        // (the edge is needed there), nor on documents short enough to
+        // scroll by hand. On a desktop it shows up only when wanted.
+        let lever = !self.data.no_lever
+            && if mobile {
+                tool == ReaderTool::Pan && reader.selection.is_none() && max_off > area_out.inner_rect.height() * 2.0
+            } else {
+                max_off > 1.0
+            };
+        if lever {
+            let page_label = (!self.data.no_lever_page).then_some((top_visible_page, page_count));
+            scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, page_label, !mobile, now);
+        }
+        if mobile && toggle_bars {
+            self.m_immersive = !self.m_immersive;
         }
 
         if let Some(sel) = new_selection {
@@ -4169,13 +4275,18 @@ impl Folio {
 /// or a scroll brings it back. Pinching to zoom puts it away until the next
 /// touch.
 #[allow(clippy::too_many_arguments)]
-fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_off: f32, page: u32, pages: u32, now: f64) {
+fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_off: f32, page_label: Option<(u32, u32)>, desktop: bool, now: f64) {
     if max_off <= 1.0 {
         return;
     }
     let (pinching, touched) = ui.input(|i| {
         let pinch = i.multi_touch().is_some() || (i.zoom_delta() - 1.0).abs() > 1e-4;
-        let down = i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| view.contains(p));
+        let down = if desktop {
+            // A desktop shows it when the cursor nears the right edge.
+            i.pointer.hover_pos().is_some_and(|p| view.contains(p) && p.x > view.right() - 72.0)
+        } else {
+            i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| view.contains(p))
+        };
         (pinch, down)
     });
     if pinching {
@@ -4205,6 +4316,9 @@ fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_of
     // Generous touch area around the grip.
     let zone = Rect::from_min_max(Pos2::new(view.right() - 48.0, y - 12.0), Pos2::new(view.right(), y + grip_h + 12.0));
     let resp = ui.interact(zone, egui::Id::new("scroll-lever"), Sense::drag());
+    if desktop && resp.hovered() {
+        ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
 
     if resp.drag_started() {
         if let Some(p) = resp.interact_pointer_pos() {
@@ -4244,7 +4358,8 @@ fn scroll_lever(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, view: Rect, max_of
     icon::draw(&p, Icon::ChevronUp, Rect::from_center_size(c - Vec2::new(0.0, 11.0), Vec2::splat(16.0)), ink);
     icon::draw(&p, Icon::Chevron, Rect::from_center_size(c + Vec2::new(0.0, 11.0), Vec2::splat(16.0)), ink);
 
-    if dragging {
+    // While dragging, the page it will land on (can be turned off).
+    if let (true, Some((page, pages))) = (dragging, page_label) {
         let text = trf!("Page {page} of {pages}", page = page, pages = pages);
         let galley = p.layout_no_wrap(text, egui::FontId::proportional(15.0), pal.txt);
         let bubble = Rect::from_min_size(
@@ -5075,6 +5190,30 @@ fn fit_text(p: &egui::Painter, s: &str, font: &egui::FontId, max_w: f32) -> Stri
         }
     }
     chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
+/// A name made safe to use as a file name on any system: no path or
+/// reserved characters, no leading or trailing dots and spaces.
+fn file_stem_for(name: &str) -> String {
+    let cleaned: String = one_line(name)
+        .chars()
+        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c })
+        .collect();
+    cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace()).chars().take(150).collect()
+}
+
+/// Whether `path` is Folio's own cached copy (a Drive download), not a
+/// file the user keeps.
+fn is_cached_copy(path: &str) -> bool {
+    #[cfg(feature = "drive")]
+    {
+        std::path::Path::new(path).starts_with(crate::drive::cache_dir())
+    }
+    #[cfg(not(feature = "drive"))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// A just-added card: a gold outline that breathes, and a band of light
