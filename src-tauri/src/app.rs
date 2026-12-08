@@ -1,6 +1,6 @@
 //! Folio — native egui application.
 
-use crate::engine::{self, Req, Res, Worker};
+use crate::engine::{self, MatchRects, Req, Res, SaveHighlight, Worker};
 use crate::icon::{self, Icon};
 use crate::model::*;
 use crate::pdf::{CharBox, OutlineItem};
@@ -92,6 +92,24 @@ impl Pal {
 
 const COVER_W: u32 = 300;
 
+// ── Reader layout & rendering ───────────────────────────────────────────────
+const ZOOM_MIN: f32 = 0.25;
+const ZOOM_MAX: f32 = 6.0;
+/// Space above the first page and between pages, in points. The page column's
+/// layout, jump-to-page and zoom anchoring all rely on these exact values.
+const TOP_PAD: f32 = 12.0;
+const PAGE_GAP: f32 = 10.0;
+/// After a zoom change, pages keep showing their (stretched) old bitmap until
+/// the zoom has been still this long, then re-render once at the final size —
+/// instead of rendering every intermediate step of a pinch or wheel zoom.
+const RERENDER_DELAY: f64 = 0.16;
+/// Upper bound on one page bitmap (pixels). Beyond this, very high zoom on a
+/// HiDPI screen is rendered slightly below native resolution rather than
+/// allocating hundreds of megabytes per page.
+const MAX_PAGE_PIXELS: f32 = 24_000_000.0;
+/// Zoom presets offered in the toolbar menu (100% = one pixel per point).
+const ZOOM_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+
 #[derive(Clone, PartialEq)]
 enum Filter {
     All,
@@ -144,8 +162,10 @@ struct LineBox {
 struct PageSlot {
     size_pts: Option<(f32, f32)>,
     texture: Option<TextureHandle>,
-    rendered_zoom: f32,
-    requested_zoom: f32,
+    /// Physical pixels per point the texture was rendered at (zoom × screen
+    /// scale), and the scale last asked of the worker.
+    rendered_scale: f32,
+    requested_scale: f32,
     chars: Option<Vec<CharBox>>,
     lines: Option<Vec<LineBox>>,
     chars_requested: bool,
@@ -156,8 +176,8 @@ impl Default for PageSlot {
         Self {
             size_pts: None,
             texture: None,
-            rendered_zoom: -1.0,
-            requested_zoom: -1.0,
+            rendered_scale: -1.0,
+            requested_scale: -1.0,
             chars: None,
             lines: None,
             chars_requested: false,
@@ -172,6 +192,61 @@ struct Selection {
     start: usize,
     end: usize,
     text: String,
+}
+
+/// Zoom that tracks the window size until the user zooms by hand.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    Width,
+    Page,
+}
+
+/// A reversible change to the document's highlights.
+#[derive(Clone)]
+enum Edit {
+    Add(PdfHighlight),
+    Remove(PdfHighlight),
+}
+
+impl Edit {
+    fn inverse(&self) -> Edit {
+        match self {
+            Edit::Add(h) => Edit::Remove(h.clone()),
+            Edit::Remove(h) => Edit::Add(h.clone()),
+        }
+    }
+}
+
+/// Find-in-document state.
+#[derive(Default)]
+struct Find {
+    open: bool,
+    query: String,
+    /// The query the current results belong to.
+    sent: String,
+    gen: u64,
+    /// Matches in document order: (0-based page, rectangles in page points).
+    hits: Vec<(u32, MatchRects)>,
+    current: Option<usize>,
+    done: bool,
+    focus: bool,
+    edited_at: f64,
+}
+
+/// Keyboard navigation requested this frame.
+#[derive(Default)]
+struct Nav {
+    /// Scroll distance downwards, in points.
+    delta: f32,
+    goto: Option<Goto>,
+}
+
+#[derive(Clone, Copy)]
+enum Goto {
+    First,
+    Last,
+    Prev,
+    Next,
 }
 
 struct Reader {
@@ -189,11 +264,29 @@ struct Reader {
     scroll_offset: f32, // last vertical scroll offset, for zoom-to-cursor
     /// Highlight awaiting a delete confirmation: (highlight id, screen anchor).
     pending_delete: Option<(String, Pos2)>,
-    outline: Vec<OutlineItem>,   // table of contents
-    scroll_to_page: Option<u32>, // pending jump target (1-based)
-    jump_input: String,          // page-number box contents
-    tool: ReaderTool,            // active pointer modality
-    collapsed: HashSet<usize>,   // contents: collapsed chapter indices
+    outline: Vec<OutlineItem>, // table of contents
+    /// Pending jump: (1-based page, y within the page in points). A non-zero y
+    /// brings that spot to a comfortable reading height rather than the top.
+    scroll_to: Option<(u32, f32)>,
+    jump_input: String,        // page-number box contents
+    tool: ReaderTool,          // active pointer modality
+    collapsed: HashSet<usize>, // contents: collapsed chapter indices
+    fit: Option<Fit>,
+    /// Zoom requested by the toolbar or keyboard, applied (anchored at the
+    /// viewport centre) on the next layout pass.
+    pending_zoom: Option<f32>,
+    zoom_changed_at: f64,
+    /// Page to return to once page sizes are known (restored position).
+    restore_page: Option<u32>,
+    viewport: Vec2,
+    saving: bool,
+    /// Counts highlight edits; `saved_seq` is the count a save in flight
+    /// captured, so edits made during the save keep the document unsaved.
+    edit_seq: u64,
+    saved_seq: u64,
+    find: Find,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 pub struct Folio {
@@ -234,10 +327,14 @@ pub struct Folio {
     /// the zoom step in `apply_scroll_zoom`. Refreshed at the top of `update`.
     #[cfg(target_os = "linux")]
     pinch_factor: f32,
+    /// A PDF named on the command line, opened on the first frame.
+    startup_open: Option<std::path::PathBuf>,
+    /// Window title last sent, so it is only updated when it changes.
+    last_title: String,
 }
 
 impl Folio {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, startup_open: Option<std::path::PathBuf>) -> Self {
         let mut data = AppData::load();
         if data.theme.is_empty() {
             data.theme = "dark".to_string();
@@ -280,6 +377,8 @@ impl Folio {
             pinch: crate::pinch::PinchListener::spawn(cc.egui_ctx.clone()),
             #[cfg(target_os = "linux")]
             pinch_factor: 1.0,
+            startup_open,
+            last_title: String::new(),
         }
     }
 
@@ -299,7 +398,11 @@ impl Folio {
     }
 
     fn toast(&mut self, ctx: &egui::Context, msg: &str) {
-        self.toast = Some((msg.to_string(), ctx.input(|i| i.time) + 2.2));
+        self.toast_for(ctx, msg, 2.2);
+    }
+
+    fn toast_for(&mut self, ctx: &egui::Context, msg: &str, secs: f64) {
+        self.toast = Some((msg.to_string(), ctx.input(|i| i.time) + secs));
     }
 
     /// Google Drive browser window (feature = "drive"). Lists the account's
@@ -478,35 +581,8 @@ impl Folio {
                 dup += 1;
                 continue;
             }
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("untitled")
-                .to_string();
-            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            let added_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let topic_ids = match &self.filter {
-                Filter::Topic(id) => vec![id.clone()],
-                _ => vec![],
-            };
-            let tag_ids = match &self.filter {
-                Filter::Tag(id) => vec![id.clone()],
-                _ => vec![],
-            };
-            self.data.pdfs.push(PdfEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                path: ps,
-                name,
-                size,
-                added: added_ms,
-                topic_ids,
-                legacy_topic_id: None,
-                tag_ids,
-                exists: true,
-            });
+            let entry = self.new_entry(&path);
+            self.data.pdfs.push(entry);
             added += 1;
         }
         if added > 0 {
@@ -523,6 +599,181 @@ impl Folio {
         }
     }
 
+    /// A library entry for `path`, filed under the topic or tag being viewed.
+    fn new_entry(&self, path: &std::path::Path) -> PdfEntry {
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("untitled").to_string();
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let added_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let topic_ids = match &self.filter {
+            Filter::Topic(id) => vec![id.clone()],
+            _ => vec![],
+        };
+        let tag_ids = match &self.filter {
+            Filter::Tag(id) => vec![id.clone()],
+            _ => vec![],
+        };
+        PdfEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            path: path.to_string_lossy().to_string(),
+            name,
+            size,
+            added: added_ms,
+            topic_ids,
+            legacy_topic_id: None,
+            tag_ids,
+            exists: true,
+        }
+    }
+
+    /// Open a PDF file in the reader, adding it to the library first if it is
+    /// not there yet (so its highlights and reading position are kept).
+    fn open_path(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        if !path.is_file() {
+            self.toast_for(ctx, &format!("File not found: {}", path.display()), 4.0);
+            return;
+        }
+        // Library paths are stored as given; compare canonical forms so the
+        // same file reached by another route is still recognised.
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let want = canon(&path);
+        let existing = self.data.pdfs.iter().find(|p| canon(std::path::Path::new(&p.path)) == want).cloned();
+        let entry = match existing {
+            Some(mut e) => {
+                e.exists = true;
+                e
+            }
+            None => {
+                let e = self.new_entry(&path);
+                self.data.pdfs.push(e.clone());
+                self.save();
+                e
+            }
+        };
+        self.open_reader(&entry);
+    }
+
+    /// File → Open: pick a PDF and read it.
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+            self.open_path(ctx, path);
+        }
+    }
+
+    /// Remember the page and zoom of the open document for next time.
+    fn remember_position(&mut self) {
+        if let Some(r) = &self.reader {
+            if r.page_count > 0 {
+                self.data.positions.insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom });
+                self.save();
+            }
+        }
+    }
+
+    /// Leave the reader for the library.
+    fn close_reader_view(&mut self) {
+        self.remember_position();
+        self.view = View::Library;
+    }
+
+    /// Whether the open document has highlights not yet saved into its file.
+    fn reader_unsaved(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| self.data.unsaved.contains(&r.pdf_id))
+    }
+
+    /// Write the open document's highlights into a PDF: the document itself,
+    /// or (`copy`) a new file chosen by the user.
+    fn save_document(&mut self, ctx: &egui::Context, copy: bool) {
+        let Some(r) = &self.reader else { return };
+        if r.page_count == 0 || r.saving {
+            return;
+        }
+        let dest = if copy {
+            let original = std::path::Path::new(&r.path);
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(format!("{} (annotated).pdf", r.name));
+            if let Some(dir) = original.parent() {
+                dialog = dialog.set_directory(dir);
+            }
+            let Some(mut dest) = dialog.save_file() else { return };
+            if dest.extension().is_none() {
+                dest.set_extension("pdf");
+            }
+            dest.to_string_lossy().into_owned()
+        } else {
+            r.path.clone()
+        };
+        let highlights: Vec<SaveHighlight> = self
+            .data
+            .highlights
+            .get(&r.pdf_id)
+            .map(|v| {
+                v.iter()
+                    .map(|h| (h.page.saturating_sub(1), h.rects.iter().map(|q| [q.x, q.y, q.w, q.h]).collect(), h.color.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.worker.send(Req::Save { path: r.path.clone(), dest, highlights });
+        if let Some(r) = &mut self.reader {
+            r.saving = true;
+            r.saved_seq = r.edit_seq;
+        }
+        self.toast(ctx, "Saving…");
+    }
+
+    /// Apply a highlight edit to the open document (no undo bookkeeping).
+    fn apply_edit(&mut self, edit: &Edit) {
+        let Some(r) = &mut self.reader else { return };
+        let id = r.pdf_id.clone();
+        r.edit_seq += 1;
+        match edit {
+            Edit::Add(h) => {
+                self.data.highlights.entry(id.clone()).or_default().push(h.clone());
+                r.selection = None;
+            }
+            Edit::Remove(h) => {
+                if let Some(v) = self.data.highlights.get_mut(&id) {
+                    v.retain(|x| x.id != h.id);
+                }
+                if r.pending_delete.as_ref().is_some_and(|(d, _)| d == &h.id) {
+                    r.pending_delete = None;
+                }
+            }
+        }
+        self.data.unsaved.insert(id);
+        self.save();
+    }
+
+    /// Make a highlight edit the user can undo.
+    fn edit(&mut self, edit: Edit) {
+        self.apply_edit(&edit);
+        if let Some(r) = &mut self.reader {
+            r.undo.push(edit);
+            r.redo.clear();
+        }
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.reader.as_mut().and_then(|r| r.undo.pop()) else { return };
+        self.apply_edit(&e.inverse());
+        if let Some(r) = &mut self.reader {
+            r.redo.push(e);
+        }
+        self.toast(ctx, "Undone");
+    }
+
+    fn redo(&mut self, ctx: &egui::Context) {
+        let Some(e) = self.reader.as_mut().and_then(|r| r.redo.pop()) else { return };
+        self.apply_edit(&e);
+        if let Some(r) = &mut self.reader {
+            r.undo.push(e);
+        }
+        self.toast(ctx, "Redone");
+    }
+
     fn open_reader(&mut self, pdf: &PdfEntry) {
         if !pdf.exists {
             self.engine_err = Some(format!("File not found: {}", pdf.path));
@@ -534,16 +785,18 @@ impl Folio {
     /// Open the reader on an explicit local path. `id` keys the document's
     /// highlights, so a stable id (e.g. a Drive file id) keeps them across runs.
     fn open_reader_path(&mut self, id: String, path: String, name: String) {
+        self.remember_position();
         // Ask the worker to (re)open the document; pages/chars stream in later.
         self.worker.send(Req::Close);
         self.worker.send(Req::Open(path.clone()));
+        let pos = self.data.positions.get(&id).copied();
         self.reader = Some(Reader {
             pdf_id: id,
             path,
             name,
             page_count: 0,
             default_size: (595.0, 842.0),
-            zoom: 1.4,
+            zoom: pos.map(|p| p.zoom.clamp(ZOOM_MIN, ZOOM_MAX)).unwrap_or(1.4),
             pages: Vec::new(),
             current_page: 1,
             hl_color: HL_COLORS[0].to_string(),
@@ -552,10 +805,21 @@ impl Folio {
             scroll_offset: 0.0,
             pending_delete: None,
             outline: Vec::new(),
-            scroll_to_page: None,
+            scroll_to: None,
             jump_input: String::new(),
             tool: ReaderTool::Pan,
             collapsed: HashSet::new(),
+            fit: None,
+            pending_zoom: None,
+            zoom_changed_at: 0.0,
+            restore_page: pos.map(|p| p.page).filter(|&p| p > 1),
+            viewport: Vec2::new(800.0, 600.0),
+            saving: false,
+            edit_seq: 0,
+            saved_seq: 0,
+            find: Find::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
         });
         self.view = View::Reader;
     }
@@ -594,6 +858,10 @@ impl Folio {
                         for (slot, size) in r.pages.iter_mut().zip(sizes) {
                             slot.size_pts = Some(size);
                         }
+                        // Exact sizes are needed to land on the right spot.
+                        if let Some(p) = r.restore_page.take() {
+                            r.scroll_to = Some((p.min(r.page_count), 0.0));
+                        }
                     }
                 }
             }
@@ -610,7 +878,7 @@ impl Folio {
                         if let Some(slot) = r.pages.get_mut(page as usize) {
                             let tex = upload(ctx, &format!("pg-{}-{}", r.pdf_id, page), img);
                             slot.texture = Some(tex);
-                            slot.rendered_zoom = scale;
+                            slot.rendered_scale = scale;
                             slot.size_pts = Some(size_pts);
                         }
                     }
@@ -632,11 +900,124 @@ impl Folio {
                 };
                 self.covers.insert(id, cover);
             }
+            Res::Imported { path, highlights } => self.merge_file_highlights(&path, highlights),
+            Res::SearchHits { gen, page, matches } => {
+                if let Some(r) = &mut self.reader {
+                    if r.find.gen == gen {
+                        for m in matches {
+                            r.find.hits.push((page, m));
+                            // Start at the first match from the current page on.
+                            if r.find.current.is_none() && page + 1 >= r.current_page {
+                                r.find.current = Some(r.find.hits.len() - 1);
+                                jump_to_hit(r);
+                            }
+                        }
+                    }
+                }
+            }
+            Res::SearchDone { gen } => {
+                if let Some(r) = &mut self.reader {
+                    if r.find.gen == gen {
+                        r.find.done = true;
+                        // Nothing after the current page: wrap to the first match.
+                        if r.find.current.is_none() && !r.find.hits.is_empty() {
+                            r.find.current = Some(0);
+                            jump_to_hit(r);
+                        }
+                    }
+                }
+            }
+            Res::Saved { path, dest, result } => {
+                if let Some(r) = &mut self.reader {
+                    if r.path == path {
+                        r.saving = false;
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        let fname = std::path::Path::new(&dest)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| dest.clone());
+                        if same_file(&dest, &path) {
+                            // The document itself now carries the highlights.
+                            if let Some(r) = &self.reader {
+                                if r.path == path && r.edit_seq == r.saved_seq {
+                                    self.data.unsaved.remove(&r.pdf_id);
+                                }
+                            }
+                            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            let mut refresh = Vec::new();
+                            for p in self.data.pdfs.iter_mut().filter(|p| p.path == path) {
+                                p.size = size;
+                                refresh.push(p.id.clone());
+                            }
+                            for id in refresh {
+                                self.covers.remove(&id); // re-render with highlights
+                            }
+                            self.save();
+                        }
+                        self.toast(ctx, &format!("Saved {fname}"));
+                    }
+                    Err(e) => {
+                        let hint = if e.to_lowercase().contains("permission") {
+                            " — try “Save a copy…”"
+                        } else {
+                            ""
+                        };
+                        self.toast_for(ctx, &format!("Couldn't save: {e}{hint}"), 6.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconcile highlights stored in the PDF file with Folio's own copy.
+    ///
+    /// If the document has no unsaved changes, the file is current: any
+    /// highlight it carries that Folio lacks (saved from another machine, say)
+    /// is adopted. If Folio then holds highlights the file lacks, the document
+    /// is marked unsaved. With unsaved changes pending, Folio's copy is newer
+    /// and the file is left out of it — otherwise a highlight deleted since the
+    /// last save would come back.
+    fn merge_file_highlights(&mut self, path: &str, from_file: Vec<SaveHighlight>) {
+        let Some(r) = &self.reader else { return };
+        if r.path != path {
+            return;
+        }
+        let id = r.pdf_id.clone();
+        if self.data.unsaved.contains(&id) {
+            return;
+        }
+        let list = self.data.highlights.entry(id.clone()).or_default();
+        let mut changed = false;
+        for (page, rects, color) in &from_file {
+            if !list.iter().any(|h| same_highlight(h, *page, rects)) {
+                list.push(PdfHighlight {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    page: page + 1,
+                    rects: rects.iter().map(|r| HighlightRect { x: r[0], y: r[1], w: r[2], h: r[3] }).collect(),
+                    color: color.clone(),
+                });
+                changed = true;
+            }
+        }
+        let ahead = list.iter().any(|h| !from_file.iter().any(|(p, rects, _)| same_highlight(h, *p, rects)));
+        if ahead {
+            self.data.unsaved.insert(id);
+            changed = true;
+        }
+        if changed {
+            self.save();
         }
     }
 }
 
 impl eframe::App for Folio {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remember_position();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let pal = self.pal;
         // Drain any trackpad pinch that arrived since the last frame. Done every
@@ -649,6 +1030,14 @@ impl eframe::App for Folio {
         // absorb everything the worker produced since the last frame
         for res in self.worker.drain() {
             self.handle_res(ctx, res);
+        }
+        // A PDF passed on the command line (or via "Open with") opens directly.
+        if let Some(path) = self.startup_open.take() {
+            self.open_path(ctx, path);
+        }
+        // Ctrl/⌘+O opens a PDF from anywhere.
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O))) {
+            self.open_dialog(ctx);
         }
 
         #[cfg(feature = "drive")]
@@ -697,9 +1086,13 @@ impl eframe::App for Folio {
                 .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")))
                 .collect()
         });
-        if !dropped.is_empty() {
+        if dropped.len() == 1 {
+            // A single PDF is opened straight away (and kept in the library).
+            let path = dropped.into_iter().next().unwrap();
+            self.open_path(ctx, path);
+        } else if !dropped.is_empty() {
             if matches!(self.view, View::Reader) {
-                self.view = View::Library;
+                self.close_reader_view();
             }
             self.add_pdfs(ctx, dropped);
         }
@@ -708,6 +1101,8 @@ impl eframe::App for Folio {
 
         // top bar
         let mut pick_theme: Option<&str> = None;
+        let mut want_open = false;
+        let mut want_library = false;
         egui::TopBottomPanel::top("topbar")
             .exact_height(44.0)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(14, 0)))
@@ -721,11 +1116,15 @@ impl eframe::App for Folio {
                         }
                         View::Reader => {
                             if ui.button("‹  Library").clicked() {
-                                self.view = View::Library;
+                                want_library = true;
                             }
                             if let Some(r) = &self.reader {
                                 ui.add_space(6.0);
                                 ui.label(egui::RichText::new(&r.name).color(pal.txt_dim).size(13.0));
+                                if self.data.unsaved.contains(&r.pdf_id) {
+                                    ui.label(egui::RichText::new("● unsaved highlights").color(pal.accent).size(11.0))
+                                        .on_hover_text("Highlights are kept in Folio. Save (Ctrl+S) to write them into the PDF file too.");
+                                }
                             }
                         }
                     }
@@ -744,8 +1143,12 @@ impl eframe::App for Folio {
                                 }
                             }
                         });
+                        ui.add_space(4.0);
+                        if icon::button(ui, Icon::Open, 26.0, pal.txt, pal.card_hov).on_hover_text("Open a PDF (Ctrl+O)").clicked() {
+                            want_open = true;
+                        }
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("v0.8.8 · native").color(pal.txt_dim).size(11.0));
+                        ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(pal.txt_dim).size(11.0));
 
                         // ── Google Drive sync control ─────────────────────────
                         #[cfg(feature = "drive")]
@@ -788,6 +1191,12 @@ impl eframe::App for Folio {
         if let Some(name) = pick_theme {
             self.set_theme(ctx, name);
         }
+        if want_library {
+            self.close_reader_view();
+        }
+        if want_open {
+            self.open_dialog(ctx);
+        }
 
         match self.view {
             View::Library => self.ui_library(ctx),
@@ -818,6 +1227,16 @@ impl eframe::App for Folio {
             }
         }
 
+        // Window title: the open document, flagged while it has unsaved highlights.
+        let title = match (&self.view, &self.reader) {
+            (View::Reader, Some(r)) => format!("{}{} — Folio", if self.reader_unsaved() { "● " } else { "" }, r.name),
+            _ => "Folio".to_string(),
+        };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+
         // drop hint while dragging files over the window
         if hovering_files {
             let screen = ctx.screen_rect();
@@ -826,7 +1245,7 @@ impl eframe::App for Folio {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop PDFs to add them",
+                "Drop a PDF to open it, or several to add them",
                 egui::FontId::proportional(22.0),
                 pal.accent,
             );
@@ -1334,6 +1753,8 @@ impl Folio {
             let path = pdf.path.clone();
             self.data.pdfs.retain(|p| p.id != pdf.id);
             self.data.highlights.remove(&pdf.id);
+            self.data.positions.remove(&pdf.id);
+            self.data.unsaved.remove(&pdf.id);
             self.covers.remove(&pdf.id);
             engine::forget_cover(&path);
             self.save();
@@ -1449,8 +1870,41 @@ impl Folio {
     // ── Reader ──────────────────────────────────────────────────────────────
     fn ui_reader(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
-        // toolbar
-        let mut zoom_delta = 0.0f32;
+        let now = ctx.input(|i| i.time);
+
+        // ── Keyboard shortcuts ───────────────────────────────────────────────
+        // While a text box (find, page number) has focus, editing keys belong
+        // to it: Ctrl+Z undoes typing there, Ctrl+C copies its text.
+        let typing = ctx.wants_keyboard_input();
+        let shortcut = |m: egui::Modifiers, k: egui::Key| ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(m, k)));
+        let cmd = egui::Modifiers::COMMAND;
+        let cmd_shift = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        // Shift variants first: shortcut matching ignores an extra Shift.
+        let mut want_save_copy = shortcut(cmd_shift, egui::Key::S);
+        let mut want_save = shortcut(cmd, egui::Key::S);
+        let mut want_close = shortcut(cmd, egui::Key::W);
+        let mut want_find = shortcut(cmd, egui::Key::F);
+        let zoom_in_key = shortcut(cmd, egui::Key::Plus) || shortcut(cmd, egui::Key::Equals);
+        let zoom_out_key = shortcut(cmd, egui::Key::Minus);
+        let fit_key = shortcut(cmd, egui::Key::Num0);
+        let (mut want_undo, mut want_redo, mut copy_key) = (false, false, false);
+        if !typing {
+            want_redo = shortcut(cmd_shift, egui::Key::Z) || shortcut(cmd, egui::Key::Y);
+            want_undo = shortcut(cmd, egui::Key::Z);
+            // egui turns Ctrl/⌘+C into a Copy event rather than a key press.
+            copy_key = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        }
+        let (find_next_key, find_prev_key) = ctx.input(|i| {
+            let f3 = i.key_pressed(egui::Key::F3) || (i.modifiers.command && i.key_pressed(egui::Key::G));
+            (f3 && !i.modifiers.shift, f3 && i.modifiers.shift)
+        });
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        // ── Toolbar ──────────────────────────────────────────────────────────
+        let unsaved = self.reader_unsaved();
+        let mut zoom_step = 0i32;
+        let mut zoom_set: Option<f32> = None;
+        let mut fit_set: Option<Fit> = None;
         let mut do_copy = false;
         let mut toggle_outline = false;
         egui::TopBottomPanel::top("reader-tb")
@@ -1462,86 +1916,222 @@ impl Folio {
                         toggle_outline = true;
                     }
                     ui.separator();
-                    if let Some(r) = &mut self.reader {
-                        let total = if r.page_count == 0 { "…".to_string() } else { r.page_count.to_string() };
-                        ui.label(egui::RichText::new(format!("Page {} / {}", r.current_page, total)).color(pal.txt_dim).size(12.0));
+                    let Some(r) = &mut self.reader else { return };
+
+                    // File: save into the PDF, or to a new file.
+                    let save_tint = if unsaved { pal.accent } else { pal.txt };
+                    let save_tip = if r.saving {
+                        "Saving…"
+                    } else if unsaved {
+                        "Save highlights into the PDF (Ctrl+S)"
+                    } else {
+                        "Save (Ctrl+S) — no unsaved changes"
+                    };
+                    let save_resp = icon::button(ui, Icon::Save, 26.0, save_tint, pal.card_hov).on_hover_text(save_tip);
+                    if unsaved {
+                        let c = save_resp.rect.right_top() + Vec2::new(-5.0, 5.0);
+                        ui.painter().circle_filled(c, 3.0, pal.accent);
+                    }
+                    if save_resp.clicked() {
+                        want_save = true;
+                    }
+                    let more = icon::button(ui, Icon::DotsV, 22.0, pal.txt_dim, pal.card_hov).on_hover_text("More");
+                    let more_id = ui.make_persistent_id("reader-more");
+                    if more.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(more_id));
+                    }
+                    egui::popup_below_widget(ui, more_id, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                        ui.set_min_width(210.0);
+                        if ui.add(egui::Button::new("Save").shortcut_text("Ctrl+S")).clicked() {
+                            want_save = true;
+                        }
+                        if ui.add(egui::Button::new("Save a copy…").shortcut_text("Ctrl+Shift+S")).clicked() {
+                            want_save_copy = true;
+                        }
                         ui.separator();
-                        if ui.button(" −  ").clicked() { zoom_delta = -0.2; }
-                        ui.label(egui::RichText::new(format!("{}%", (r.zoom * 100.0).round() as i32)).color(pal.txt_dim).size(12.0));
-                        if ui.button(" +  ").clicked() { zoom_delta = 0.2; }
+                        if ui.add(egui::Button::new("Find…").shortcut_text("Ctrl+F")).clicked() {
+                            want_find = true;
+                        }
                         ui.separator();
-                        // ISOTYPE tool selector: one pictogram per pointer mode.
-                        let active_bg = pal.accent.gamma_multiply(0.32);
-                        for (t, ic, tip) in [
-                            (ReaderTool::Pan, Icon::Hand, "Pan, drag to move the page (1)"),
-                            (ReaderTool::Select, Icon::Cursor, "Select text (2)"),
-                            (ReaderTool::Highlight, Icon::Marker, "Select & highlight (3)"),
-                        ] {
-                            if icon::toggle(ui, ic, 26.0, pal.txt, active_bg, pal.card_hov, r.tool == t)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                r.tool = t;
+                        if ui.add(egui::Button::new("Close document").shortcut_text("Ctrl+W")).clicked() {
+                            want_close = true;
+                        }
+                    });
+                    ui.separator();
+
+                    // Edit: undo / redo highlight changes.
+                    let dim = pal.txt_dim.gamma_multiply(0.5);
+                    let undo_c = if r.undo.is_empty() { dim } else { pal.txt };
+                    if icon::button(ui, Icon::Undo, 26.0, undo_c, pal.card_hov).on_hover_text("Undo (Ctrl+Z)").clicked() {
+                        want_undo = true;
+                    }
+                    let redo_c = if r.redo.is_empty() { dim } else { pal.txt };
+                    if icon::button(ui, Icon::Redo, 26.0, redo_c, pal.card_hov).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() {
+                        want_redo = true;
+                    }
+                    ui.separator();
+
+                    let total = if r.page_count == 0 { "…".to_string() } else { r.page_count.to_string() };
+                    ui.label(egui::RichText::new(format!("Page {} / {}", r.current_page, total)).color(pal.txt_dim).size(12.0));
+                    ui.separator();
+
+                    // View: zoom out / level (with presets) / in, and fit modes.
+                    if ui.button(" −  ").on_hover_text("Zoom out (Ctrl+−)").clicked() {
+                        zoom_step = -1;
+                    }
+                    let pct = format!("{}%", (r.zoom * 100.0).round() as i32);
+                    ui.menu_button(egui::RichText::new(pct).color(pal.txt_dim).size(12.0), |ui| {
+                        for &z in ZOOM_PRESETS {
+                            if ui.selectable_label((r.zoom - z).abs() < 0.005, format!("{}%", (z * 100.0) as i32)).clicked() {
+                                zoom_set = Some(z);
+                                ui.close_menu();
                             }
                         }
-                        // The highlight palette appears only once the marker is
-                        // chosen, rather than always occupying the toolbar.
-                        if r.tool == ReaderTool::Highlight {
-                            ui.separator();
-                            for c in HL_COLORS {
-                                let sel = &r.hl_color == c;
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                                ui.painter().circle_filled(rect.center(), 8.0, parse_hex(c));
-                                if sel {
-                                    ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(2.0_f32, pal.txt));
-                                }
-                                if resp.clicked() { r.hl_color = c.to_string(); }
-                            }
+                        ui.separator();
+                        if ui.selectable_label(r.fit == Some(Fit::Width), "Fit width").clicked() {
+                            fit_set = Some(Fit::Width);
+                            ui.close_menu();
                         }
-                        if r.selection.as_ref().map(|s| !s.text.is_empty()).unwrap_or(false) {
-                            ui.separator();
-                            if ui.button("Copy").clicked() { do_copy = true; }
+                        if ui.selectable_label(r.fit == Some(Fit::Page), "Fit page").clicked() {
+                            fit_set = Some(Fit::Page);
+                            ui.close_menu();
+                        }
+                    });
+                    if ui.button(" +  ").on_hover_text("Zoom in (Ctrl++)").clicked() {
+                        zoom_step = 1;
+                    }
+                    let active_bg = pal.accent.gamma_multiply(0.32);
+                    if icon::toggle(ui, Icon::FitWidth, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Width))
+                        .on_hover_text("Fit width (Ctrl+0)")
+                        .clicked()
+                    {
+                        fit_set = Some(Fit::Width);
+                    }
+                    if icon::toggle(ui, Icon::FitPage, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Page))
+                        .on_hover_text("Fit page")
+                        .clicked()
+                    {
+                        fit_set = Some(Fit::Page);
+                    }
+                    ui.separator();
+
+                    // ISOTYPE tool selector: one pictogram per pointer mode.
+                    for (t, ic, tip) in [
+                        (ReaderTool::Pan, Icon::Hand, "Pan, drag to move the page (1)"),
+                        (ReaderTool::Select, Icon::Cursor, "Select text (2)"),
+                        (ReaderTool::Highlight, Icon::Marker, "Select & highlight (3)"),
+                    ] {
+                        if icon::toggle(ui, ic, 26.0, pal.txt, active_bg, pal.card_hov, r.tool == t)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            r.tool = t;
                         }
                     }
+                    // The highlight palette appears only once the marker is
+                    // chosen, rather than always occupying the toolbar.
+                    if r.tool == ReaderTool::Highlight {
+                        ui.separator();
+                        for c in HL_COLORS {
+                            let sel = &r.hl_color == c;
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                            ui.painter().circle_filled(rect.center(), 8.0, parse_hex(c));
+                            if sel {
+                                ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(2.0_f32, pal.txt));
+                            }
+                            if resp.clicked() {
+                                r.hl_color = c.to_string();
+                            }
+                        }
+                    }
+                    if r.selection.as_ref().map(|s| !s.text.is_empty()).unwrap_or(false) {
+                        ui.separator();
+                        if ui.button("Copy").clicked() {
+                            do_copy = true;
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon::toggle(ui, Icon::Search, 26.0, pal.txt, active_bg, pal.card_hov, r.find.open)
+                            .on_hover_text("Find in document (Ctrl+F)")
+                            .clicked()
+                        {
+                            if r.find.open {
+                                close_find(&self.worker, r);
+                            } else {
+                                want_find = true;
+                            }
+                        }
+                    });
                 });
             });
 
+        // ── Apply toolbar / keyboard actions ─────────────────────────────────
         if toggle_outline {
             self.show_outline = !self.show_outline;
         }
-        if zoom_delta != 0.0 {
-            if let Some(r) = &mut self.reader {
-                r.zoom = (r.zoom + zoom_delta).clamp(0.5, 4.0);
-            }
+        if want_close {
+            self.close_reader_view();
+            return;
         }
-        if do_copy {
-            if let Some(r) = &self.reader {
-                if let Some(sel) = &r.selection {
-                    ctx.copy_text(sel.text.clone());
-                }
-            }
-            self.toast(ctx, "Copied");
+        if want_save_copy {
+            self.save_document(ctx, true);
+        } else if want_save {
+            self.save_document(ctx, false);
         }
-
-        // keyboard: Ctrl+C copy, Ctrl +/- zoom
-        let (copy_key, zin, zout) = ctx.input(|i| (
-            i.modifiers.command && i.key_pressed(egui::Key::C),
-            i.modifiers.command && i.key_pressed(egui::Key::Plus),
-            i.modifiers.command && i.key_pressed(egui::Key::Minus),
-        ));
-        if copy_key {
-            if let Some(r) = &self.reader {
-                if let Some(sel) = &r.selection { ctx.copy_text(sel.text.clone()); }
+        if want_redo {
+            self.redo(ctx);
+        } else if want_undo {
+            self.undo(ctx);
+        }
+        if do_copy || copy_key {
+            let text = self.reader.as_ref().and_then(|r| r.selection.as_ref()).map(|s| s.text.clone()).filter(|t| !t.is_empty());
+            if let Some(text) = text {
+                ctx.copy_text(text);
+                self.toast(ctx, "Copied");
             }
         }
         if let Some(r) = &mut self.reader {
-            if zin { r.zoom = (r.zoom + 0.2).clamp(0.5, 4.0); }
-            if zout { r.zoom = (r.zoom - 0.2).clamp(0.5, 4.0); }
+            if zoom_in_key {
+                zoom_step = 1;
+            }
+            if zoom_out_key {
+                zoom_step = -1;
+            }
+            if fit_key {
+                fit_set = Some(Fit::Width);
+            }
+            if zoom_step != 0 {
+                zoom_set = Some(step_zoom(r.zoom, zoom_step));
+            }
+            if let Some(z) = zoom_set {
+                r.fit = None;
+                r.pending_zoom = Some(z);
+            }
+            if let Some(f) = fit_set {
+                r.fit = Some(f);
+            }
+            if want_find {
+                r.find.open = true;
+                r.find.focus = true;
+            }
+            if r.find.open && !r.find.hits.is_empty() && (find_next_key || find_prev_key) {
+                find_step(r, if find_prev_key { -1 } else { 1 });
+            }
+            if escape {
+                if r.find.open {
+                    close_find(&self.worker, r);
+                } else if r.pending_delete.is_some() {
+                    r.pending_delete = None;
+                } else {
+                    r.selection = None;
+                }
+            }
         }
 
         // Number keys switch tools — but not while a text field (the page jump
         // box) is focused, where they are ordinary input.
-        if ctx.memory(|m| m.focused()).is_none() {
+        if !typing {
             let (t1, t2, t3) = ctx.input(|i| (
                 i.key_pressed(egui::Key::Num1),
                 i.key_pressed(egui::Key::Num2),
@@ -1552,6 +2142,80 @@ impl Folio {
                 if t2 { r.tool = ReaderTool::Select; }
                 if t3 { r.tool = ReaderTool::Highlight; }
             }
+        }
+
+        // ── Find bar ─────────────────────────────────────────────────────────
+        if self.reader.as_ref().is_some_and(|r| r.find.open) {
+            egui::TopBottomPanel::top("find-bar")
+                .exact_height(36.0)
+                .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)).stroke(Stroke::new(1.0_f32, pal.border)))
+                .show(ctx, |ui| {
+                    let Some(r) = &mut self.reader else { return };
+                    ui.horizontal_centered(|ui| {
+                        let (sr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        icon::draw(ui.painter(), Icon::Search, sr, pal.txt_dim);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut r.find.query)
+                                .id(egui::Id::new("find-input"))
+                                .desired_width(260.0)
+                                .hint_text(egui::RichText::new("Find in document").color(pal.txt_dim.gamma_multiply(0.55))),
+                        );
+                        if std::mem::take(&mut r.find.focus) {
+                            resp.request_focus();
+                        }
+                        if resp.changed() {
+                            r.find.edited_at = now;
+                        }
+                        // Enter: search for new text, otherwise go to the next
+                        // match (Shift+Enter: previous). Focus stays in the box.
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if r.find.query != r.find.sent {
+                                start_search(&self.worker, r);
+                            } else if !r.find.hits.is_empty() {
+                                find_step(r, if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
+                            }
+                            resp.request_focus();
+                        }
+                        // Search as you type, once typing pauses.
+                        if r.find.query != r.find.sent {
+                            let wait = 0.35 - (now - r.find.edited_at);
+                            if wait <= 0.0 {
+                                start_search(&self.worker, r);
+                            } else {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                            }
+                        }
+
+                        let status = if r.find.sent.trim().is_empty() {
+                            String::new()
+                        } else if r.find.hits.is_empty() {
+                            if r.find.done { "No matches".to_string() } else { "Searching…".to_string() }
+                        } else {
+                            let more = if r.find.done { "" } else { "+" };
+                            match r.find.current {
+                                Some(c) => format!("{} of {}{more}", c + 1, r.find.hits.len()),
+                                None => format!("{}{more} matches", r.find.hits.len()),
+                            }
+                        };
+                        ui.label(egui::RichText::new(status).color(pal.txt_dim).size(12.0));
+                        let nav_c = if r.find.hits.is_empty() { pal.txt_dim.gamma_multiply(0.5) } else { pal.txt };
+                        if icon::button(ui, Icon::ChevronUp, 24.0, nav_c, pal.card_hov).on_hover_text("Previous match (Shift+Enter)").clicked()
+                            && !r.find.hits.is_empty()
+                        {
+                            find_step(r, -1);
+                        }
+                        if icon::button(ui, Icon::Chevron, 24.0, nav_c, pal.card_hov).on_hover_text("Next match (Enter)").clicked()
+                            && !r.find.hits.is_empty()
+                        {
+                            find_step(r, 1);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon::button(ui, Icon::Close, 22.0, pal.txt_dim, pal.card_hov).on_hover_text("Close (Esc)").clicked() {
+                                close_find(&self.worker, r);
+                            }
+                        });
+                    });
+                });
         }
 
         // Okular-style contents panel: jump-to-page + table of contents.
@@ -1583,7 +2247,7 @@ impl Folio {
             let go = ui.small_button("Go").clicked();
             if (enter || go) && r.page_count > 0 {
                 if let Ok(n) = r.jump_input.trim().parse::<u32>() {
-                    r.scroll_to_page = Some(n.clamp(1, r.page_count));
+                    r.scroll_to = Some((n.clamp(1, r.page_count), 0.0));
                 }
             }
             ui.label(egui::RichText::new(format!("/ {}", if r.page_count == 0 { "…".into() } else { r.page_count.to_string() })).color(pal.txt_dim).size(11.0));
@@ -1689,14 +2353,14 @@ impl Folio {
             }
         }
         if let Some(p) = jump {
-            r.scroll_to_page = Some(p.clamp(1, r.page_count.max(1)));
+            r.scroll_to = Some((p.clamp(1, r.page_count.max(1)), 0.0));
         }
     }
 
     /// Ctrl/⌘ + scroll (or trackpad pinch) zoom, anchored under the cursor.
     /// Returns a forced vertical scroll offset for this frame that keeps the
     /// point under the pointer visually fixed, or `None` if nothing zoomed.
-    fn apply_scroll_zoom(&mut self, ctx: &egui::Context, viewport_top: f32) -> Option<f32> {
+    fn apply_scroll_zoom(&mut self, ctx: &egui::Context, viewport_top: f32, now: f64) -> Option<f32> {
         let (zoom_delta, hover) = ctx.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         // On Linux, egui's zoom_delta is always 1.0 for a trackpad pinch (winit
         // never delivers the gesture), so fold in the factor our libinput reader
@@ -1711,51 +2375,33 @@ impl Folio {
         }
         let hover = hover?;
         let r = self.reader.as_mut()?;
-        let old = r.zoom;
-        let new = (old * zoom_delta).clamp(0.5, 5.0);
-        if (new - old).abs() < 1e-4 {
+        if r.page_count == 0 {
             return None;
         }
-        // Keep the content point under the cursor fixed. The page column scales
-        // by new/old, but the 12px top pad and 10px inter-page gaps are fixed —
-        // so map the cursor's content-y through the real layout, not a flat
-        // multiply (which drifts badly deep in a long document).
+        r.fit = None; // a manual zoom ends fit-to-window
         let anchor = (hover.y - viewport_top).max(0.0);
-        let target = r.scroll_offset + anchor;
-        let default = r.default_size;
-        let (mut y_old, mut y_new) = (12.0f32, 12.0f32);
-        let mut mapped = None;
-        for slot in &r.pages {
-            let (_, h) = slot.size_pts.unwrap_or(default);
-            let (po, pn) = (h * old, h * new);
-            if target < y_old + po {
-                let frac = if po > 0.0 { (target - y_old).max(0.0) / po } else { 0.0 };
-                mapped = Some(y_new + frac * pn);
-                break;
-            }
-            if target < y_old + po + 10.0 {
-                mapped = Some(y_new + pn + (target - y_old - po)); // inside a fixed gap
-                break;
-            }
-            y_old += po + 10.0;
-            y_new += pn + 10.0;
-        }
-        r.zoom = new;
-        let content_new = mapped.unwrap_or_else(|| target * (new / old));
-        Some((content_new - anchor).max(0.0))
+        zoom_to(r, r.zoom * zoom_delta, anchor, now)
     }
 
     fn ui_pages(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pal = self.pal;
-        // Ctrl/⌘ + scroll (or trackpad pinch) zooms, anchored under the cursor —
-        // must run before we snapshot `zoom`, and it may force a scroll offset.
-        let viewport_top = ui.max_rect().top();
+        let ppp = ctx.pixels_per_point();
+        let now = ctx.input(|i| i.time);
+        // Largest bitmap the GPU accepts (capped: beyond this, memory dominates).
+        let max_side = (ctx.input(|i| i.max_texture_side) as f32).min(8192.0);
+        let viewport = ui.max_rect();
+        let viewport_top = viewport.top();
         // The "current page" is the one crossing this reading line (a little below
         // the very top), so a thin sliver of the previous page is not counted.
-        let ref_line = viewport_top + ui.max_rect().height() * 0.15;
-        let mut forced_offset = self.apply_scroll_zoom(ctx, viewport_top);
+        let ref_line = viewport_top + viewport.height() * 0.15;
+        let nav = if ctx.wants_keyboard_input() { Nav::default() } else { read_nav(ctx, viewport.height()) };
 
-        let Some(reader) = self.reader.as_ref() else { return };
+        // Ctrl/⌘ + scroll (or trackpad pinch) zooms, anchored under the cursor —
+        // must run before we snapshot `zoom`, and it may force a scroll offset.
+        let mut forced_offset = self.apply_scroll_zoom(ctx, viewport_top, now);
+
+        let Some(reader) = self.reader.as_mut() else { return };
+        reader.viewport = viewport.size();
 
         if let Some(err) = &reader.open_failed {
             ui.centered_and_justified(|ui| {
@@ -1771,6 +2417,34 @@ impl Folio {
             return;
         }
 
+        // Explicit zoom (toolbar / keyboard), anchored at the viewport centre.
+        if let Some(z) = reader.pending_zoom.take() {
+            if let Some(off) = zoom_to(reader, z, viewport.height() * 0.5, now) {
+                forced_offset = Some(off);
+            }
+        }
+        // Fit modes follow the window: re-fit whenever the viewport changes.
+        if let Some(fit) = reader.fit {
+            if let Some(z) = fit_zoom(reader, fit, viewport.size()) {
+                if (z - reader.zoom).abs() > 0.002 {
+                    if let Some(off) = zoom_to(reader, z, 0.0, now) {
+                        forced_offset = Some(off);
+                    }
+                }
+            }
+        }
+        // Keyboard page navigation becomes a jump target.
+        if let Some(g) = nav.goto {
+            let n = reader.page_count;
+            let target = match g {
+                Goto::First => 1,
+                Goto::Last => n,
+                Goto::Prev => reader.current_page.saturating_sub(1).max(1),
+                Goto::Next => (reader.current_page + 1).min(n),
+            };
+            reader.scroll_to = Some((target, 0.0));
+        }
+
         let zoom = reader.zoom;
         let tool = reader.tool;
         let path = reader.path.clone();
@@ -1779,28 +2453,31 @@ impl Folio {
         let default_size = reader.default_size;
         let page_count = reader.page_count;
         let highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
-
-        let reader = self.reader.as_mut().unwrap();
+        // Hold re-renders until the zoom has stopped changing.
+        let since_zoom = now - reader.zoom_changed_at;
+        let zoom_settled = since_zoom >= RERENDER_DELAY;
+        let mut wake_in: Option<f64> = None;
 
         let mut new_selection: Option<Selection> = None;
-        let mut save_highlight: Option<PdfHighlight> = None;
-        let mut remove_highlight: Option<String> = None;
+        let mut edits: Vec<Edit> = Vec::new();
         let mut start_confirm: Option<(String, Pos2)> = None; // clicked a highlight → ask
         let mut deselect = false; // a plain click on empty text clears the selection
         let mut requests: Vec<Req> = Vec::new();
         let mut top_visible_page = reader.current_page;
         let mut first_visible_set = false;
 
-        // A pending page jump (from the contents panel) wins over zoom anchoring:
-        // sum the heights of the pages above the target to get its scroll offset.
-        if let Some(target) = reader.scroll_to_page.take() {
-            let mut y = 12.0f32; // matches the top padding added before the first page
+        // A pending jump (contents, page box, keyboard, find) wins over zoom
+        // anchoring: sum the heights of the pages above the target.
+        if let Some((target, y_pts)) = reader.scroll_to.take() {
             let n = (target.saturating_sub(1) as usize).min(reader.pages.len());
+            let mut y = TOP_PAD; // matches the top padding added before the first page
             for slot in &reader.pages[..n] {
                 let (_, h) = slot.size_pts.unwrap_or(default_size);
-                y += h * zoom + 10.0; // page height + inter-page spacing
+                y += h * zoom + PAGE_GAP;
             }
-            forced_offset = Some(y);
+            // A spot inside the page lands a third of the way down the view.
+            let off = if y_pts > 0.0 { y + y_pts * zoom - viewport.height() * 0.3 } else { y };
+            forced_offset = Some(off.max(0.0));
             reader.current_page = target;
         }
 
@@ -1811,239 +2488,286 @@ impl Folio {
         if let Some(off) = forced_offset {
             area = area.vertical_scroll_offset(off);
         }
-        let area_out = area
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    // Zero egui's automatic item-spacing so the page column's
-                    // layout advance is exactly `height*zoom + 10` per page —
-                    // matching the jump-to-page and zoom-anchor math below.
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add_space(12.0);
-                    for idx in 0..page_count {
-                        let slot = &mut reader.pages[idx as usize];
-                        let (w_pts, h_pts) = slot.size_pts.unwrap_or(default_size);
-                        let disp = Vec2::new(w_pts * zoom, h_pts * zoom);
-                        // Build the line index once glyphs are available.
-                        if slot.lines.is_none() && slot.chars.is_some() {
-                            slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
-                        }
+        let area_out = area.show(ui, |ui| {
+            if nav.delta != 0.0 {
+                // Animated, like a wheel scroll (positive delta moves content down).
+                ui.scroll_with_delta(Vec2::new(0.0, -nav.delta));
+            }
+            let clip = ui.clip_rect();
+            // Pages within one screen of the viewport are rendered ahead of
+            // time, so scrolling reveals finished pages instead of blanks.
+            // Bitmaps further than three screens away are released.
+            let prefetch_zone = clip.expand2(Vec2::new(0.0, clip.height()));
+            let keep_zone = clip.expand2(Vec2::new(0.0, clip.height() * 3.0));
+            ui.vertical_centered(|ui| {
+                // Zero egui's automatic item-spacing so the page column's
+                // layout advance is exactly `height*zoom + PAGE_GAP` per page —
+                // matching the jump-to-page and zoom-anchor math.
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.add_space(TOP_PAD);
+                for idx in 0..page_count {
+                    let slot = &mut reader.pages[idx as usize];
+                    let (w_pts, h_pts) = slot.size_pts.unwrap_or(default_size);
+                    let disp = Vec2::new(w_pts * zoom, h_pts * zoom);
+                    // Build the line index once glyphs are available.
+                    if slot.lines.is_none() && slot.chars.is_some() {
+                        slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
+                    }
 
-                        // In Pan mode the page only senses hover, so drags fall
-                        // through to the scroll area and move the page.
-                        let sense = if tool == ReaderTool::Pan { Sense::hover() } else { Sense::click_and_drag() };
-                        let (rect, resp) = ui.allocate_exact_size(disp, sense);
-                        let visible = ui.is_rect_visible(rect);
-                        // Current page = the first one reaching past the reading line.
-                        if !first_visible_set && rect.bottom() > ref_line {
-                            top_visible_page = idx + 1;
-                            first_visible_set = true;
-                        }
+                    // In Pan mode the page only senses hover, so drags fall
+                    // through to the scroll area and move the page.
+                    let sense = if tool == ReaderTool::Pan { Sense::hover() } else { Sense::click_and_drag() };
+                    let (rect, resp) = ui.allocate_exact_size(disp, sense);
+                    let visible = clip.intersects(rect);
+                    // Current page = the first one reaching past the reading line.
+                    if !first_visible_set && rect.bottom() > ref_line {
+                        top_visible_page = idx + 1;
+                        first_visible_set = true;
+                    }
 
-                        if visible {
-                            // (re)render texture at the current zoom if needed
-                            if (slot.texture.is_none() || (slot.rendered_zoom - zoom).abs() > 0.001)
-                                && (slot.requested_zoom - zoom).abs() > 0.001
-                            {
-                                requests.push(Req::Render { path: path.clone(), page: idx, scale: zoom });
-                                slot.requested_zoom = zoom;
-                            }
-                            if slot.chars.is_none() && !slot.chars_requested {
-                                requests.push(Req::Chars { path: path.clone(), page: idx });
-                                slot.chars_requested = true;
-                            }
-
-                            let p = ui.painter_at(rect);
-                            p.rect_filled(rect, CornerRadius::same(2), Color32::WHITE);
-                            if let Some(tex) = &slot.texture {
-                                p.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    // Render at the screen's real pixel density (zoom × HiDPI
+                    // scale) so one bitmap pixel maps to one screen pixel.
+                    let ideal_scale = zoom * ppp;
+                    let target = page_scale(w_pts, h_pts, ideal_scale, max_side);
+                    if visible || prefetch_zone.intersects(rect) {
+                        let stale = (slot.rendered_scale - target).abs() > 1e-3;
+                        let unrequested = (slot.requested_scale - target).abs() > 1e-3;
+                        if slot.texture.is_none() || stale {
+                            if !unrequested {
+                                // already on its way
+                            } else if slot.texture.is_none() || zoom_settled {
+                                requests.push(Req::Render { path: path.clone(), page: idx, scale: target, prefetch: !visible });
+                                slot.requested_scale = target;
                             } else {
-                                p.text(rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
+                                // Showing a stretched bitmap: re-render once the zoom settles.
+                                let wait = RERENDER_DELAY - since_zoom;
+                                wake_in = Some(wake_in.map_or(wait, |w: f64| w.min(wait)));
                             }
+                        }
+                    } else if !keep_zone.intersects(rect) && slot.texture.is_some() {
+                        slot.texture = None;
+                        slot.rendered_scale = -1.0;
+                        slot.requested_scale = -1.0;
+                    }
 
-                            // draw stored highlights for this page
-                            for hl in highlights.iter().filter(|h| h.page == idx + 1) {
-                                let col = parse_hex(&hl.color).gamma_multiply(0.42);
-                                for r in &hl.rects {
-                                    let hr = Rect::from_min_size(
-                                        Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y),
-                                        Vec2::new(r.w * disp.x, r.h * disp.y),
+                    if !visible {
+                        ui.add_space(PAGE_GAP);
+                        continue;
+                    }
+                    if slot.chars.is_none() && !slot.chars_requested {
+                        requests.push(Req::Chars { path: path.clone(), page: idx });
+                        slot.chars_requested = true;
+                    }
+
+                    // Snap the page to the physical pixel grid: a bitmap drawn
+                    // at a fractional position is resampled by the GPU, which
+                    // smears thin text strokes — the main source of blur at
+                    // ordinary zoom levels (smooth scrolling ends on fractions).
+                    let min = Pos2::new((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
+                    let exact = slot.texture.as_ref().filter(|_| {
+                        (slot.rendered_scale - target).abs() <= 1e-3 && (target - ideal_scale).abs() <= 1e-3
+                    });
+                    let page_rect = match exact {
+                        Some(tex) => {
+                            let [tw, th] = tex.size();
+                            Rect::from_min_size(min, Vec2::new(tw as f32 / ppp, th as f32 / ppp))
+                        }
+                        None => Rect::from_min_size(min, disp),
+                    };
+
+                    let p = ui.painter().clone();
+                    // Soft drop shadow lifts the sheet off the background.
+                    p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
+                    p.rect_filled(page_rect, CornerRadius::ZERO, Color32::WHITE);
+                    if let Some(tex) = &slot.texture {
+                        p.image(tex.id(), page_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    } else {
+                        p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
+                    }
+
+                    // draw stored highlights for this page
+                    for hl in highlights.iter().filter(|h| h.page == idx + 1) {
+                        let col = parse_hex(&hl.color).gamma_multiply(0.42);
+                        for r in &hl.rects {
+                            let hr = Rect::from_min_size(
+                                Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y),
+                                Vec2::new(r.w * disp.x, r.h * disp.y),
+                            );
+                            p.rect_filled(hr, CornerRadius::same(2), col);
+                        }
+                    }
+
+                    // find matches: all in soft amber, the current one stronger
+                    for (hi, (_, rects)) in reader.find.hits.iter().enumerate().filter(|(_, (pg, _))| *pg == idx) {
+                        let current = reader.find.current == Some(hi);
+                        let fill = if current {
+                            Color32::from_rgba_unmultiplied(0xff, 0x8c, 0x00, 110)
+                        } else {
+                            Color32::from_rgba_unmultiplied(0xff, 0xc8, 0x3c, 70)
+                        };
+                        for &(x0, y0, x1, y1) in rects {
+                            let mr = Rect::from_min_max(
+                                Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
+                                Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
+                            )
+                            .expand(1.0);
+                            p.rect_filled(mr, CornerRadius::same(2), fill);
+                            if current {
+                                p.rect_stroke(mr, CornerRadius::same(2), Stroke::new(1.5_f32, Color32::from_rgb(0xe0, 0x6c, 0x00)), egui::StrokeKind::Outside);
+                            }
+                        }
+                    }
+
+                    // selection overlay (only for the page holding the selection).
+                    // Translucent blue ribbon, à la Okular: one uniform-height row
+                    // per text line, from the first to the last selected glyph.
+                    if let Some(sel) = &reader.selection {
+                        if sel.page == idx + 1 {
+                            if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
+                                for (x0, y0, x1, y1) in selection_rects(chars, lines, sel.start, sel.end) {
+                                    let sr = Rect::from_min_max(
+                                        Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
+                                        Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
                                     );
-                                    p.rect_filled(hr, CornerRadius::same(2), col);
+                                    p.rect_filled(sr, CornerRadius::same(2), pal.select_fill);
                                 }
                             }
+                        }
+                    }
 
-                            // selection overlay (only for the page holding the selection).
-                            // Translucent blue ribbon, à la Okular: one uniform-height row
-                            // per text line, from the first to the last selected glyph.
-                            if let Some(sel) = &reader.selection {
-                                if sel.page == idx + 1 {
-                                    if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
-                                        for (x0, y0, x1, y1) in selection_rects(chars, lines, sel.start, sel.end) {
-                                            let sr = Rect::from_min_max(
-                                                Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
-                                                Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
-                                            );
-                                            p.rect_filled(sr, CornerRadius::same(2), pal.select_fill);
-                                        }
-                                    }
+                    // Pan mode: no text interaction, just a grab cursor;
+                    // the drag is consumed by the scroll area.
+                    if tool == ReaderTool::Pan {
+                        if resp.hovered() {
+                            let down = ui.input(|i| i.pointer.primary_down());
+                            ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                        }
+                    }
+                    // text interaction: I-beam cursor, drag-select, word-select, hit-testing
+                    else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
+                        // Which stored highlight (if any) is under a page-point position?
+                        let over_highlight = |pos: Pos2| -> Option<String> {
+                            let fx = (pos.x - rect.left()) / disp.x;
+                            let fy = (pos.y - rect.top()) / disp.y;
+                            highlights
+                                .iter()
+                                .filter(|h| h.page == idx + 1)
+                                .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
+                                .map(|h| h.id.clone())
+                        };
+                        // Pointer position → caret index (0..=len) in page points.
+                        let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
+                        // A selection range → a highlight in normalised page coordinates.
+                        let make_highlight = |page: u32, a: usize, b: usize, color: &str| PdfHighlight {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            page,
+                            rects: selection_rects(chars, lines, a, b)
+                                .into_iter()
+                                .map(|(x0, y0, x1, y1)| HighlightRect { x: x0 / w_pts, y: y0 / h_pts, w: (x1 - x0) / w_pts, h: (y1 - y0) / h_pts })
+                                .collect(),
+                            color: color.to_string(),
+                        };
+
+                        // Desktop-style cursor: I-beam over text, hand over a highlight.
+                        if resp.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                        } else if resp.hovered() {
+                            let on_hl = resp.hover_pos().and_then(&over_highlight).is_some();
+                            ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+                        }
+
+                        if resp.triple_clicked() {
+                            // Triple-click selects the whole line under the pointer.
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let px = (pos.x - rect.left()) / zoom;
+                                let py = (pos.y - rect.top()) / zoom;
+                                if let Some(ci) = char_at(chars, lines, px, py) {
+                                    let (lo, hi) = line_range(lines, ci);
+                                    let text = selection_text(chars, lo, hi);
+                                    new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
                                 }
                             }
-
-                            // Pan mode: no text interaction, just a grab cursor;
-                            // the drag is consumed by the scroll area.
-                            if tool == ReaderTool::Pan {
-                                if resp.hovered() {
-                                    let down = ui.input(|i| i.pointer.primary_down());
-                                    ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                        } else if resp.double_clicked() {
+                            // Double-click selects the whole word under the pointer.
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let px = (pos.x - rect.left()) / zoom;
+                                let py = (pos.y - rect.top()) / zoom;
+                                if let Some(ci) = char_at(chars, lines, px, py) {
+                                    let (lo, hi) = word_range(chars, ci);
+                                    let text = selection_text(chars, lo, hi);
+                                    new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
                                 }
                             }
-                            // text interaction: I-beam cursor, drag-select, word-select, hit-testing
-                            else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
-                                // Which stored highlight (if any) is under a page-point position?
-                                let over_highlight = |pos: Pos2| -> Option<String> {
-                                    let fx = (pos.x - rect.left()) / disp.x;
-                                    let fy = (pos.y - rect.top()) / disp.y;
-                                    highlights
-                                        .iter()
-                                        .filter(|h| h.page == idx + 1)
-                                        .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
-                                        .map(|h| h.id.clone())
-                                };
-                                // Pointer position → caret index (0..=len) in page points.
-                                let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
-
-                                // Desktop-style cursor: I-beam over text, hand over a highlight.
-                                if resp.dragged() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-                                } else if resp.hovered() {
-                                    let on_hl = resp.hover_pos().and_then(&over_highlight).is_some();
-                                    ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+                        } else if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let c = caret(pos);
+                                new_selection = Some(Selection { page: idx + 1, start: c, end: c, text: String::new() });
+                            }
+                        } else if resp.dragged() {
+                            if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos(), &reader.selection) {
+                                if cur.page == idx + 1 {
+                                    new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
                                 }
-
-                                if resp.triple_clicked() {
-                                    // Triple-click selects the whole line under the pointer.
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let px = (pos.x - rect.left()) / zoom;
-                                        let py = (pos.y - rect.top()) / zoom;
-                                        if let Some(ci) = char_at(chars, lines, px, py) {
-                                            let (lo, hi) = line_range(lines, ci);
-                                            let text = selection_text(chars, lo, hi);
-                                            new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
-                                        }
-                                    }
-                                } else if resp.double_clicked() {
-                                    // Double-click selects the whole word under the pointer.
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let px = (pos.x - rect.left()) / zoom;
-                                        let py = (pos.y - rect.top()) / zoom;
-                                        if let Some(ci) = char_at(chars, lines, px, py) {
-                                            let (lo, hi) = word_range(chars, ci);
-                                            let text = selection_text(chars, lo, hi);
-                                            new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
-                                        }
-                                    }
-                                } else if resp.drag_started() {
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        let c = caret(pos);
-                                        new_selection = Some(Selection { page: idx + 1, start: c, end: c, text: String::new() });
-                                    }
-                                } else if resp.dragged() {
-                                    if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos(), &reader.selection) {
-                                        if cur.page == idx + 1 {
-                                            new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
-                                        }
-                                    }
-                                } else if resp.clicked() {
-                                    // Click a highlight → ask for confirmation near the
-                                    // cursor; click empty text → clear the selection.
-                                    if let Some(pos) = resp.interact_pointer_pos() {
-                                        match over_highlight(pos) {
-                                            Some(id) => start_confirm = Some((id, pos)),
-                                            None => deselect = true,
-                                        }
-                                    }
+                            }
+                        } else if resp.clicked() {
+                            // Click a highlight → ask for confirmation near the
+                            // cursor; click empty text → clear the selection.
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                match over_highlight(pos) {
+                                    Some(id) => start_confirm = Some((id, pos)),
+                                    None => deselect = true,
                                 }
+                            }
+                        }
 
-                                // finished a drag → materialise selection text, and
-                                // in Highlight mode apply the highlight immediately.
-                                if resp.drag_stopped() {
-                                    if let Some(cur) = &reader.selection {
-                                        if cur.page == idx + 1 {
-                                            let text = selection_text(chars, cur.start, cur.end);
-                                            if tool == ReaderTool::Highlight && !text.is_empty() {
-                                                let rects = selection_rects(chars, lines, cur.start, cur.end)
-                                                    .into_iter()
-                                                    .map(|(x0, y0, x1, y1)| HighlightRect {
-                                                        x: x0 / w_pts, y: y0 / h_pts, w: (x1 - x0) / w_pts, h: (y1 - y0) / h_pts,
-                                                    })
-                                                    .collect();
-                                                save_highlight = Some(PdfHighlight {
-                                                    id: uuid::Uuid::new_v4().to_string(),
-                                                    page: cur.page,
-                                                    rects,
-                                                    color: hl_color.clone(),
-                                                });
-                                            }
-                                            new_selection = Some(Selection { page: cur.page, start: cur.start, end: cur.end, text });
-                                        }
+                        // finished a drag → materialise selection text, and
+                        // in Highlight mode apply the highlight immediately.
+                        if resp.drag_stopped() {
+                            if let Some(cur) = &reader.selection {
+                                if cur.page == idx + 1 {
+                                    let text = selection_text(chars, cur.start, cur.end);
+                                    if tool == ReaderTool::Highlight && !text.is_empty() {
+                                        edits.push(Edit::Add(make_highlight(cur.page, cur.start, cur.end, &hl_color)));
                                     }
+                                    new_selection = Some(Selection { page: cur.page, start: cur.start, end: cur.end, text });
                                 }
+                            }
+                        }
 
-                                // Right-click on a live selection to highlight or copy it.
-                                let sel_here = reader
-                                    .selection
-                                    .as_ref()
-                                    .filter(|s| s.page == idx + 1 && s.start != s.end)
-                                    .is_some();
-                                resp.context_menu(|ui| {
-                                    if let Some(sel) = reader.selection.as_ref().filter(|_| sel_here) {
-                                        ui.label(egui::RichText::new("Highlight").color(pal.txt_dim).size(10.0).strong());
-                                        ui.horizontal(|ui| {
-                                            for c in HL_COLORS {
-                                                let (r, cr) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                                                ui.painter().circle_filled(r.center(), 8.0, parse_hex(c));
-                                                if cr.clicked() {
-                                                    let rects = selection_rects(chars, lines, sel.start, sel.end)
-                                                        .into_iter()
-                                                        .map(|(x0, y0, x1, y1)| HighlightRect {
-                                                            x: x0 / w_pts, y: y0 / h_pts, w: (x1 - x0) / w_pts, h: (y1 - y0) / h_pts,
-                                                        })
-                                                        .collect();
-                                                    save_highlight = Some(PdfHighlight {
-                                                        id: uuid::Uuid::new_v4().to_string(),
-                                                        page: sel.page,
-                                                        rects,
-                                                        color: c.to_string(),
-                                                    });
-                                                    ui.close_menu();
-                                                }
-                                            }
-                                        });
-                                        ui.separator();
-                                        if ui.button("Copy").clicked() {
-                                            ui.ctx().copy_text(selection_text(chars, sel.start, sel.end));
+                        // Right-click on a live selection to highlight or copy it.
+                        let sel_here = reader
+                            .selection
+                            .as_ref()
+                            .filter(|s| s.page == idx + 1 && s.start != s.end)
+                            .is_some();
+                        resp.context_menu(|ui| {
+                            if let Some(sel) = reader.selection.as_ref().filter(|_| sel_here) {
+                                ui.label(egui::RichText::new("Highlight").color(pal.txt_dim).size(10.0).strong());
+                                ui.horizontal(|ui| {
+                                    for c in HL_COLORS {
+                                        let (r, cr) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                        ui.painter().circle_filled(r.center(), 8.0, parse_hex(c));
+                                        if cr.clicked() {
+                                            edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, c)));
                                             ui.close_menu();
                                         }
-                                    } else {
-                                        ui.label(egui::RichText::new("Select text to highlight").color(pal.txt_dim).size(11.0));
                                     }
                                 });
+                                ui.separator();
+                                if ui.button("Copy").clicked() {
+                                    ui.ctx().copy_text(selection_text(chars, sel.start, sel.end));
+                                    ui.close_menu();
+                                }
+                            } else {
+                                ui.label(egui::RichText::new("Select text to highlight").color(pal.txt_dim).size(11.0));
                             }
-                        } else {
-                            // free textures of off-screen pages on big books to bound memory
-                            if slot.texture.is_some() && page_count > 40 {
-                                slot.texture = None;
-                                slot.rendered_zoom = -1.0;
-                                slot.requested_zoom = -1.0;
-                            }
-                            let p = ui.painter_at(rect);
-                            p.rect_filled(rect, CornerRadius::same(2), Color32::from_gray(30));
-                        }
-
-                        ui.add_space(10.0);
+                        });
                     }
-                });
+
+                    ui.add_space(PAGE_GAP);
+                }
             });
+        });
 
         reader.scroll_offset = area_out.state.offset.y;
 
@@ -2089,28 +2813,207 @@ impl Folio {
                         });
                 });
             if confirm {
-                remove_highlight = Some(id);
+                if let Some(hl) = highlights.iter().find(|h| h.id == id) {
+                    edits.push(Edit::Remove(hl.clone()));
+                }
                 reader.pending_delete = None;
             } else if cancel {
                 reader.pending_delete = None;
             }
         }
 
+        if let Some(wait) = wake_in {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.0) + 0.005));
+        }
         for req in requests {
             self.worker.send(req);
         }
+        for e in edits {
+            self.edit(e);
+        }
+    }
+}
 
-        if let Some(hl) = save_highlight {
-            self.data.highlights.entry(pdf_id.clone()).or_default().push(hl);
-            self.save();
-            if let Some(r) = &mut self.reader { r.selection = None; }
+// ── Reader helpers ──────────────────────────────────────────────────────────
+
+/// Render scale (physical px per point) for a page: the ideal scale, reduced
+/// only as far as needed to respect the GPU's texture limit and the per-page
+/// memory budget. Quantised so tiny float noise never triggers a re-render.
+fn page_scale(w_pts: f32, h_pts: f32, ideal: f32, max_side: f32) -> f32 {
+    let mut s = ideal.min(max_side / w_pts.max(1.0)).min(max_side / h_pts.max(1.0));
+    let px = w_pts * h_pts * s * s;
+    if px > MAX_PAGE_PIXELS {
+        s *= (MAX_PAGE_PIXELS / px).sqrt();
+    }
+    (s * 1000.0).round() / 1000.0
+}
+
+/// Map a content-space y (scroll offset + `anchor`) laid out at zoom `old`
+/// to its position at zoom `new`, returning the scroll offset that keeps it at
+/// the same height in the viewport. Pages scale with zoom but the top pad and
+/// inter-page gaps do not, so a flat multiply would drift deep in a long book.
+fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
+    let target = r.scroll_offset + anchor;
+    let (mut y_old, mut y_new) = (TOP_PAD, TOP_PAD);
+    let mut mapped = None;
+    for slot in &r.pages {
+        let (_, h) = slot.size_pts.unwrap_or(r.default_size);
+        let (po, pn) = (h * old, h * new);
+        if target < y_old + po {
+            let frac = if po > 0.0 { (target - y_old).max(0.0) / po } else { 0.0 };
+            mapped = Some(y_new + frac * pn);
+            break;
         }
-        if let Some(id) = remove_highlight {
-            if let Some(v) = self.data.highlights.get_mut(&pdf_id) {
-                v.retain(|h| h.id != id);
-            }
-            self.save();
+        if target < y_old + po + PAGE_GAP {
+            mapped = Some(y_new + pn + (target - y_old - po)); // inside a fixed gap
+            break;
         }
+        y_old += po + PAGE_GAP;
+        y_new += pn + PAGE_GAP;
+    }
+    let content_new = mapped.unwrap_or_else(|| target * (new / old));
+    (content_new - anchor).max(0.0)
+}
+
+/// Change the zoom keeping the content at `anchor` (px below the viewport
+/// top) fixed on screen. Returns the scroll offset to force this frame.
+fn zoom_to(r: &mut Reader, new: f32, anchor: f32, now: f64) -> Option<f32> {
+    let new = new.clamp(ZOOM_MIN, ZOOM_MAX);
+    let old = r.zoom;
+    if (new - old).abs() < 1e-4 {
+        return None;
+    }
+    let off = remap_offset(r, old, new, anchor);
+    r.zoom = new;
+    r.zoom_changed_at = now;
+    Some(off)
+}
+
+/// The next zoom level up or down: the neighbouring preset, or ×/÷1.2 past
+/// the ends of the preset list.
+fn step_zoom(zoom: f32, dir: i32) -> f32 {
+    if dir > 0 {
+        ZOOM_PRESETS.iter().copied().find(|&z| z > zoom + 0.01).unwrap_or(zoom * 1.2)
+    } else {
+        ZOOM_PRESETS.iter().rev().copied().find(|&z| z < zoom - 0.01).unwrap_or(zoom / 1.2)
+    }
+    .clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Zoom that fits the widest page across the viewport (and, for `Fit::Page`,
+/// the tallest page within its height too).
+fn fit_zoom(r: &Reader, fit: Fit, view: Vec2) -> Option<f32> {
+    let (mut w, mut h) = (0.0f32, 0.0f32);
+    for slot in &r.pages {
+        let (pw, ph) = slot.size_pts.unwrap_or(r.default_size);
+        w = w.max(pw);
+        h = h.max(ph);
+    }
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    // Leave a margin either side and room for the scrollbar.
+    let zw = (view.x - 40.0).max(80.0) / w;
+    let z = match fit {
+        Fit::Width => zw,
+        Fit::Page => zw.min((view.y - 2.0 * TOP_PAD).max(80.0) / h),
+    };
+    Some(z.clamp(ZOOM_MIN, ZOOM_MAX))
+}
+
+/// Keyboard navigation for the page view: arrows scroll a little, PgUp/PgDn
+/// and Space a screenful, Home/End jump to the ends, ←/→ turn the page.
+fn read_nav(ctx: &egui::Context, view_h: f32) -> Nav {
+    ctx.input(|i| {
+        let mut nav = Nav::default();
+        if i.modifiers.command || i.modifiers.alt {
+            return nav;
+        }
+        let screen = (view_h * 0.9).max(40.0);
+        if i.key_pressed(egui::Key::ArrowDown) {
+            nav.delta += 60.0;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            nav.delta -= 60.0;
+        }
+        if i.key_pressed(egui::Key::PageDown) || (i.key_pressed(egui::Key::Space) && !i.modifiers.shift) {
+            nav.delta += screen;
+        }
+        if i.key_pressed(egui::Key::PageUp) || (i.key_pressed(egui::Key::Space) && i.modifiers.shift) {
+            nav.delta -= screen;
+        }
+        if i.key_pressed(egui::Key::Home) {
+            nav.goto = Some(Goto::First);
+        } else if i.key_pressed(egui::Key::End) {
+            nav.goto = Some(Goto::Last);
+        } else if i.key_pressed(egui::Key::ArrowLeft) {
+            nav.goto = Some(Goto::Prev);
+        } else if i.key_pressed(egui::Key::ArrowRight) {
+            nav.goto = Some(Goto::Next);
+        }
+        nav
+    })
+}
+
+/// Send the find box's text to the worker as a new search.
+fn start_search(worker: &Worker, r: &mut Reader) {
+    let f = &mut r.find;
+    f.gen += 1;
+    f.sent = f.query.clone();
+    f.hits.clear();
+    f.current = None;
+    f.done = f.sent.trim().is_empty();
+    worker.send(Req::Search { path: r.path.clone(), query: f.sent.clone(), gen: f.gen });
+}
+
+/// Move to the next (`dir` > 0) or previous match, wrapping around.
+fn find_step(r: &mut Reader, dir: i32) {
+    let n = r.find.hits.len();
+    if n == 0 {
+        return;
+    }
+    r.find.current = Some(match r.find.current {
+        Some(c) if dir > 0 => (c + 1) % n,
+        Some(c) => (c + n - 1) % n,
+        None if dir > 0 => 0,
+        None => n - 1,
+    });
+    jump_to_hit(r);
+}
+
+/// Scroll so the current match is in view.
+fn jump_to_hit(r: &mut Reader) {
+    if let Some((page, rects)) = r.find.current.and_then(|c| r.find.hits.get(c)) {
+        let y = rects.first().map(|q| q.1).unwrap_or(0.0).max(0.01);
+        r.scroll_to = Some((page + 1, y));
+    }
+}
+
+fn close_find(worker: &Worker, r: &mut Reader) {
+    worker.send(Req::Search { path: r.path.clone(), query: String::new(), gen: r.find.gen + 1 });
+    r.find.open = false;
+    r.find.hits.clear();
+    r.find.current = None;
+    r.find.sent.clear();
+    r.find.query.clear();
+    r.find.gen += 1; // ignore results still in flight
+}
+
+/// Whether `h` is the highlight described by (0-based `page`, `rects`), within
+/// the rounding a round-trip through a PDF file introduces.
+fn same_highlight(h: &PdfHighlight, page: u32, rects: &[[f32; 4]]) -> bool {
+    h.page == page + 1
+        && h.rects.len() == rects.len()
+        && h.rects.iter().zip(rects).all(|(a, b)| {
+            (a.x - b[0]).abs() < 0.003 && (a.y - b[1]).abs() < 0.003 && (a.w - b[2]).abs() < 0.003 && (a.h - b[3]).abs() < 0.003
+        })
+}
+
+/// Whether two paths name the same file.
+fn same_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }
 

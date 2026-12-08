@@ -23,6 +23,14 @@ pub enum Icon {
     Cursor,   // text-selection I-beam
     Marker,   // highlighter
     Account,  // signed-in user
+    Save,     // write to disk
+    Open,     // open a file
+    Undo,
+    Redo,
+    FitWidth, // zoom so the page fills the width
+    FitPage,  // zoom so the whole page is visible
+    ChevronUp,
+    Close,    // dismiss
 }
 
 /// Draw `icon` centred in `rect`, tinted `color`. The icon is inscribed in the
@@ -155,6 +163,63 @@ pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
             line(pt(0.2, 0.30), pt(0.8, 0.30));
             p.line_segment([pt(0.2, 0.5), pt(0.8, 0.5)], Stroke::new(w * 2.6, color)); // highlighted
             line(pt(0.2, 0.70), pt(0.66, 0.70));
+        }
+        Icon::Save => {
+            // A tray with a downward arrow into it.
+            p.add(Shape::line(vec![pt(0.18, 0.56), pt(0.18, 0.8), pt(0.82, 0.8), pt(0.82, 0.56)], s));
+            line(pt(0.5, 0.16), pt(0.5, 0.62));
+            line(pt(0.32, 0.46), pt(0.5, 0.64));
+            line(pt(0.5, 0.64), pt(0.68, 0.46));
+        }
+        Icon::Open => {
+            // A folder with an upward arrow out of it.
+            p.add(Shape::line(
+                vec![pt(0.4, 0.8), pt(0.14, 0.8), pt(0.14, 0.26), pt(0.38, 0.26), pt(0.46, 0.36), pt(0.86, 0.36), pt(0.86, 0.5)],
+                s,
+            ));
+            line(pt(0.66, 0.86), pt(0.66, 0.54));
+            line(pt(0.54, 0.66), pt(0.66, 0.54));
+            line(pt(0.66, 0.54), pt(0.78, 0.66));
+        }
+        Icon::Undo | Icon::Redo => {
+            // A hooked arrow; Redo is the mirror image.
+            let m = |x: f32| if icon == Icon::Redo { 1.0 - x } else { x };
+            let n = 14;
+            let arc: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / n as f32;
+                    pt(m(0.52 + 0.26 * a.cos()), 0.56 + 0.22 * a.sin())
+                })
+                .collect();
+            p.add(Shape::line(arc, s));
+            line(pt(m(0.52), 0.34), pt(m(0.24), 0.34));
+            line(pt(m(0.24), 0.34), pt(m(0.38), 0.2));
+            line(pt(m(0.24), 0.34), pt(m(0.38), 0.48));
+            line(pt(m(0.52), 0.78), pt(m(0.3), 0.78));
+        }
+        Icon::FitWidth => {
+            p.rect_stroke(Rect::from_min_max(pt(0.28, 0.16), pt(0.72, 0.84)), egui::CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            line(pt(0.06, 0.5), pt(0.22, 0.5));
+            line(pt(0.06, 0.5), pt(0.13, 0.43));
+            line(pt(0.06, 0.5), pt(0.13, 0.57));
+            line(pt(0.78, 0.5), pt(0.94, 0.5));
+            line(pt(0.94, 0.5), pt(0.87, 0.43));
+            line(pt(0.94, 0.5), pt(0.87, 0.57));
+        }
+        Icon::FitPage => {
+            p.rect_stroke(Rect::from_min_max(pt(0.3, 0.24), pt(0.7, 0.76)), egui::CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            for (x, y, dx, dy) in [(0.1, 0.1, 1.0, 1.0), (0.9, 0.1, -1.0, 1.0), (0.1, 0.9, 1.0, -1.0), (0.9, 0.9, -1.0, -1.0)] {
+                line(pt(x, y), pt(x + 0.14 * dx, y));
+                line(pt(x, y), pt(x, y + 0.14 * dy));
+            }
+        }
+        Icon::ChevronUp => {
+            line(pt(0.28, 0.6), pt(0.5, 0.38));
+            line(pt(0.5, 0.38), pt(0.72, 0.6));
+        }
+        Icon::Close => {
+            line(pt(0.28, 0.28), pt(0.72, 0.72));
+            line(pt(0.72, 0.28), pt(0.28, 0.72));
         }
         Icon::Account => {
             // A person: head circle above a shoulders arc.

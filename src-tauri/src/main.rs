@@ -23,6 +23,13 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    // `folio some.pdf` (also how desktops launch "Open with Folio") opens the
+    // file straight away.
+    let startup_open = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")));
+
     // Register in the OS app menu on first run (best-effort, per-user).
     integrate::ensure_registered();
 
@@ -41,6 +48,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Folio",
         native_options,
-        Box::new(|cc| Ok(Box::new(app::Folio::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::Folio::new(cc, startup_open)))),
     )
 }

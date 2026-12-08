@@ -15,9 +15,30 @@ The library view presents a grid of PDF covers. Covers are rendered on a backgro
 
 Documents may be organised under one or more topics (colour-coded and shown in the sidebar) and any number of tags. Both topics and tags support filtering, and the library can be shown flat or grouped by topic.
 
-The reader performs lazy per-page rendering and supports zoom, navigation and continuous scrolling. Unused page textures are released to limit memory consumption.
+The reader performs lazy per-page rendering and supports zoom (with fit-width and fit-page modes), navigation and continuous scrolling. Pages are rendered at the screen's physical resolution and aligned to whole pixels, so text stays sharp at any zoom on standard and HiDPI displays. Pages just outside the view are rendered ahead of time, and bitmaps far from the view are released to limit memory consumption. Each document reopens at the page and zoom where it was left.
 
-Text can be selected directly on the page and copied. Highlights in five colours are stored as normalised page coordinates and remain correctly aligned at any zoom level. Highlights may be removed by clicking them.
+Text can be selected directly on the page and copied, and searched with Find (Ctrl+F). Highlights in five colours are stored as normalised page coordinates and remain correctly aligned at any zoom level. Highlights may be removed by clicking them, and every highlight change can be undone.
+
+Highlights are kept in Folio's library automatically. **Save** (Ctrl+S) also writes them into the PDF file as standard highlight annotations, so they appear in any other PDF viewer; **Save a copy…** (Ctrl+Shift+S) writes an annotated copy and leaves the original untouched. When a PDF saved by Folio is opened again, on this machine or another, its highlights are read back from the file. Digitally signed PDFs can only be saved as a copy, since rewriting them would break the signature.
+
+PDFs can be opened with Ctrl+O, by dropping a file onto the window, or from the command line (`folio file.pdf`). On Linux, Folio registers itself as a PDF handler, so it appears under "Open with".
+
+### Keyboard shortcuts
+
+| Action | Keys |
+|---|---|
+| Open a PDF | Ctrl+O |
+| Save / Save a copy | Ctrl+S / Ctrl+Shift+S |
+| Undo / Redo highlight changes | Ctrl+Z / Ctrl+Shift+Z (or Ctrl+Y) |
+| Find, next / previous match | Ctrl+F, Enter or F3 / Shift+Enter or Shift+F3 |
+| Zoom in / out, fit width | Ctrl++ / Ctrl+−, Ctrl+0 |
+| Scroll / screenful | ↑ ↓ / PgUp PgDn, Space, Shift+Space |
+| Previous / next page, first / last page | ← → / Home End |
+| Pan, select, highlight tools | 1, 2, 3 |
+| Copy selection | Ctrl+C |
+| Close document | Ctrl+W |
+
+On macOS use ⌘ in place of Ctrl.
 
 The complete library state (topics, tags, document entries and highlights) can be exported or imported as a single JSON file. Persistent data is stored in the platform application data directory as `folio-data.json`.
 

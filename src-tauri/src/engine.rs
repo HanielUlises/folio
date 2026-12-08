@@ -10,19 +10,40 @@
 //! Covers are additionally cached to disk as PNGs keyed by path + mtime + size,
 //! so a library opens instantly on every launch after the first.
 
-use crate::pdf::{CharBox, Doc, Engine, OutlineItem};
+use crate::pdf::{normalize_query, CharBox, Doc, Engine, OutlineItem};
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+
+/// A highlight to write into a saved PDF: `(0-based page, normalised display
+/// rects [x, y, w, h], #rrggbb colour)`.
+pub type SaveHighlight = (u32, Vec<[f32; 4]>, String);
+
+/// One search match: the display-space rectangles (points) it covers.
+pub type MatchRects = Vec<(f32, f32, f32, f32)>;
 
 pub enum Req {
     /// Open a document and report its page count + first page size.
     Open(String),
-    /// Render `page` (0-based) of `path` at `scale` px/pt.
+    /// Render `page` (0-based) of `path` at `scale` px/pt. `prefetch` marks a
+    /// page just outside the viewport, rendered only after visible pages.
     Render {
         path: String,
         page: u32,
         scale: f32,
+        prefetch: bool,
+    },
+    /// Search the open document for `query`, streaming `SearchHits` page by
+    /// page. A newer `gen` supersedes (cancels) any search in progress; an
+    /// empty query just cancels.
+    Search { path: String, query: String, gen: u64 },
+    /// Write the document with `highlights` embedded as PDF annotations to
+    /// `dest` (which may be the document's own path).
+    Save {
+        path: String,
+        dest: String,
+        highlights: Vec<SaveHighlight>,
     },
     /// Extract per-glyph boxes for `page` (0-based) of `path`.
     Chars { path: String, page: u32 },
@@ -74,6 +95,34 @@ pub enum Res {
         id: String,
         img: Option<ColorImage>,
     },
+    /// Highlights previously saved into the file by Folio, read (and removed
+    /// from the in-memory copy) when it was opened.
+    Imported {
+        path: String,
+        highlights: Vec<SaveHighlight>,
+    },
+    SearchHits {
+        gen: u64,
+        page: u32,
+        matches: Vec<MatchRects>,
+    },
+    SearchDone {
+        gen: u64,
+    },
+    Saved {
+        path: String,
+        dest: String,
+        result: Result<(), String>,
+    },
+}
+
+/// A search in progress, advanced a few pages at a time between other work so
+/// it never holds up rendering.
+struct SearchJob {
+    path: String,
+    needle: Vec<char>,
+    gen: u64,
+    next_page: u32,
 }
 
 pub struct Worker {
@@ -124,30 +173,86 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
     // The single reader document is kept open so page/char requests for the
     // book currently on screen never re-parse the file.
     let mut open: Option<(String, Doc)> = None;
+    let mut search: Option<SearchJob> = None;
+    let mut queue: VecDeque<Req> = VecDeque::new();
 
-    // Reader interactions (open/render/chars) must never wait behind a backlog
-    // of background cover renders. Each wake-up we drain everything currently
-    // queued and process the high-priority requests first (a stable sort keeps
-    // arrival order within each class).
-    while let Ok(first) = rx.recv() {
-        let mut batch = vec![first];
-        while let Ok(more) = rx.try_recv() {
-            batch.push(more);
+    // Reader interactions must never wait behind a backlog of background
+    // work. Requests are queued, and before each step everything newly arrived
+    // is pulled in; the most urgent request runs next (arrival order within a
+    // class). A render request replaces any older one for the same page, so a
+    // burst of zoom steps or a fast scroll only renders what is still wanted.
+    loop {
+        if queue.is_empty() && search.is_none() {
+            match rx.recv() {
+                Ok(r) => enqueue(&mut queue, r),
+                Err(_) => return,
+            }
         }
-        batch.sort_by_key(priority);
-        for req in batch {
-            handle(req, &engine, &mut open, &tx, &ctx);
+        loop {
+            match rx.try_recv() {
+                Ok(r) => enqueue(&mut queue, r),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if let Some(i) = (0..queue.len()).min_by_key(|&i| priority(&queue[i])) {
+            let req = queue.remove(i).unwrap();
+            match req {
+                Req::Search { path, query, gen } => {
+                    let needle = normalize_query(&query);
+                    search = if needle.is_empty() {
+                        None
+                    } else {
+                        Some(SearchJob { path, needle, gen, next_page: 0 })
+                    };
+                }
+                Req::Close => {
+                    search = None;
+                    open = None;
+                }
+                other => handle(other, &engine, &mut open, &tx, &ctx),
+            }
+        } else if let Some(job) = &mut search {
+            // Nothing else pending: advance the search by a few pages.
+            let done = match current(&open, &job.path) {
+                Some(d) => {
+                    let end = (job.next_page + 4).min(d.page_count);
+                    for page in job.next_page..end {
+                        let matches = d.find_in_page(page, &job.needle);
+                        if !matches.is_empty() {
+                            let _ = tx.send(Res::SearchHits { gen: job.gen, page, matches });
+                        }
+                    }
+                    job.next_page = end;
+                    end >= d.page_count
+                }
+                None => true,
+            };
+            if done {
+                let _ = tx.send(Res::SearchDone { gen: job.gen });
+                search = None;
+            }
+            ctx.request_repaint();
         }
     }
+}
+
+/// Queue a request, superseding an older render of the same page.
+fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
+    if let Req::Render { path, page, .. } = &req {
+        queue.retain(|q| !matches!(q, Req::Render { path: p, page: n, .. } if p == path && n == page));
+    }
+    queue.push_back(req);
 }
 
 fn priority(req: &Req) -> u8 {
     match req {
         Req::Close => 0,
-        Req::Open(_) => 1,
-        Req::Render { .. } => 1,
+        Req::Open(_) | Req::Save { .. } | Req::Search { .. } => 1,
+        Req::Render { prefetch: false, .. } => 1,
         Req::Chars { .. } => 2,
-        Req::Cover { .. } => 3,
+        Req::Render { prefetch: true, .. } => 3,
+        Req::Cover { .. } => 4,
     }
 }
 
@@ -159,12 +264,21 @@ fn handle(
     ctx: &egui::Context,
 ) {
     match req {
-        Req::Close => {
-            *open = None;
-        }
+        Req::Close | Req::Search { .. } => {} // handled by the loop
         Req::Open(path) => {
-            match ensure_open(engine, open, &path) {
-                Ok(d) => {
+            // Always re-read from disk: the file may have changed (e.g. been
+            // saved) since it was last open.
+            *open = None;
+            let opened = engine.open(&path).map(|d| {
+                // Strip Folio's own saved highlights before anything is
+                // rendered, and hand them to the UI to draw as overlays.
+                let imported = d.take_folio_highlights();
+                *open = Some((path.clone(), d));
+                imported
+            });
+            match opened {
+                Ok(imported) => {
+                    let d = &open.as_ref().unwrap().1;
                     let first = d.page_size(0).unwrap_or((595.0, 842.0));
                     let items = d.outline();
                     let _ = tx.send(Res::Opened {
@@ -178,6 +292,9 @@ fn handle(
                         .map(|i| d.page_size(i).unwrap_or(first))
                         .collect();
                     let _ = tx.send(Res::Sizes { path: path.clone(), sizes });
+                    // Sent even when empty: the UI compares against it to
+                    // tell whether the file is missing any highlights.
+                    let _ = tx.send(Res::Imported { path: path.clone(), highlights: imported });
                     let _ = tx.send(Res::Outline { path, items });
                 }
                 Err(e) => {
@@ -186,8 +303,24 @@ fn handle(
             }
             ctx.request_repaint();
         }
-        Req::Render { path, page, scale } => {
-            if let Ok(d) = ensure_open(engine, open, &path) {
+        Req::Save { path, dest, highlights } => {
+            let in_place = std::fs::canonicalize(&dest).ok() == std::fs::canonicalize(&path).ok();
+            let result = ensure_open(engine, open, &path)
+                .and_then(|d| {
+                    if in_place && d.is_signed() {
+                        Err("this PDF is digitally signed and saving into it would break the signature — use “Save a copy…”".to_string())
+                    } else {
+                        d.save_with_highlights(&highlights)
+                    }
+                })
+                .and_then(|bytes| write_atomically(&dest, &bytes));
+            let _ = tx.send(Res::Saved { path, dest, result });
+            ctx.request_repaint();
+        }
+        Req::Render { path, page, scale, .. } => {
+            // Only for the document on screen: a stale request for a book that
+            // was just closed must not evict the one now open.
+            if let Some(d) = current(open, &path) {
                 let size_pts = d.page_size(page).unwrap_or((595.0, 842.0));
                 if let Ok(img) = d.render(page, scale) {
                     let color = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
@@ -197,7 +330,7 @@ fn handle(
             }
         }
         Req::Chars { path, page } => {
-            if let Ok(d) = ensure_open(engine, open, &path) {
+            if let Some(d) = current(open, &path) {
                 let chars = d.char_boxes(page);
                 let _ = tx.send(Res::Chars { path, page, chars });
                 ctx.request_repaint();
@@ -212,6 +345,8 @@ fn handle(
 }
 
 /// Ensure `open` holds the document for `path`, opening it if necessary.
+/// Folio's own saved highlights are always stripped from a freshly opened
+/// copy, so they are never drawn twice (see `Doc::take_folio_highlights`).
 fn ensure_open<'a>(
     engine: &Engine,
     open: &'a mut Option<(String, Doc)>,
@@ -220,9 +355,33 @@ fn ensure_open<'a>(
     let need = !matches!(open, Some((p, _)) if p == path);
     if need {
         let doc = engine.open(path)?;
+        doc.take_folio_highlights();
         *open = Some((path.to_string(), doc));
     }
     Ok(&open.as_ref().unwrap().1)
+}
+
+/// The open document, if it is the one at `path`.
+fn current<'a>(open: &'a Option<(String, Doc)>, path: &str) -> Option<&'a Doc> {
+    open.as_ref().filter(|(p, _)| p == path).map(|(_, d)| d)
+}
+
+/// Write `bytes` to `dest` via a temporary file in the same directory, renamed
+/// into place only once fully written — a crash or a full disk mid-save can
+/// never leave a truncated PDF behind.
+fn write_atomically(dest: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(dest);
+    let name = dest.file_name().ok_or("invalid file name")?.to_string_lossy();
+    let tmp = dest.with_file_name(format!(".{name}.folio-tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    // Keep the original file's permissions.
+    if let Ok(meta) = std::fs::metadata(dest) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    std::fs::rename(&tmp, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 // ── Cover disk cache ─────────────────────────────────────────────────────────
@@ -351,7 +510,7 @@ mod tests {
         assert!(page_count > 0, "document has pages");
 
         // Render page 0 → non-empty image.
-        worker.send(Req::Render { path: path.clone(), page: 0, scale: 1.0 });
+        worker.send(Req::Render { path: path.clone(), page: 0, scale: 1.0, prefetch: false });
         let rendered = wait_for(&worker, long);
         let page_ok = rendered.iter().any(|r| {
             matches!(r, Res::Page { page: 0, img, .. } if img.width() > 0 && img.height() > 0)
@@ -380,5 +539,84 @@ mod tests {
             cover2.iter().any(|r| matches!(r, Res::Cover { img: Some(_), .. })),
             "cover served from disk cache"
         );
+
+        // ── Search: a word taken from page 0 must be found on page 0. ────────
+        let page0: String = charred
+            .iter()
+            .find_map(|r| match r {
+                Res::Chars { page: 0, chars, .. } => Some(chars.iter().map(|c| c.ch).collect()),
+                _ => None,
+            })
+            .unwrap();
+        let word = page0
+            .split(|c: char| !c.is_alphabetic())
+            .find(|w| w.chars().count() >= 4)
+            .expect("page 0 has a word")
+            .to_uppercase(); // search is case-insensitive
+        worker.send(Req::Search { path: path.clone(), query: word.clone(), gen: 7 });
+        let found = wait_until(&worker, long, |r| matches!(r, Res::SearchDone { gen: 7 }));
+        let on_page0 = found.iter().any(|r| {
+            matches!(r, Res::SearchHits { gen: 7, page: 0, matches } if !matches.is_empty() && matches.iter().all(|m| !m.is_empty()))
+        });
+        assert!(on_page0, "search for {word:?} found it on page 0");
+
+        // ── Save highlights into a copy, reopen it, and read them back. ──────
+        let dir = std::env::temp_dir().join(format!("folio-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("annotated.pdf").to_string_lossy().into_owned();
+        let rect = [0.12f32, 0.2, 0.3, 0.04];
+        let hl: SaveHighlight = (0, vec![rect, [0.12, 0.25, 0.2, 0.04]], "#7de87d".to_string());
+        worker.send(Req::Save { path: path.clone(), dest: copy.clone(), highlights: vec![hl] });
+        let saved = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
+        assert!(
+            saved.iter().any(|r| matches!(r, Res::Saved { result: Ok(()), .. })),
+            "saved a copy"
+        );
+        let imported = |worker: &Worker, p: &str| -> Vec<SaveHighlight> {
+            worker.send(Req::Open(p.to_string()));
+            wait_until(worker, long, |r| matches!(r, Res::Imported { .. }))
+                .into_iter()
+                .find_map(|r| match r {
+                    Res::Imported { highlights, .. } => Some(highlights),
+                    _ => None,
+                })
+                .expect("import report")
+        };
+        let back = imported(&worker, &copy);
+        assert_eq!(back.len(), 1, "one highlight in the saved copy");
+        let (page, rects, color) = &back[0];
+        assert_eq!(*page, 0);
+        assert_eq!(color, "#7de87d");
+        assert_eq!(rects.len(), 2);
+        for (a, b) in rects[0].iter().zip(rect) {
+            assert!((a - b).abs() < 0.003, "rect survives the round trip: {rects:?}");
+        }
+        // The original is untouched by saving a copy.
+        assert!(imported(&worker, &path).is_empty(), "original has no Folio highlights");
+
+        // Saving the copy over itself with no highlights removes them (the
+        // open copy had them stripped, so nothing lingers).
+        let _ = imported(&worker, &copy);
+        worker.send(Req::Save { path: copy.clone(), dest: copy.clone(), highlights: vec![] });
+        let resaved = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
+        assert!(resaved.iter().any(|r| matches!(r, Res::Saved { result: Ok(()), .. })));
+        assert!(imported(&worker, &copy).is_empty(), "highlights removed on re-save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collect worker messages until one satisfies `done` (or time runs out).
+    fn wait_until(worker: &Worker, timeout: Duration, done: impl Fn(&Res) -> bool) -> Vec<Res> {
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
+        while Instant::now() < deadline {
+            let batch = worker.drain();
+            let finished = batch.iter().any(&done);
+            out.extend(batch);
+            if finished {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        out
     }
 }

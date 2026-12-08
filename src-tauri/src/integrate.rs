@@ -46,17 +46,18 @@ fn linux_register(exe: &Path) {
          Name=Folio\n\
          GenericName=PDF Reader\n\
          Comment=PDF reader and library manager\n\
-         Exec={exec}\n\
+         Exec=\"{exec}\" %f\n\
          Icon=folio\n\
          Terminal=false\n\
          Categories=Office;Viewer;\n\
+         MimeType=application/pdf;\n\
          StartupWMClass=folio\n\
          Keywords=PDF;reader;library;documents;\n"
     );
     let desktop = data.join("applications").join("folio.desktop");
     // Rewrite when missing or when the executable moved to a new path.
     let up_to_date = std::fs::read_to_string(&desktop)
-        .map(|s| s.contains(&format!("Exec={exec}\n")))
+        .map(|s| s.contains(&format!("Exec=\"{exec}\" %f\n")))
         .unwrap_or(false);
     if !up_to_date {
         if let Some(parent) = desktop.parent() {

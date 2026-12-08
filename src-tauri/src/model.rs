@@ -2,7 +2,11 @@
 //! `folio-data.json` written by earlier versions.
 
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Topic {
@@ -68,6 +72,13 @@ pub struct PdfHighlight {
     pub color: String,
 }
 
+/// Where the reader left a document, restored the next time it is opened.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ReadPos {
+    pub page: u32,
+    pub zoom: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppData {
     #[serde(default)]
@@ -81,6 +92,13 @@ pub struct AppData {
     /// UI theme: "dark" (default) or "light".
     #[serde(default)]
     pub theme: String,
+    /// Last reading position per document id.
+    #[serde(default)]
+    pub positions: HashMap<String, ReadPos>,
+    /// Documents whose highlights have changed since they were last saved
+    /// into the PDF file itself.
+    #[serde(default)]
+    pub unsaved: HashSet<String>,
 }
 
 impl AppData {
@@ -114,7 +132,11 @@ impl AppData {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(&path, json);
+            // Write-then-rename so a crash mid-save never truncates the library.
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
         }
     }
 

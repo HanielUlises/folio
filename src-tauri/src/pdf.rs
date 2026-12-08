@@ -161,18 +161,31 @@ impl Engine {
         Ok(Self { pdfium })
     }
 
+    /// Open a document. The file is read fully into memory rather than handed
+    /// to pdfium by path: pdfium would otherwise keep reading the file lazily,
+    /// so saving over it (or, on Windows, even renaming it) while it is open
+    /// would corrupt the document or fail outright.
     pub fn open(&self, path: &str) -> Result<Doc, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let inner = self
             .pdfium
-            .load_pdf_from_file(path, None)
-            .map_err(|e| format!("{e:?}"))?;
+            .load_pdf_from_byte_vec(bytes, None)
+            .map_err(|e| match e {
+                PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
+                    "This PDF is password-protected, which Folio does not support yet.".to_string()
+                }
+                other => format!("{other:?}"),
+            })?;
         let page_count = inner.pages().len() as u32;
         Ok(Doc { inner, page_count })
     }
 
     /// Render page 0 of `path` at `target_w` pixels wide, for a library cover.
+    /// Read lazily from disk (only page 0 is needed, and nothing is written).
     pub fn thumbnail(&self, path: &str, target_w: u32) -> Result<PageImage, String> {
-        let doc = self.open(path)?;
+        let inner = self.pdfium.load_pdf_from_file(path, None).map_err(|e| format!("{e:?}"))?;
+        let page_count = inner.pages().len() as u32;
+        let doc = Doc { inner, page_count };
         let (w_pts, _) = doc.page_size(0).ok_or_else(|| "empty document".to_string())?;
         let scale = (target_w as f32 / w_pts).max(0.01);
         doc.render(0, scale)
@@ -180,6 +193,12 @@ impl Engine {
 }
 
 impl Doc {
+    /// Whether the document carries digital signatures. Saving rewrites the
+    /// whole file, which would invalidate them.
+    pub fn is_signed(&self) -> bool {
+        !self.inner.signatures().is_empty()
+    }
+
     /// Page size in points (unscaled), as displayed — crop box, rotated.
     pub fn page_size(&self, page_index: u32) -> Option<(f32, f32)> {
         let pages = self.inner.pages();
@@ -207,11 +226,19 @@ impl Doc {
         let w_px = ((w_pts * scale).round() as i32).max(1);
         let h_px = ((h_pts * scale).round() as i32).max(1);
 
+        // Screen-quality rendering: anti-aliased text, paths and images, with
+        // form-field contents and annotations drawn as other viewers show them.
         let bitmap = page
             .render_with_config(
                 &PdfRenderConfig::new()
                     .set_target_width(w_px)
-                    .set_target_height(h_px),
+                    .set_target_height(h_px)
+                    .set_clear_color(PdfColor::WHITE)
+                    .render_form_data(true)
+                    .render_annotations(true)
+                    .set_text_smoothing(true)
+                    .set_path_smoothing(true)
+                    .set_image_smoothing(true),
             )
             .map_err(|e| format!("{e:?}"))?;
 
@@ -302,6 +329,146 @@ impl Doc {
         out
     }
 
+    /// Remove every highlight annotation Folio wrote into this document and
+    /// return them as normalised display-space rectangles, one entry per
+    /// annotation: `(page, rects, colour)`.
+    ///
+    /// Folio draws its own highlights as an overlay, so once they have been
+    /// saved into the file they must be taken out of the in-memory copy again
+    /// — otherwise pdfium would bake them into the page image as well and every
+    /// highlight would show twice (and could no longer be removed). The file on
+    /// disk is untouched; `save_with_highlights` writes them back.
+    pub fn take_folio_highlights(&self) -> Vec<(u32, Vec<[f32; 4]>, String)> {
+        let mut out = Vec::new();
+        let pages = self.inner.pages();
+        for index in 0..self.page_count {
+            let Ok(mut page) = pages.get(index as u16) else { continue };
+            if page.annotations().is_empty() {
+                continue;
+            }
+            // Annotation edits must not trigger a rewrite of the page's content
+            // stream (pdfium-render's default), which can bloat or alter it.
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            let frame = PageFrame::of(self, &page);
+            let mut doomed = Vec::new();
+            for (i, annot) in page.annotations().iter().enumerate() {
+                if annot.annotation_type() != PdfPageAnnotationType::Highlight
+                    || annot.creator().as_deref() != Some(FOLIO_AUTHOR)
+                {
+                    continue;
+                }
+                let rects: Vec<[f32; 4]> = annot
+                    .attachment_points()
+                    .iter()
+                    .map(|q| frame.quad_to_norm(&q))
+                    .filter(|r| r[2] > 0.0 && r[3] > 0.0)
+                    .collect();
+                let color = annot
+                    .stroke_color()
+                    .map(|c| format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue()))
+                    .unwrap_or_else(|_| "#f9e04b".to_string());
+                if !rects.is_empty() {
+                    out.push((index, rects, color));
+                }
+                doomed.push(i);
+            }
+            // Delete back to front so earlier indices stay valid.
+            for i in doomed.into_iter().rev() {
+                let annots = page.annotations_mut();
+                if let Ok(a) = annots.get(i) {
+                    let _ = annots.delete_annotation(a);
+                }
+            }
+        }
+        out
+    }
+
+    /// Serialise the document with `highlights` added as standard PDF
+    /// highlight annotations, so they show up in any PDF viewer. Each entry is
+    /// `(page, normalised display-space rects, #rrggbb colour)`. The in-memory
+    /// document is restored afterwards, so the overlay stays the only copy
+    /// Folio draws.
+    pub fn save_with_highlights(&self, highlights: &[(u32, Vec<[f32; 4]>, String)]) -> Result<Vec<u8>, String> {
+        let pages = self.inner.pages();
+        let mut touched: Vec<u32> = Vec::new();
+        for (index, rects, color) in highlights {
+            if rects.is_empty() || *index >= self.page_count {
+                continue;
+            }
+            let mut page = pages.get(*index as u16).map_err(|e| format!("{e:?}"))?;
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            let frame = PageFrame::of(self, &page);
+            let color = PdfColor::from_hex(color).unwrap_or(PdfColor::new(0xf9, 0xe0, 0x4b, 255));
+            let mut annot = page
+                .annotations_mut()
+                .create_highlight_annotation()
+                .map_err(|e| format!("{e:?}"))?;
+            let (mut l, mut b, mut r, mut t) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for rect in rects {
+                let q = frame.norm_to_quad(*rect);
+                l = l.min(q.left().value);
+                r = r.max(q.right().value);
+                b = b.min(q.bottom().value);
+                t = t.max(q.top().value);
+                annot
+                    .attachment_points_mut()
+                    .create_attachment_point_at_end(q)
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            annot
+                .set_bounds(PdfRect::new_from_values(b, l, t, r))
+                .map_err(|e| format!("{e:?}"))?;
+            annot.set_stroke_color(color).map_err(|e| format!("{e:?}"))?;
+            annot.set_creator(FOLIO_AUTHOR).map_err(|e| format!("{e:?}"))?;
+            let _ = annot.set_is_printed(true);
+            touched.push(*index);
+        }
+        let bytes = self.inner.save_to_bytes().map_err(|e| format!("{e:?}"));
+        // Undo the additions in memory whether or not serialising succeeded.
+        if !touched.is_empty() {
+            self.take_folio_highlights();
+        }
+        bytes
+    }
+
+    /// Search one page for `needle` (already normalised with
+    /// [`normalize_query`]). Returns one entry per match, each a list of
+    /// display-space rectangles in points `(x0, y0, x1, y1)` — one per text line
+    /// the match spans.
+    pub fn find_in_page(&self, page_index: u32, needle: &[char]) -> Vec<Vec<(f32, f32, f32, f32)>> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let chars = self.char_boxes(page_index);
+        // Normalised haystack: lower-cased, whitespace runs collapsed to one
+        // space, each normalised char remembering the glyph it came from.
+        let mut hay: Vec<(char, usize)> = Vec::with_capacity(chars.len());
+        for (i, c) in chars.iter().enumerate() {
+            if c.ch.is_whitespace() || c.ch.is_control() {
+                if hay.last().map(|(h, _)| *h != ' ').unwrap_or(false) {
+                    hay.push((' ', i));
+                }
+                continue;
+            }
+            for lc in c.ch.to_lowercase() {
+                hay.push((lc, i));
+            }
+        }
+        let mut out = Vec::new();
+        let n = needle.len();
+        let mut i = 0;
+        while i + n <= hay.len() {
+            if hay[i..i + n].iter().zip(needle).all(|((h, _), q)| h == q) {
+                let (a, b) = (hay[i].1, hay[i + n - 1].1);
+                out.push(line_rects(&chars[a..=b]));
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
     /// The visible page box (crop box, falling back to media box) as
     /// `(left, bottom, right, top)` in user-space points.
     fn effective_box(&self, page: &PdfPage) -> (f32, f32, f32, f32) {
@@ -314,6 +481,106 @@ impl Doc {
             Ok(r) => (r.left().value, r.bottom().value, r.right().value, r.top().value),
             Err(_) => (0.0, 0.0, page.width().value, page.height().value),
         }
+    }
+}
+
+/// Author ("T") recorded on highlight annotations Folio writes, so it can tell
+/// its own annotations apart from ones made in other applications.
+const FOLIO_AUTHOR: &str = "Folio";
+
+/// Lower-case a search query and collapse its whitespace, matching how
+/// [`Doc::find_in_page`] normalises page text.
+pub fn normalize_query(q: &str) -> Vec<char> {
+    let mut out = Vec::new();
+    for ch in q.trim().chars() {
+        if ch.is_whitespace() {
+            if out.last().map(|c| *c != ' ').unwrap_or(false) {
+                out.push(' ');
+            }
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Bounding rectangles of a run of glyphs, one per text line.
+fn line_rects(chars: &[CharBox]) -> Vec<(f32, f32, f32, f32)> {
+    let mut out: Vec<(f32, f32, f32, f32)> = Vec::new();
+    for c in chars.iter().filter(|c| c.w > 0.0 && c.h > 0.0 && !c.ch.is_whitespace()) {
+        let (x0, y0, x1, y1) = (c.x, c.y, c.x + c.w, c.y + c.h);
+        if let Some(last) = out.last_mut() {
+            let overlap = last.3.min(y1) - last.1.max(y0);
+            if overlap > 0.5 * (last.3 - last.1).min(y1 - y0) {
+                *last = (last.0.min(x0), last.1.min(y0), last.2.max(x1), last.3.max(y1));
+                continue;
+            }
+        }
+        out.push((x0, y0, x1, y1));
+    }
+    out
+}
+
+/// The geometry needed to move between Folio's normalised display space
+/// (0..1, top-left origin, page rotation applied) and PDF user space.
+struct PageFrame {
+    left: f32,
+    bottom: f32,
+    bw: f32,
+    bh: f32,
+    rot: u16,
+}
+
+impl PageFrame {
+    fn of(doc: &Doc, page: &PdfPage) -> Self {
+        let (l, b, r, t) = doc.effective_box(page);
+        Self { left: l, bottom: b, bw: (r - l).max(1.0), bh: (t - b).max(1.0), rot: page_rotation_degrees(page) }
+    }
+
+    /// Displayed (rotated) page size in points.
+    fn display(&self) -> (f32, f32) {
+        match self.rot {
+            90 | 270 => (self.bh, self.bw),
+            _ => (self.bw, self.bh),
+        }
+    }
+
+    /// Display-space point (points, top-left origin) → PDF user space.
+    fn to_user(&self, x: f32, y: f32) -> (f32, f32) {
+        let (u, v) = match self.rot {
+            90 => (y, x),
+            180 => (self.bw - x, y),
+            270 => (self.bw - y, self.bh - x),
+            _ => (x, self.bh - y),
+        };
+        (u + self.left, v + self.bottom)
+    }
+
+    /// Normalised display rect `[x, y, w, h]` → quad points, ordered the way
+    /// viewers expect (top-left, top-right, bottom-left, bottom-right as seen
+    /// on screen), so the highlight follows the text direction when rotated.
+    fn norm_to_quad(&self, r: [f32; 4]) -> PdfQuadPoints {
+        let (dw, dh) = self.display();
+        let (x0, y0, x1, y1) = (r[0] * dw, r[1] * dh, (r[0] + r[2]) * dw, (r[1] + r[3]) * dh);
+        let tl = self.to_user(x0, y0);
+        let tr = self.to_user(x1, y0);
+        let bl = self.to_user(x0, y1);
+        let br = self.to_user(x1, y1);
+        PdfQuadPoints::new_from_values(tl.0, tl.1, tr.0, tr.1, bl.0, bl.1, br.0, br.1)
+    }
+
+    /// Quad points in user space → normalised display rect `[x, y, w, h]`.
+    fn quad_to_norm(&self, q: &PdfQuadPoints) -> [f32; 4] {
+        let (dw, dh) = self.display();
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (u, v) in [(q.x1, q.y1), (q.x2, q.y2), (q.x3, q.y3), (q.x4, q.y4)] {
+            let (x, y) = map_rot(u.value - self.left, v.value - self.bottom, self.bw, self.bh, self.rot);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        [x0 / dw, y0 / dh, (x1 - x0) / dw, (y1 - y0) / dh]
     }
 }
 
