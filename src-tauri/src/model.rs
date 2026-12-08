@@ -152,6 +152,9 @@ pub struct AppData {
     /// Phone reader: no "Page N of M" bubble while dragging the handle.
     #[serde(default)]
     pub no_lever_page: bool,
+    /// Reader: turn pages sideways like a book instead of scrolling down.
+    #[serde(default)]
+    pub book: bool,
 }
 
 impl AppData {

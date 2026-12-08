@@ -107,6 +107,10 @@ const ZOOM_MAX: f32 = 6.0;
 /// layout, jump-to-page and zoom anchoring all rely on these exact values.
 const TOP_PAD: f32 = 12.0;
 const PAGE_GAP: f32 = 10.0;
+/// Book layout: the gap between the two pages of a spread, and how long a
+/// page turn slides.
+const BOOK_GAP: f32 = 2.0;
+const TURN_SECS: f64 = 0.3;
 /// How long a just-added PDF's card shines.
 const FRESH_SECS: f64 = 5.0;
 /// How many documents "Continue reading" shows before "See all".
@@ -358,6 +362,24 @@ struct Reader {
     view_top: Option<f32>,
     /// The page to go back to after following a link.
     link_back: Option<u32>,
+    /// Book layout: pages turn sideways instead of scrolling down.
+    book: bool,
+    /// Book layout: the spread's sideways shift while a finger drags it,
+    /// what the shift was when the drag began, and the drag's last speed.
+    book_drag: Option<f32>,
+    book_drag_from: f32,
+    book_vel: f32,
+    /// Book layout: a page turn slides the spread from `book_slide0` (its
+    /// shift when the turn began) back to rest, starting at `book_t0`.
+    book_slide0: f32,
+    book_t0: f64,
+    /// Book layout: wheel travel towards the next turn, when the wheel last
+    /// moved, and whether this wheel gesture already turned a page.
+    book_wheel: f32,
+    book_wheel_at: f64,
+    book_wheel_used: bool,
+    /// Book layout: where the finger (or mouse) went down on the page.
+    book_press: Option<Pos2>,
 }
 
 pub struct Folio {
@@ -441,6 +463,9 @@ pub struct Folio {
     settings_open: bool,
     /// A dialog or sheet was open last frame (to redraw once it closes).
     modal_was: bool,
+    /// Keep drawing until then: the on-screen keyboard is still sliding in
+    /// or out, or a dialog has just closed.
+    settle_until: f64,
     /// Phone: a lifted finger's "pointer gone", held back one frame.
     gone_pending: bool,
     /// Desktop full screen while reading: the bars hide, and a small one
@@ -527,6 +552,7 @@ impl Folio {
             scroll_to_fresh: false,
             settings_open: false,
             modal_was: false,
+            settle_until: 0.0,
             gone_pending: false,
             full: false,
             full_since: 0.0,
@@ -1109,6 +1135,20 @@ impl Folio {
         ctx.data_mut(|d| d.insert_temp(id, out.response.rect));
     }
 
+    /// Switch between scrolling down and turning pages like a book, keeping
+    /// the page being read.
+    pub(super) fn set_book(&mut self, on: bool) {
+        self.data.book = on;
+        self.save();
+        if let Some(r) = self.reader.as_mut() {
+            r.book = on;
+            r.fit = Some(if on { Fit::Page } else { Fit::Width });
+            r.scroll_to = Some((r.current_page.max(1), 0.0));
+            r.book_drag = None;
+            r.book_slide0 = 0.0;
+        }
+    }
+
     fn set_full(&mut self, ctx: &egui::Context, on: bool) {
         self.full = on;
         self.full_since = ctx.input(|i| i.time);
@@ -1245,8 +1285,15 @@ impl Folio {
             jump_input: String::new(),
             tool: ReaderTool::Pan,
             collapsed: HashSet::new(),
-            // On a phone, pages always open filling the width.
-            fit: if self.mobile { Some(Fit::Width) } else { None },
+            // A book opens showing whole pages; on a phone, scrolled pages
+            // always open filling the width.
+            fit: if self.data.book {
+                Some(Fit::Page)
+            } else if self.mobile {
+                Some(Fit::Width)
+            } else {
+                None
+            },
             pending_zoom: None,
             zoom_changed_at: 0.0,
             restore_page: pos.map(|p| p.page).filter(|&p| p > 1),
@@ -1268,6 +1315,16 @@ impl Folio {
             lever_seen: -10.0,
             view_top: None,
             link_back: None,
+            book: self.data.book,
+            book_drag: None,
+            book_drag_from: 0.0,
+            book_vel: 0.0,
+            book_slide0: 0.0,
+            book_t0: -10.0,
+            book_wheel: 0.0,
+            book_wheel_at: -10.0,
+            book_wheel_used: false,
+            book_press: None,
         });
         self.m_immersive = false;
         self.m_menu = None;
@@ -1763,12 +1820,15 @@ impl eframe::App for Folio {
         // modals
         self.ui_modals(ctx);
         self.ui_settings(ctx);
-        // The frame that closes a dialog still drew it; draw once more so
-        // its backdrop doesn't linger until the next touch or scroll.
+        // The frame that closes a dialog still drew it, and on a phone the
+        // keyboard then takes a moment to slide away. Keep drawing until it
+        // has, so neither the backdrop nor the patch the keyboard covered
+        // lingers until the next touch or scroll.
+        let now = ctx.input(|i| i.time);
         let modal = self.modal_open();
         if modal != self.modal_was {
             self.modal_was = modal;
-            ctx.request_repaint();
+            self.settle_until = self.settle_until.max(now + 0.6);
         }
         self.ui_browser(ctx);
 
@@ -1782,6 +1842,10 @@ impl eframe::App for Folio {
         if typing != self.kb_shown && (typing || !finger_down) {
             platform::set_keyboard(typing);
             self.kb_shown = typing;
+            self.settle_until = self.settle_until.max(now + 0.6);
+        }
+        if now < self.settle_until {
+            ctx.request_repaint();
         }
 
         // toast
@@ -2174,6 +2238,7 @@ impl Folio {
                 } else {
                     icon::draw(p, Icon::File, cover.shrink(12.0), pal.txt_dim);
                 }
+                p.rect_stroke(cover, CornerRadius::same(3), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Outside);
                 let x = cover.right() + 12.0;
                 let text_w = rect.right() - x - 12.0;
                 let name_font = egui::FontId::proportional(13.0);
@@ -2341,7 +2406,7 @@ impl Folio {
                         self.import_dialog(&ctx);
                     }
                 });
-                ui.label(egui::RichText::new(trf!("{p} PDFs · {t} topics · {g} tags", p = self.data.pdfs.len(), t = self.data.topics.len(), g = self.data.tags.len())).color(pal.txt_dim).size(11.0));
+                ui.label(egui::RichText::new(library_counts(&self.data)).color(pal.txt_dim).size(11.0));
             });
     }
 
@@ -2528,8 +2593,9 @@ impl Folio {
         self.ensure_cover(pdf);
         match self.covers.get(&pdf.id) {
             Some(Cover::Ready(tex)) => {
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                p.image(tex.id(), cover_rect.shrink(1.0), uv, Color32::WHITE);
+                // Rounded at the top to sit inside the card's corners.
+                let r = CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
+                egui::Image::from_texture(egui::load::SizedTexture::from_handle(tex)).corner_radius(r).paint_at(ui, cover_rect.shrink(1.0));
             }
             Some(Cover::Failed) => {
                 icon::draw(&p, Icon::File, Rect::from_center_size(cover_rect.center(), Vec2::splat(34.0)), pal.txt_dim.gamma_multiply(0.7));
@@ -2538,6 +2604,10 @@ impl Folio {
                 icon::draw(&p, Icon::File, Rect::from_center_size(cover_rect.center(), Vec2::splat(34.0)), pal.txt_dim.gamma_multiply(0.35));
             }
         }
+
+        // A hairline between the cover and the name, so a white page still
+        // reads as a cover on a light card.
+        p.hline(cover_rect.x_range().shrink(1.0), cover_rect.bottom(), Stroke::new(1.0_f32, pal.border));
 
         // reading progress along the bottom edge of the cover
         if let Some(pos) = self.data.positions.get(&pdf.id).filter(|r| r.pages > 0 && r.page > 1) {
@@ -3076,6 +3146,7 @@ impl Folio {
         let mut do_copy = false;
         let mut toggle_outline = false;
         let mut tone_set: Option<Tone> = None;
+        let mut book_set: Option<bool> = None;
         let cur_tone = self.tone;
         if self.mobile {
             let a = self.ui_mobile_reader_bars(ctx);
@@ -3088,6 +3159,7 @@ impl Folio {
             do_copy |= a.copy;
             fit_set = fit_set.or(a.fit);
             tone_set = tone_set.or(a.tone);
+            book_set = book_set.or(a.book);
             // Back (Escape on Android) closes the find bar, a pending
             // delete or the selection first (handled below), then the document.
             let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3212,6 +3284,12 @@ impl Folio {
                     {
                         fit_set = Some(Fit::Page);
                     }
+                    if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
+                        .on_hover_text(tr("Book layout"))
+                        .clicked()
+                    {
+                        book_set = Some(!r.book);
+                    }
                     ui.separator();
 
                     // ISOTYPE tool selector: one pictogram per pointer mode.
@@ -3299,6 +3377,9 @@ impl Folio {
         // ── Apply toolbar / keyboard actions ─────────────────────────────────
         if let Some(t) = tone_set {
             self.set_tone(t);
+        }
+        if let Some(on) = book_set {
+            self.set_book(on);
         }
         if toggle_outline {
             self.show_outline = !self.show_outline;
@@ -3427,6 +3508,7 @@ impl Folio {
                             let more = if r.find.done { "" } else { "+" };
                             match r.find.current {
                                 Some(c) => trf!("{c} of {n}", c = c + 1, n = format!("{}{more}", r.find.hits.len())),
+                                None if r.find.hits.len() == 1 && r.find.done => tr("1 match").to_string(),
                                 None => trf!("{n} matches", n = format!("{}{more}", r.find.hits.len())),
                             }
                         };
@@ -3688,10 +3770,9 @@ impl Folio {
         let mut forced_offset = self.apply_scroll_zoom(ctx, viewport_top, now);
 
         let mobile = self.mobile;
-        let mut toggle_bars = false;
-        let mut follow_link: Option<LinkTarget> = None;
         let Some(reader) = self.reader.as_mut() else { return };
         reader.viewport = viewport.size();
+        reader.book = self.data.book;
         if let Some(off) = reader.set_offset.take() {
             forced_offset = Some(off.max(0.0));
         }
@@ -3738,7 +3819,7 @@ impl Folio {
             }
         }
         // Keyboard page navigation becomes a jump target.
-        if let Some(g) = nav.goto {
+        if let Some(g) = nav.goto.filter(|g| !(reader.book && matches!(g, Goto::Prev | Goto::Next))) {
             let n = reader.page_count;
             let target = match g {
                 Goto::First => 1,
@@ -3763,19 +3844,44 @@ impl Folio {
         // Hold re-renders until the zoom has stopped changing.
         let since_zoom = now - reader.zoom_changed_at;
         let zoom_settled = since_zoom >= RERENDER_DELAY;
-        let mut wake_in: Option<f64> = None;
-
-        let mut new_selection: Option<Selection> = None;
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut start_confirm: Option<(String, Pos2)> = None; // clicked a highlight → ask
-        let mut deselect = false; // a plain click on empty text clears the selection
-        let mut requests: Vec<Req> = Vec::new();
+        let mut f = PageFrame {
+            pal,
+            ppp,
+            max_side,
+            zoom,
+            tool,
+            path: &path,
+            hl_color: &hl_color,
+            highlights: &highlights,
+            tone,
+            paper,
+            default_size,
+            zoom_settled,
+            since_zoom,
+            mobile,
+            clip: viewport,
+            prefetch_zone: viewport,
+            keep_zone: viewport,
+            turn_zones: None,
+            wake_in: None,
+            new_selection: None,
+            edits: Vec::new(),
+            start_confirm: None, // clicked a highlight → ask
+            deselect: false,     // a plain click on empty text clears the selection
+            requests: Vec::new(),
+            follow_link: None,
+            toggle_bars: false,
+            turn: 0,
+        };
         let mut top_visible_page = reader.current_page;
         let mut first_visible_set = false;
+        let book = reader.book;
 
         // A pending jump (contents, page box, keyboard, find) wins over zoom
         // anchoring: sum the heights of the pages above the target.
-        if let Some((target, y_pts)) = reader.scroll_to.take() {
+        if book {
+            // The book layout handles its own jumps.
+        } else if let Some((target, y_pts)) = reader.scroll_to.take() {
             let n = (target.saturating_sub(1) as usize).min(reader.pages.len());
             let mut y = TOP_PAD; // matches the top padding added before the first page
             for slot in &reader.pages[..n] {
@@ -3788,365 +3894,65 @@ impl Folio {
             reader.current_page = target;
         }
 
-        let mut area = egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            // In Pan mode a drag moves the page; otherwise drags select text.
-            .drag_to_scroll(tool == ReaderTool::Pan);
-        if mobile || !self.data.no_lever {
-            // A grabbable handle stands in for the scroll bar (below).
-            area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-        }
-        if let Some(off) = forced_offset {
-            area = area.vertical_scroll_offset(off);
-        }
-        let area_out = area.show(ui, |ui| {
-            if nav.delta != 0.0 {
-                // Animated, like a wheel scroll (positive delta moves content down).
-                ui.scroll_with_delta(Vec2::new(0.0, -nav.delta));
+        let (view_rect, progress, max_off) = if book {
+            let view = book_view(ui, &mut f, reader, &nav, forced_offset, viewport, now);
+            top_visible_page = reader.current_page;
+            let progress = if page_count > 1 { (reader.current_page - 1) as f32 / (page_count - 1) as f32 } else { 1.0 };
+            (view, progress, 0.0)
+        } else {
+            let mut area = egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                // In Pan mode a drag moves the page; otherwise drags select text.
+                .drag_to_scroll(tool == ReaderTool::Pan);
+            if mobile || !self.data.no_lever {
+                // A grabbable handle stands in for the scroll bar (below).
+                area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
             }
-            let clip = ui.clip_rect();
-            // Pages within one screen of the viewport are rendered ahead of
-            // time, so scrolling reveals finished pages instead of blanks.
-            // Bitmaps further than three screens away are released.
-            let prefetch_zone = clip.expand2(Vec2::new(0.0, clip.height()));
-            let keep_zone = clip.expand2(Vec2::new(0.0, clip.height() * 3.0));
-            ui.vertical_centered(|ui| {
-                // Zero egui's automatic item-spacing so the page column's
-                // layout advance is exactly `height*zoom + PAGE_GAP` per page —
-                // matching the jump-to-page and zoom-anchor math.
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.add_space(TOP_PAD);
-                for idx in 0..page_count {
-                    let slot = &mut reader.pages[idx as usize];
-                    let (w_pts, h_pts) = slot.size_pts.unwrap_or(default_size);
-                    let disp = Vec2::new(w_pts * zoom, h_pts * zoom);
-                    // Build the line index once glyphs are available.
-                    if slot.lines.is_none() && slot.chars.is_some() {
-                        slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
-                    }
-
-                    // In Pan mode the page only senses hover, so drags fall
-                    // through to the scroll area and move the page.
-                    // On a phone a tap (not a drag) hides or shows the bars.
-                    let sense = match tool {
-                        // A click (for links) still lets a drag scroll the page.
-                        ReaderTool::Pan => Sense::click(),
-                        _ => Sense::click_and_drag(),
-                    };
-                    let (rect, resp) = ui.allocate_exact_size(disp, sense);
-                    // Links work with every tool: a hand over them, and a
-                    // click follows them.
-                    let link_at = |pos: Pos2| {
-                        slot.links.as_ref().and_then(|ls| {
-                            ls.iter()
-                                .find(|l| Rect::from_min_size(rect.min + Vec2::new(l.x, l.y) * zoom, Vec2::new(l.w, l.h) * zoom).contains(pos))
-                                .map(|l| l.target.clone())
-                        })
-                    };
-                    let hover_link = resp.hover_pos().and_then(link_at);
-                    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at) } else { None };
-                    if let Some(t) = hover_link {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        if let LinkTarget::Url(u) = t {
-                            resp.clone().on_hover_text(u);
-                        }
-                    }
-                    if clicked_link.is_some() {
-                        follow_link = clicked_link;
-                    } else if mobile && tool == ReaderTool::Pan && resp.clicked() {
-                        toggle_bars = true;
-                    }
-                    let visible = clip.intersects(rect);
-                    // Current page = the first one reaching past the reading line.
-                    if !first_visible_set && rect.bottom() > ref_line {
-                        top_visible_page = idx + 1;
-                        first_visible_set = true;
-                    }
-
-                    // Render at the screen's real pixel density (zoom × HiDPI
-                    // scale) so one bitmap pixel maps to one screen pixel.
-                    let ideal_scale = zoom * ppp;
-                    let target = page_scale(w_pts, h_pts, ideal_scale, max_side);
-                    if visible || prefetch_zone.intersects(rect) {
-                        let stale = (slot.rendered_scale - target).abs() > 1e-3;
-                        let unrequested = (slot.requested_scale - target).abs() > 1e-3;
-                        if slot.texture.is_none() || stale {
-                            if !unrequested {
-                                // already on its way
-                            } else if slot.texture.is_none() || zoom_settled {
-                                requests.push(Req::Render { path: path.clone(), page: idx, scale: target, prefetch: !visible, tone });
-                                slot.requested_scale = target;
-                            } else {
-                                // Showing a stretched bitmap: re-render once the zoom settles.
-                                let wait = RERENDER_DELAY - since_zoom;
-                                wake_in = Some(wake_in.map_or(wait, |w: f64| w.min(wait)));
-                            }
-                        }
-                    } else if !keep_zone.intersects(rect) && slot.texture.is_some() {
-                        slot.texture = None;
-                        slot.rendered_scale = -1.0;
-                        slot.requested_scale = -1.0;
-                    }
-
-                    if !visible {
-                        ui.add_space(PAGE_GAP);
-                        continue;
-                    }
-                    if slot.chars.is_none() && !slot.chars_requested {
-                        requests.push(Req::Chars { path: path.clone(), page: idx });
-                        slot.chars_requested = true;
-                    }
-
-                    // Snap the page to the physical pixel grid: a bitmap drawn
-                    // at a fractional position is resampled by the GPU, which
-                    // smears thin text strokes — the main source of blur at
-                    // ordinary zoom levels (smooth scrolling ends on fractions).
-                    let min = Pos2::new((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
-                    let exact = slot.texture.as_ref().filter(|_| {
-                        (slot.rendered_scale - target).abs() <= 1e-3 && (target - ideal_scale).abs() <= 1e-3
-                    });
-                    let page_rect = match exact {
-                        Some(tex) => {
-                            let [tw, th] = tex.size();
-                            Rect::from_min_size(min, Vec2::new(tw as f32 / ppp, th as f32 / ppp))
-                        }
-                        None => Rect::from_min_size(min, disp),
-                    };
-
-                    let p = ui.painter().clone();
-                    // Soft drop shadow lifts the sheet off the background.
-                    p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
-                    p.rect_filled(page_rect, CornerRadius::ZERO, paper);
-                    if let Some(tex) = &slot.texture {
-                        p.image(tex.id(), page_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                    } else {
-                        p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
-                    }
-
-                    // draw stored highlights for this page
-                    for hl in highlights.iter().filter(|h| h.page == idx + 1) {
-                        let col = parse_hex(&hl.color).gamma_multiply(0.42);
-                        for r in &hl.rects {
-                            let hr = Rect::from_min_size(
-                                Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y),
-                                Vec2::new(r.w * disp.x, r.h * disp.y),
-                            );
-                            p.rect_filled(hr, CornerRadius::same(2), col);
-                        }
-                    }
-
-                    // find matches: all in soft amber, the current one stronger
-                    for (hi, (_, rects)) in reader.find.hits.iter().enumerate().filter(|(_, (pg, _))| *pg == idx) {
-                        let current = reader.find.current == Some(hi);
-                        let fill = if current {
-                            Color32::from_rgba_unmultiplied(0xff, 0x8c, 0x00, 110)
-                        } else {
-                            Color32::from_rgba_unmultiplied(0xff, 0xc8, 0x3c, 70)
-                        };
-                        for &(x0, y0, x1, y1) in rects {
-                            let mr = Rect::from_min_max(
-                                Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
-                                Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
-                            )
-                            .expand(1.0);
-                            p.rect_filled(mr, CornerRadius::same(2), fill);
-                            if current {
-                                p.rect_stroke(mr, CornerRadius::same(2), Stroke::new(1.5_f32, Color32::from_rgb(0xe0, 0x6c, 0x00)), egui::StrokeKind::Outside);
-                            }
-                        }
-                    }
-
-                    // selection overlay (only for the page holding the selection).
-                    // Translucent blue ribbon, à la Okular: one uniform-height row
-                    // per text line, from the first to the last selected glyph.
-                    if let Some(sel) = &reader.selection {
-                        if sel.page == idx + 1 {
-                            if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
-                                for (x0, y0, x1, y1) in selection_rects(chars, lines, sel.start, sel.end) {
-                                    let sr = Rect::from_min_max(
-                                        Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
-                                        Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
-                                    );
-                                    p.rect_filled(sr, CornerRadius::same(2), pal.select_fill);
-                                }
-                            }
-                        }
-                    }
-
-                    // Pan mode: no text interaction, just a grab cursor;
-                    // the drag is consumed by the scroll area.
-                    if tool == ReaderTool::Pan {
-                        if resp.hovered() {
-                            let down = ui.input(|i| i.pointer.primary_down());
-                            ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-                        }
-                    }
-                    // text interaction: I-beam cursor, drag-select, word-select, hit-testing
-                    else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
-                        // Which stored highlight (if any) is under a page-point position?
-                        let over_highlight = |pos: Pos2| -> Option<String> {
-                            let fx = (pos.x - rect.left()) / disp.x;
-                            let fy = (pos.y - rect.top()) / disp.y;
-                            highlights
-                                .iter()
-                                .filter(|h| h.page == idx + 1)
-                                .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
-                                .map(|h| h.id.clone())
-                        };
-                        // Pointer position → caret index (0..=len) in page points.
-                        let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
-                        // A selection range → a highlight in normalised page coordinates.
-                        let make_highlight = |page: u32, a: usize, b: usize, color: &str| PdfHighlight {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            page,
-                            rects: selection_rects(chars, lines, a, b)
-                                .into_iter()
-                                .map(|(x0, y0, x1, y1)| HighlightRect { x: x0 / w_pts, y: y0 / h_pts, w: (x1 - x0) / w_pts, h: (y1 - y0) / h_pts })
-                                .collect(),
-                            color: color.to_string(),
-                            text: selection_text(chars, a, b).split_whitespace().collect::<Vec<_>>().join(" "),
-                        };
-
-                        // Desktop-style cursor: I-beam over text, hand over a highlight.
-                        if resp.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-                        } else if resp.hovered() {
-                            let on_hl = resp.hover_pos().and_then(&over_highlight).is_some();
-                            ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
-                        }
-
-                        if resp.triple_clicked() {
-                            // Triple-click selects the whole line under the pointer.
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let px = (pos.x - rect.left()) / zoom;
-                                let py = (pos.y - rect.top()) / zoom;
-                                if let Some(ci) = char_at(chars, lines, px, py) {
-                                    let (lo, hi) = line_range(lines, ci);
-                                    let text = selection_text(chars, lo, hi);
-                                    new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
-                                }
-                            }
-                        } else if resp.double_clicked() {
-                            // Double-click selects the whole word under the pointer.
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let px = (pos.x - rect.left()) / zoom;
-                                let py = (pos.y - rect.top()) / zoom;
-                                if let Some(ci) = char_at(chars, lines, px, py) {
-                                    let (lo, hi) = word_range(chars, ci);
-                                    let text = selection_text(chars, lo, hi);
-                                    new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
-                                }
-                            }
-                        } else if resp.drag_started() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let c = caret(pos);
-                                new_selection = Some(Selection { page: idx + 1, start: c, end: c, text: String::new() });
-                            }
-                        } else if resp.dragged() {
-                            if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos(), &reader.selection) {
-                                if cur.page == idx + 1 {
-                                    new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
-                                }
-                            }
-                        } else if resp.clicked() {
-                            // Click a highlight → ask for confirmation near the
-                            // cursor; click empty text → clear the selection.
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                match over_highlight(pos) {
-                                    Some(id) => start_confirm = Some((id, pos)),
-                                    None => deselect = true,
-                                }
-                            }
-                        }
-
-                        // finished a drag → materialise selection text, and
-                        // in Highlight mode apply the highlight immediately.
-                        if resp.drag_stopped() {
-                            if let Some(cur) = &reader.selection {
-                                if cur.page == idx + 1 {
-                                    let text = selection_text(chars, cur.start, cur.end);
-                                    if tool == ReaderTool::Highlight && !text.is_empty() {
-                                        edits.push(Edit::Add(make_highlight(cur.page, cur.start, cur.end, &hl_color)));
-                                    }
-                                    new_selection = Some(Selection { page: cur.page, start: cur.start, end: cur.end, text });
-                                }
-                            }
-                        }
-
-                        // A small highlighter button under the end of a finished
-                        // selection (Select tool), to highlight it in one tap.
-                        if tool == ReaderTool::Select && !resp.dragged() {
-                            if let Some(sel) = reader.selection.as_ref().filter(|s| s.page == idx + 1 && !s.text.is_empty()) {
-                                if let Some(&(_, _, x1, y1)) = selection_rects(chars, lines, sel.start, sel.end).last() {
-                                    let pos = Pos2::new(
-                                        (rect.left() + x1 * zoom - 14.0).clamp(rect.left(), rect.right() - 28.0),
-                                        rect.top() + y1 * zoom + 6.0,
-                                    );
-                                    if ui.clip_rect().contains(pos) && ui.clip_rect().contains(pos + Vec2::splat(28.0)) {
-                                        let clicked = egui::Area::new(egui::Id::new(("sel-hl", idx)))
-                                            .order(egui::Order::Foreground)
-                                            .fixed_pos(pos)
-                                            .show(ui.ctx(), |ui| {
-                                                let (r, b) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                                                let p = ui.painter();
-                                                p.circle_filled(r.center() + Vec2::new(0.0, 1.5), 14.0, Color32::from_black_alpha(55));
-                                                p.circle_filled(r.center(), 14.0, if b.hovered() { pal.card_hov } else { pal.panel });
-                                                p.circle_stroke(r.center(), 14.0, Stroke::new(1.0_f32, pal.border));
-                                                icon::draw(p, Icon::Marker, r.shrink(7.5), parse_hex(&hl_color));
-                                                b.on_hover_text(tr("Highlight")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                                            })
-                                            .inner;
-                                        if clicked {
-                                            edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, &hl_color)));
-                                            deselect = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Right-click on a live selection to highlight or copy it.
-                        let sel_here = reader
-                            .selection
-                            .as_ref()
-                            .filter(|s| s.page == idx + 1 && s.start != s.end)
-                            .is_some();
-                        resp.context_menu(|ui| {
-                            if let Some(sel) = reader.selection.as_ref().filter(|_| sel_here) {
-                                ui.label(egui::RichText::new(tr("Highlight")).color(pal.txt_dim).size(10.0).strong());
-                                ui.horizontal(|ui| {
-                                    for c in HL_COLORS {
-                                        let (r, cr) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                                        ui.painter().circle_filled(r.center(), 8.0, parse_hex(c));
-                                        if cr.clicked() {
-                                            edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, c)));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                                ui.separator();
-                                if ui.button(tr("Copy")).clicked() {
-                                    ui.ctx().copy_text(selection_text(chars, sel.start, sel.end));
-                                    ui.close_menu();
-                                }
-                            } else {
-                                ui.label(egui::RichText::new(tr("Select some text")).color(pal.txt_dim).size(11.0));
-                            }
-                        });
-                    }
-
-                    ui.add_space(PAGE_GAP);
+            if let Some(off) = forced_offset {
+                area = area.vertical_scroll_offset(off);
+            }
+            let area_out = area.show(ui, |ui| {
+                if nav.delta != 0.0 {
+                    // Animated, like a wheel scroll (positive delta moves content down).
+                    ui.scroll_with_delta(Vec2::new(0.0, -nav.delta));
                 }
-            });
-        });
+                let clip = ui.clip_rect();
+                // Pages within one screen of the viewport are rendered ahead of
+                // time, so scrolling reveals finished pages instead of blanks.
+                // Bitmaps further than three screens away are released.
+                f.clip = clip;
+                f.prefetch_zone = clip.expand2(Vec2::new(0.0, clip.height()));
+                f.keep_zone = clip.expand2(Vec2::new(0.0, clip.height() * 3.0));
+                ui.vertical_centered(|ui| {
+                    // Zero egui's automatic item-spacing so the page column's
+                    // layout advance is exactly `height*zoom + PAGE_GAP` per page —
+                    // matching the jump-to-page and zoom-anchor math.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.add_space(TOP_PAD);
+                    for idx in 0..page_count {
+                        let (w_pts, h_pts) = reader.pages[idx as usize].size_pts.unwrap_or(default_size);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w_pts * zoom, h_pts * zoom), page_sense(tool));
+                        // Current page = the first one reaching past the reading line.
+                        if !first_visible_set && rect.bottom() > ref_line {
+                            top_visible_page = idx + 1;
+                            first_visible_set = true;
+                        }
+                        draw_page(ui, &mut f, reader, idx, rect, resp);
 
-        reader.scroll_offset = area_out.state.offset.y;
+                        ui.add_space(PAGE_GAP);
+                    }
+                });
+            });
+
+            reader.scroll_offset = area_out.state.offset.y;
+            let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
+            (area_out.inner_rect, (reader.scroll_offset / max_off).clamp(0.0, 1.0), max_off)
+        };
+        let PageFrame { wake_in, new_selection, mut edits, start_confirm, deselect, requests, follow_link, toggle_bars, .. } = f;
 
         // Reading progress: a hairline along the top of the page view, and a
         // floating "page / total" pill that appears while scrolling.
-        let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
-        let progress = (reader.scroll_offset / max_off).clamp(0.0, 1.0);
-        let top = area_out.inner_rect;
+        let top = view_rect;
         let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("reading-progress")));
         fg.rect_filled(
             Rect::from_min_size(top.left_top(), Vec2::new(top.width() * progress, 2.0)),
@@ -4187,7 +3993,7 @@ impl Folio {
             let label = trf!("Back to page {n}", n = back);
             let font = egui::FontId::proportional(14.0);
             let w = ui.painter().layout_no_wrap(label.clone(), font.clone(), pal.txt).size().x + 56.0;
-            let pos = Pos2::new(area_out.inner_rect.left() + 16.0, area_out.inner_rect.bottom() - 16.0 - 40.0);
+            let pos = Pos2::new(view_rect.left() + 16.0, view_rect.bottom() - 16.0 - 40.0);
             let r = Rect::from_min_size(pos, Vec2::new(w, 40.0));
             let resp = ui.interact(r, egui::Id::new("link-back"), Sense::click());
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("link-back-paint")));
@@ -4205,14 +4011,15 @@ impl Folio {
         // (the edge is needed there), nor on documents short enough to
         // scroll by hand. On a desktop it shows up only when wanted.
         let lever = !self.data.no_lever
+            && !book
             && if mobile {
-                tool == ReaderTool::Pan && reader.selection.is_none() && max_off > area_out.inner_rect.height() * 2.0
+                tool == ReaderTool::Pan && reader.selection.is_none() && max_off > view_rect.height() * 2.0
             } else {
                 max_off > 1.0
             };
         if lever {
             let page_label = (!self.data.no_lever_page).then_some((top_visible_page, page_count));
-            scroll_lever(ui, &pal, reader, area_out.inner_rect, max_off, page_label, !mobile, now);
+            scroll_lever(ui, &pal, reader, view_rect, max_off, page_label, !mobile, now);
         }
         if mobile && toggle_bars {
             self.m_immersive = !self.m_immersive;
@@ -4286,6 +4093,367 @@ impl Folio {
         for e in edits {
             self.edit(e);
         }
+    }
+}
+
+/// What one frame of page drawing shares between pages, and what the pages
+/// asked for while being drawn (applied once the page view is done).
+struct PageFrame<'a> {
+    pal: Pal,
+    ppp: f32,
+    max_side: f32,
+    zoom: f32,
+    tool: ReaderTool,
+    path: &'a str,
+    hl_color: &'a str,
+    highlights: &'a [PdfHighlight],
+    tone: Tone,
+    paper: Color32,
+    default_size: (f32, f32),
+    zoom_settled: bool,
+    since_zoom: f64,
+    mobile: bool,
+    clip: Rect,
+    /// Pages here get rendered ahead of time; bitmaps outside `keep_zone`
+    /// are released.
+    prefetch_zone: Rect,
+    keep_zone: Rect,
+    /// Book layout on a phone: the view whose edges turn the page on a tap.
+    turn_zones: Option<Rect>,
+    wake_in: Option<f64>,
+    new_selection: Option<Selection>,
+    edits: Vec<Edit>,
+    start_confirm: Option<(String, Pos2)>,
+    deselect: bool,
+    requests: Vec<Req>,
+    follow_link: Option<LinkTarget>,
+    toggle_bars: bool,
+    /// Book layout: a tap asked for the previous (-1) or next (1) page.
+    turn: i32,
+}
+
+/// How a page responds to the pointer. In Pan mode it only takes clicks
+/// (links, taps), so drags fall through to the scroll area and move the page.
+fn page_sense(tool: ReaderTool) -> Sense {
+    match tool {
+        ReaderTool::Pan => Sense::click(),
+        _ => Sense::click_and_drag(),
+    }
+}
+
+/// Draw page `idx` (0-based) into `rect` and handle the pointer on it:
+/// links, text selection, highlights. Also asks the worker for the page's
+/// bitmap and text as it comes near the view, and drops bitmaps far away.
+fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32, rect: Rect, resp: egui::Response) {
+    let (zoom, tool, pal, ppp, mobile, clip) = (f.zoom, f.tool, f.pal, f.ppp, f.mobile, f.clip);
+    let (highlights, hl_color) = (f.highlights, f.hl_color);
+    let slot = &mut reader.pages[idx as usize];
+    let (w_pts, h_pts) = slot.size_pts.unwrap_or(f.default_size);
+    let disp = Vec2::new(w_pts * zoom, h_pts * zoom);
+    // Build the line index once glyphs are available.
+    if slot.lines.is_none() && slot.chars.is_some() {
+        slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
+    }
+    // Links work with every tool: a hand over them, and a
+    // click follows them.
+    let link_at = |pos: Pos2| {
+        slot.links.as_ref().and_then(|ls| {
+            ls.iter()
+                .find(|l| Rect::from_min_size(rect.min + Vec2::new(l.x, l.y) * zoom, Vec2::new(l.w, l.h) * zoom).contains(pos))
+                .map(|l| l.target.clone())
+        })
+    };
+    let hover_link = resp.hover_pos().and_then(link_at);
+    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at) } else { None };
+    if let Some(t) = hover_link {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let LinkTarget::Url(u) = t {
+            resp.clone().on_hover_text(u);
+        }
+    }
+    if clicked_link.is_some() {
+        f.follow_link = clicked_link;
+    } else if mobile && tool == ReaderTool::Pan && resp.clicked() {
+        // In the book layout a tap near either edge turns the
+        // page; anywhere else it hides or shows the bars.
+        let x = resp.interact_pointer_pos().map(|p| p.x);
+        match (f.turn_zones, x) {
+            (Some(z), Some(x)) if x < z.left() + z.width() * 0.28 => f.turn = -1,
+            (Some(z), Some(x)) if x > z.right() - z.width() * 0.28 => f.turn = 1,
+            _ => f.toggle_bars = true,
+        }
+    }
+    let visible = clip.intersects(rect);
+
+    // Render at the screen's real pixel density (zoom × HiDPI
+    // scale) so one bitmap pixel maps to one screen pixel.
+    let ideal_scale = zoom * ppp;
+    let target = page_scale(w_pts, h_pts, ideal_scale, f.max_side);
+    if visible || f.prefetch_zone.intersects(rect) {
+        let stale = (slot.rendered_scale - target).abs() > 1e-3;
+        let unrequested = (slot.requested_scale - target).abs() > 1e-3;
+        if slot.texture.is_none() || stale {
+            if !unrequested {
+                // already on its way
+            } else if slot.texture.is_none() || f.zoom_settled {
+                f.requests.push(Req::Render { path: f.path.to_string(), page: idx, scale: target, prefetch: !visible, tone: f.tone });
+                slot.requested_scale = target;
+            } else {
+                // Showing a stretched bitmap: re-render once the zoom settles.
+                let wait = RERENDER_DELAY - f.since_zoom;
+                f.wake_in = Some(f.wake_in.map_or(wait, |w: f64| w.min(wait)));
+            }
+        }
+    } else if !f.keep_zone.intersects(rect) && slot.texture.is_some() {
+        slot.texture = None;
+        slot.rendered_scale = -1.0;
+        slot.requested_scale = -1.0;
+    }
+
+    if !visible {
+        return;
+    }
+    if slot.chars.is_none() && !slot.chars_requested {
+        f.requests.push(Req::Chars { path: f.path.to_string(), page: idx });
+        slot.chars_requested = true;
+    }
+
+    // Snap the page to the physical pixel grid: a bitmap drawn
+    // at a fractional position is resampled by the GPU, which
+    // smears thin text strokes — the main source of blur at
+    // ordinary zoom levels (smooth scrolling ends on fractions).
+    let min = Pos2::new((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
+    let exact = slot.texture.as_ref().filter(|_| {
+        (slot.rendered_scale - target).abs() <= 1e-3 && (target - ideal_scale).abs() <= 1e-3
+    });
+    let page_rect = match exact {
+        Some(tex) => {
+            let [tw, th] = tex.size();
+            Rect::from_min_size(min, Vec2::new(tw as f32 / ppp, th as f32 / ppp))
+        }
+        None => Rect::from_min_size(min, disp),
+    };
+
+    let p = ui.painter().clone();
+    // Soft drop shadow lifts the sheet off the background.
+    p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
+    p.rect_filled(page_rect, CornerRadius::ZERO, f.paper);
+    if let Some(tex) = &slot.texture {
+        p.image(tex.id(), page_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    } else {
+        p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
+    }
+
+    // draw stored highlights for this page
+    for hl in highlights.iter().filter(|h| h.page == idx + 1) {
+        let col = parse_hex(&hl.color).gamma_multiply(0.42);
+        for r in &hl.rects {
+            let hr = Rect::from_min_size(
+                Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y),
+                Vec2::new(r.w * disp.x, r.h * disp.y),
+            );
+            p.rect_filled(hr, CornerRadius::same(2), col);
+        }
+    }
+
+    // find matches: all in soft amber, the current one stronger
+    for (hi, (_, rects)) in reader.find.hits.iter().enumerate().filter(|(_, (pg, _))| *pg == idx) {
+        let current = reader.find.current == Some(hi);
+        let fill = if current {
+            Color32::from_rgba_unmultiplied(0xff, 0x8c, 0x00, 110)
+        } else {
+            Color32::from_rgba_unmultiplied(0xff, 0xc8, 0x3c, 70)
+        };
+        for &(x0, y0, x1, y1) in rects {
+            let mr = Rect::from_min_max(
+                Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
+                Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
+            )
+            .expand(1.0);
+            p.rect_filled(mr, CornerRadius::same(2), fill);
+            if current {
+                p.rect_stroke(mr, CornerRadius::same(2), Stroke::new(1.5_f32, Color32::from_rgb(0xe0, 0x6c, 0x00)), egui::StrokeKind::Outside);
+            }
+        }
+    }
+
+    // selection overlay (only for the page holding the selection).
+    // Translucent blue ribbon, à la Okular: one uniform-height row
+    // per text line, from the first to the last selected glyph.
+    if let Some(sel) = &reader.selection {
+        if sel.page == idx + 1 {
+            if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
+                for (x0, y0, x1, y1) in selection_rects(chars, lines, sel.start, sel.end) {
+                    let sr = Rect::from_min_max(
+                        Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
+                        Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
+                    );
+                    p.rect_filled(sr, CornerRadius::same(2), pal.select_fill);
+                }
+            }
+        }
+    }
+
+    // Pan mode: no text interaction, just a grab cursor;
+    // the drag is consumed by the scroll area.
+    if tool == ReaderTool::Pan {
+        if resp.hovered() {
+            let down = ui.input(|i| i.pointer.primary_down());
+            ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+    }
+    // text interaction: I-beam cursor, drag-select, word-select, hit-testing
+    else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
+        // Which stored highlight (if any) is under a page-point position?
+        let over_highlight = |pos: Pos2| -> Option<String> {
+            let fx = (pos.x - rect.left()) / disp.x;
+            let fy = (pos.y - rect.top()) / disp.y;
+            highlights
+                .iter()
+                .filter(|h| h.page == idx + 1)
+                .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
+                .map(|h| h.id.clone())
+        };
+        // Pointer position → caret index (0..=len) in page points.
+        let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
+        // A selection range → a highlight in normalised page coordinates.
+        let make_highlight = |page: u32, a: usize, b: usize, color: &str| PdfHighlight {
+            id: uuid::Uuid::new_v4().to_string(),
+            page,
+            rects: selection_rects(chars, lines, a, b)
+                .into_iter()
+                .map(|(x0, y0, x1, y1)| HighlightRect { x: x0 / w_pts, y: y0 / h_pts, w: (x1 - x0) / w_pts, h: (y1 - y0) / h_pts })
+                .collect(),
+            color: color.to_string(),
+            text: selection_text(chars, a, b).split_whitespace().collect::<Vec<_>>().join(" "),
+        };
+
+        // Desktop-style cursor: I-beam over text, hand over a highlight.
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        } else if resp.hovered() {
+            let on_hl = resp.hover_pos().and_then(&over_highlight).is_some();
+            ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+        }
+
+        if resp.triple_clicked() {
+            // Triple-click selects the whole line under the pointer.
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let px = (pos.x - rect.left()) / zoom;
+                let py = (pos.y - rect.top()) / zoom;
+                if let Some(ci) = char_at(chars, lines, px, py) {
+                    let (lo, hi) = line_range(lines, ci);
+                    let text = selection_text(chars, lo, hi);
+                    f.new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
+                }
+            }
+        } else if resp.double_clicked() {
+            // Double-click selects the whole word under the pointer.
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let px = (pos.x - rect.left()) / zoom;
+                let py = (pos.y - rect.top()) / zoom;
+                if let Some(ci) = char_at(chars, lines, px, py) {
+                    let (lo, hi) = word_range(chars, ci);
+                    let text = selection_text(chars, lo, hi);
+                    f.new_selection = Some(Selection { page: idx + 1, start: lo, end: hi, text });
+                }
+            }
+        } else if resp.drag_started() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let c = caret(pos);
+                f.new_selection = Some(Selection { page: idx + 1, start: c, end: c, text: String::new() });
+            }
+        } else if resp.dragged() {
+            if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos(), &reader.selection) {
+                if cur.page == idx + 1 {
+                    f.new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
+                }
+            }
+        } else if resp.clicked() {
+            // Click a highlight → ask for confirmation near the
+            // cursor; click empty text → clear the selection.
+            if let Some(pos) = resp.interact_pointer_pos() {
+                match over_highlight(pos) {
+                    Some(id) => f.start_confirm = Some((id, pos)),
+                    None => f.deselect = true,
+                }
+            }
+        }
+
+        // finished a drag → materialise selection text, and
+        // in Highlight mode apply the highlight immediately.
+        if resp.drag_stopped() {
+            if let Some(cur) = &reader.selection {
+                if cur.page == idx + 1 {
+                    let text = selection_text(chars, cur.start, cur.end);
+                    if tool == ReaderTool::Highlight && !text.is_empty() {
+                        f.edits.push(Edit::Add(make_highlight(cur.page, cur.start, cur.end, hl_color)));
+                    }
+                    f.new_selection = Some(Selection { page: cur.page, start: cur.start, end: cur.end, text });
+                }
+            }
+        }
+
+        // A small highlighter button under the end of a finished
+        // selection (Select tool), to highlight it in one tap.
+        if tool == ReaderTool::Select && !resp.dragged() {
+            if let Some(sel) = reader.selection.as_ref().filter(|s| s.page == idx + 1 && !s.text.is_empty()) {
+                if let Some(&(_, _, x1, y1)) = selection_rects(chars, lines, sel.start, sel.end).last() {
+                    let pos = Pos2::new(
+                        (rect.left() + x1 * zoom - 14.0).clamp(rect.left(), rect.right() - 28.0),
+                        rect.top() + y1 * zoom + 6.0,
+                    );
+                    if ui.clip_rect().contains(pos) && ui.clip_rect().contains(pos + Vec2::splat(28.0)) {
+                        let clicked = egui::Area::new(egui::Id::new(("sel-hl", idx)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(pos)
+                            .show(ui.ctx(), |ui| {
+                                let (r, b) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                let p = ui.painter();
+                                p.circle_filled(r.center() + Vec2::new(0.0, 1.5), 14.0, Color32::from_black_alpha(55));
+                                p.circle_filled(r.center(), 14.0, if b.hovered() { pal.card_hov } else { pal.panel });
+                                p.circle_stroke(r.center(), 14.0, Stroke::new(1.0_f32, pal.border));
+                                icon::draw(p, Icon::Marker, r.shrink(7.5), parse_hex(hl_color));
+                                b.on_hover_text(tr("Highlight")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                            })
+                            .inner;
+                        if clicked {
+                            f.edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, hl_color)));
+                            f.deselect = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Right-click on a live selection to highlight or copy it.
+        let sel_here = reader
+            .selection
+            .as_ref()
+            .filter(|s| s.page == idx + 1 && s.start != s.end)
+            .is_some();
+        resp.context_menu(|ui| {
+            if let Some(sel) = reader.selection.as_ref().filter(|_| sel_here) {
+                ui.label(egui::RichText::new(tr("Highlight")).color(pal.txt_dim).size(10.0).strong());
+                ui.horizontal(|ui| {
+                    for c in HL_COLORS {
+                        let (r, cr) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                        ui.painter().circle_filled(r.center(), 8.0, parse_hex(c));
+                        if cr.clicked() {
+                            f.edits.push(Edit::Add(make_highlight(sel.page, sel.start, sel.end, c)));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button(tr("Copy")).clicked() {
+                    ui.ctx().copy_text(selection_text(chars, sel.start, sel.end));
+                    ui.close_menu();
+                }
+            } else {
+                ui.label(egui::RichText::new(tr("Select some text")).color(pal.txt_dim).size(11.0));
+            }
+        });
     }
 }
 
@@ -4550,6 +4718,9 @@ fn page_scale(w_pts: f32, h_pts: f32, ideal: f32, max_side: f32) -> f32 {
 /// inter-page gaps do not, so a flat multiply would drift deep in a long book.
 fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
     let target = r.scroll_offset + anchor;
+    if r.book {
+        return (target * (new / old) - anchor).max(0.0);
+    }
     let (mut y_old, mut y_new) = (TOP_PAD, TOP_PAD);
     let mut mapped = None;
     for slot in &r.pages {
@@ -4599,22 +4770,372 @@ fn step_zoom(zoom: f32, dir: i32) -> f32 {
 /// Zoom that fits the widest page across the viewport (and, for `Fit::Page`,
 /// the tallest page within its height too).
 fn fit_zoom(r: &Reader, fit: Fit, view: Vec2) -> Option<f32> {
+    let (w, h) = largest_page(r)?;
+    // In the book layout, a two-page spread fits as one.
+    let w = if r.book && book_two(r, view) { 2.0 * w + BOOK_GAP } else { w };
+    Some(fit_size(w, h, fit, view))
+}
+
+/// The widest and the tallest page size, in points.
+fn largest_page(r: &Reader) -> Option<(f32, f32)> {
     let (mut w, mut h) = (0.0f32, 0.0f32);
     for slot in &r.pages {
         let (pw, ph) = slot.size_pts.unwrap_or(r.default_size);
         w = w.max(pw);
         h = h.max(ph);
     }
-    if w <= 0.0 || h <= 0.0 {
-        return None;
-    }
+    (w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+fn fit_size(w: f32, h: f32, fit: Fit, view: Vec2) -> f32 {
     // Leave a margin either side and room for the scrollbar.
     let zw = (view.x - 40.0).max(80.0) / w;
     let z = match fit {
         Fit::Width => zw,
         Fit::Page => zw.min((view.y - 2.0 * TOP_PAD).max(80.0) / h),
     };
-    Some(z.clamp(ZOOM_MIN, ZOOM_MAX))
+    z.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// Book layout: show two pages side by side when the view is wide enough
+/// that a whole spread is nearly as big as a whole single page would be.
+fn book_two(r: &Reader, view: Vec2) -> bool {
+    let Some((w, h)) = largest_page(r) else { return false };
+    r.page_count > 2 && fit_size(2.0 * w + BOOK_GAP, h, Fit::Page, view) >= 0.9 * fit_size(w, h, Fit::Page, view)
+}
+
+/// Book layout: the first page (1-based) of the spread holding `page`. With
+/// two pages side by side the cover stands alone, then 2–3, 4–5…, as in a
+/// printed book.
+fn spread_start(page: u32, two: bool) -> u32 {
+    if !two || page <= 1 {
+        page.max(1)
+    } else {
+        page - (page % 2)
+    }
+}
+
+/// The pages of the spread starting at `first`.
+fn spread_pages(first: u32, n: u32, two: bool) -> (u32, Option<u32>) {
+    if !two || first == 1 || first >= n {
+        (first, None)
+    } else {
+        (first, Some(first + 1))
+    }
+}
+
+fn next_spread(first: u32, n: u32, two: bool) -> Option<u32> {
+    let next = if !two || first == 1 { first + 1 } else { first + 2 };
+    (next <= n).then_some(next)
+}
+
+fn prev_spread(first: u32, two: bool) -> Option<u32> {
+    match first {
+        0 | 1 => None,
+        2 => Some(1),
+        _ => Some(if two { first - 2 } else { first - 1 }),
+    }
+}
+
+/// Book layout: how far the spread is shifted sideways right now, by a
+/// finger or by a page turn still sliding into place.
+fn book_shift(r: &Reader, now: f64) -> f32 {
+    if let Some(d) = r.book_drag {
+        return d;
+    }
+    let t = ((now - r.book_t0) / TURN_SECS).clamp(0.0, 1.0) as f32;
+    let eased = 1.0 - (1.0 - t).powi(3);
+    r.book_slide0 * (1.0 - eased)
+}
+
+/// The book layout: one page at a time (two side by side on a wide view),
+/// turned sideways by a swipe, a tap near either edge (phone), the arrow
+/// keys, the wheel, or the arrows at the sides (desktop). Returns the page
+/// view's rectangle.
+fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Nav, forced_offset: Option<f32>, viewport: Rect, now: f64) -> Rect {
+    let n = reader.page_count;
+    let zoom = f.zoom;
+    let two = book_two(reader, viewport.size());
+    let default_size = f.default_size;
+    let pts = |r: &Reader, p: u32| r.pages[(p - 1) as usize].size_pts.unwrap_or(default_size);
+    // The size of the spread starting at `first`, on screen.
+    let spread_size = |r: &Reader, first: u32| {
+        let (a, b) = spread_pages(first, n, two);
+        let (aw, ah) = pts(r, a);
+        let (bw, bh) = b.map_or((0.0, 0.0), |b| pts(r, b));
+        let gap = if b.is_some() { BOOK_GAP } else { 0.0 };
+        Vec2::new((aw + bw) * zoom + gap, ah.max(bh) * zoom)
+    };
+
+    let mut cur = spread_start(reader.current_page.clamp(1, n), two);
+    let size = spread_size(reader, cur);
+    let fits_x = size.x + 40.0 <= viewport.width() + 0.5;
+    let fits_y = size.y + 2.0 * TOP_PAD <= viewport.height() + 0.5;
+    // How far apart neighbouring spreads sit while sliding.
+    let pitch = viewport.width().max(size.x + 40.0) + 24.0;
+    let mut forced = forced_offset;
+    let mut turn = 0i32;
+
+    // A jump (contents, page box, Home/End, find, a link) shows that page's
+    // spread; one spread over slides there like a turn.
+    if let Some((target, y_pts)) = reader.scroll_to.take() {
+        let t = spread_start(target.clamp(1, n), two);
+        if Some(t) == next_spread(cur, n, two) {
+            turn = 1;
+        } else if Some(t) == prev_spread(cur, two) {
+            turn = -1;
+        } else {
+            cur = t;
+        }
+        // A spot inside the page lands a third of the way down the view.
+        forced = Some(if y_pts > 0.0 { (TOP_PAD + y_pts * zoom - viewport.height() * 0.3).max(0.0) } else { 0.0 });
+    }
+
+    // A page taller than the view scrolls first; at its top or bottom edge
+    // the next push turns the page.
+    let max_off = (size.y + 2.0 * TOP_PAD - viewport.height()).max(0.0);
+    let at_top = reader.scroll_offset <= 1.0;
+    let at_bottom = reader.scroll_offset >= max_off - 1.0;
+    // Going back from the top of a page lands at the bottom of the one
+    // before, so reading backwards stays continuous.
+    let mut back_to_bottom = false;
+
+    // Keyboard: ←/→ always turn; the other keys scroll a page taller than
+    // the view, and turn once its edge is reached.
+    match nav.goto {
+        Some(Goto::Prev) => turn = -1,
+        Some(Goto::Next) => turn = 1,
+        _ => {}
+    }
+    let mut scroll_delta = nav.delta;
+    if (nav.delta > 0.0 && at_bottom) || (nav.delta < 0.0 && at_top) {
+        turn = if nav.delta > 0.0 { 1 } else { -1 };
+        back_to_bottom = !fits_y && turn < 0;
+        scroll_delta = 0.0;
+    }
+
+    // Wheel and trackpad: one turn per gesture. A gesture that scrolled
+    // within a tall page never turns it, so its glide can't overshoot onto
+    // the next page; the next gesture at the edge does.
+    let (wheel, cmd, hover) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.command, i.pointer.hover_pos()));
+    if !cmd && hover.is_some_and(|p| viewport.contains(p)) {
+        if now - reader.book_wheel_at > 0.2 {
+            reader.book_wheel = 0.0;
+            reader.book_wheel_used = false;
+        }
+        if wheel != Vec2::ZERO {
+            reader.book_wheel_at = now;
+        }
+        let edge = (wheel.y < 0.0 && at_bottom) || (wheel.y > 0.0 && at_top);
+        if wheel.y != 0.0 && !edge {
+            reader.book_wheel_used = true;
+        }
+        let d = if edge { wheel.y } else { 0.0 } + if fits_x { wheel.x } else { 0.0 };
+        reader.book_wheel += d;
+        if !reader.book_wheel_used && reader.book_wheel.abs() >= 50.0 {
+            turn = if reader.book_wheel < 0.0 { 1 } else { -1 };
+            back_to_bottom = !fits_y && turn < 0 && wheel.y > 0.0;
+            reader.book_wheel_used = true;
+        }
+    }
+
+    // Swipe: in Move mode the spread follows a sideways drag; let go past a
+    // fifth of the way (or with a flick) and the page turns.
+    let (down, origin, pos, vel, multi) =
+        ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.velocity(), i.multi_touch().is_some()));
+    // Where the finger went down and came up this frame, if it did: egui
+    // forgets the press position the moment the finger lifts.
+    let (pressed_at, released_at) = ui.input(|i| {
+        let (mut pr, mut rl) = (None, None);
+        for e in &i.events {
+            if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = e {
+                if *pressed {
+                    pr = Some(*pos);
+                } else {
+                    rl = Some(*pos);
+                }
+            }
+        }
+        (pr, rl)
+    });
+    let has_prev = prev_spread(cur, two).is_some();
+    let has_next = next_spread(cur, n, two).is_some();
+    if multi {
+        // A second finger means a pinch: put the spread back, never turn.
+        if reader.book_drag.take().is_some() {
+            reader.book_slide0 = 0.0;
+        }
+    } else if down && f.tool == ReaderTool::Pan && fits_x {
+        reader.book_press = origin.filter(|o| viewport.contains(*o));
+        if let (Some(o), Some(p)) = (origin.filter(|o| viewport.contains(*o)), pos) {
+            let d = p - o;
+            if reader.book_drag.is_none() && d.x.abs() > 12.0 && d.x.abs() > d.y.abs() * 1.2 {
+                // Follow the finger from where it went down, so a quick
+                // swipe noticed late still counts its whole length.
+                reader.book_drag_from = book_shift(reader, now);
+            }
+            if reader.book_drag.is_some() || (d.x.abs() > 12.0 && d.x.abs() > d.y.abs() * 1.2) {
+                let mut shift = reader.book_drag_from + d.x;
+                // Past the first or last page the spread only gives a little.
+                if (shift > 0.0 && !has_prev) || (shift < 0.0 && !has_next) {
+                    shift *= 0.3;
+                }
+                reader.book_drag = Some(shift);
+                if vel.x != 0.0 {
+                    reader.book_vel = vel.x;
+                }
+            }
+        }
+    } else if let Some(shift) = reader.book_drag.take() {
+        let v = reader.book_vel;
+        reader.book_vel = 0.0;
+        let far = pitch * 0.2;
+        if shift < 0.0 && has_next && (shift < -far || v < -350.0) {
+            turn = 1;
+        } else if shift > 0.0 && has_prev && (shift > far || v > 350.0) {
+            turn = -1;
+        }
+        // Slide on from where the finger left the spread.
+        reader.book_slide0 = shift;
+        reader.book_t0 = now;
+        reader.book_press = None;
+    } else if let (Some(o), Some(p)) = (pressed_at.or(reader.book_press.take()), released_at) {
+        // A flick so quick that no frame saw the finger move (or even down):
+        // judge it by where it went down and where it came up.
+        reader.book_press = None;
+        if viewport.contains(o) && f.tool == ReaderTool::Pan && fits_x {
+            let d = p - o;
+            if d.x.abs() > 60.0 && d.x.abs() > d.y.abs() * 1.2 {
+                if d.x < 0.0 && has_next {
+                    turn = 1;
+                } else if d.x > 0.0 && has_prev {
+                    turn = -1;
+                }
+            }
+        }
+    }
+
+    // Turn: the new spread starts where it sat beside the old one and
+    // slides into place.
+    let mut turned = false;
+    let target = match turn {
+        1 => next_spread(cur, n, two),
+        -1 => prev_spread(cur, two),
+        _ => None,
+    };
+    if let Some(t) = target {
+        let shift = book_shift(reader, now);
+        reader.book_drag = None;
+        reader.book_slide0 = shift + turn as f32 * pitch;
+        reader.book_t0 = now;
+        reader.last_scroll_at = now; // shows the page number
+        cur = t;
+        turned = true;
+        if forced.is_none() {
+            forced = Some(0.0);
+        }
+    }
+    reader.current_page = cur;
+
+    let size = spread_size(reader, cur);
+    if turned && back_to_bottom {
+        forced = Some((size.y + 2.0 * TOP_PAD - viewport.height()).max(0.0));
+    }
+    let content = Vec2::new(viewport.width().max(size.x + 40.0), viewport.height().max(size.y + 2.0 * TOP_PAD));
+    let mut area = egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .drag_to_scroll(f.tool == ReaderTool::Pan && reader.book_drag.is_none())
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    if let Some(off) = forced {
+        area = area.vertical_scroll_offset(off);
+    }
+    if turned {
+        area = area.horizontal_scroll_offset(((content.x - viewport.width()) / 2.0).max(0.0));
+    }
+    let shift = book_shift(reader, now);
+    let out = area.show(ui, |ui| {
+        if scroll_delta != 0.0 {
+            ui.scroll_with_delta(Vec2::new(0.0, -scroll_delta));
+        }
+        let (crect, _) = ui.allocate_exact_size(content, Sense::hover());
+        f.clip = ui.clip_rect();
+        // The spreads either side are rendered ahead of time.
+        f.prefetch_zone = f.clip.expand2(Vec2::new(pitch, 0.0));
+        f.keep_zone = Rect::EVERYTHING;
+        f.turn_zones = f.mobile.then_some(viewport);
+        // The neighbours wait just off screen. Zoomed in past the view's
+        // width they would show at its edges, so then they are left out.
+        let (prev, next) = if fits_x { (prev_spread(cur, two), next_spread(cur, n, two)) } else { (None, None) };
+        for (first, dx) in [(Some(cur), shift), (prev, shift - pitch), (next, shift + pitch)] {
+            let Some(first) = first else { continue };
+            let s = spread_size(reader, first);
+            let top = crect.top() + ((crect.height() - s.y) / 2.0).max(TOP_PAD);
+            let mut x = crect.center().x - s.x / 2.0 + dx;
+            let (a, b) = spread_pages(first, n, two);
+            for page in std::iter::once(a).chain(b) {
+                let (w, h) = pts(reader, page);
+                let rect = Rect::from_min_size(Pos2::new(x, top + (s.y - h * zoom) / 2.0), Vec2::new(w * zoom, h * zoom));
+                x += w * zoom + BOOK_GAP;
+                let resp = ui.interact(rect, egui::Id::new(("book-page", page)), page_sense(f.tool));
+                draw_page(ui, f, reader, page - 1, rect, resp);
+            }
+        }
+    });
+    reader.scroll_offset = out.state.offset.y;
+
+    // Release bitmaps of pages well away from the open spread.
+    for (i, slot) in reader.pages.iter_mut().enumerate() {
+        let p = i as u32 + 1;
+        if (p + 4 < cur || p > cur + 5) && slot.texture.is_some() {
+            slot.texture = None;
+            slot.rendered_scale = -1.0;
+            slot.requested_scale = -1.0;
+        }
+    }
+    // Desktop: an arrow on either side, to turn with the mouse. They float
+    // above the pages so a page zoomed under them can't take their clicks.
+    if !f.mobile {
+        let pal = f.pal;
+        for (dir, ok) in [(-1, prev_spread(cur, two).is_some()), (1, next_spread(cur, n, two).is_some())] {
+            if !ok {
+                continue;
+            }
+            let x = if dir < 0 { viewport.left() + 30.0 } else { viewport.right() - 30.0 };
+            let at = Pos2::new(x, viewport.center().y) - Vec2::splat(20.0);
+            let clicked = egui::Area::new(egui::Id::new(("book-arrow", dir)))
+                .order(egui::Order::Middle)
+                .fixed_pos(at)
+                .show(ui.ctx(), |ui| {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                    let p = ui.painter();
+                    let a = if resp.hovered() { 1.0 } else { 0.6 };
+                    p.circle_filled(r.center(), 20.0, if resp.hovered() { pal.card_hov } else { pal.panel.gamma_multiply(0.92) });
+                    p.circle_stroke(r.center(), 20.0, Stroke::new(1.0_f32, pal.border.gamma_multiply(a)));
+                    let ic = if dir < 0 { Icon::Back } else { Icon::ChevronRight };
+                    icon::draw(p, ic, r.shrink(11.0), pal.txt.gamma_multiply(a));
+                    let label = if dir < 0 { tr("Previous page") } else { tr("Next page") };
+                    resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                })
+                .inner;
+            if clicked {
+                f.turn = dir;
+            }
+        }
+    }
+
+    // A tap near an edge (phone) or an arrow turns the page next frame.
+    if f.turn != 0 {
+        let t = if f.turn > 0 { next_spread(cur, n, two) } else { prev_spread(cur, two) };
+        if let Some(t) = t {
+            reader.scroll_to = Some((t, 0.0));
+        }
+        f.turn = 0;
+        ui.ctx().request_repaint();
+    }
+    if reader.book_drag.is_some() || now - reader.book_t0 < TURN_SECS {
+        ui.ctx().request_repaint();
+    }
+    out.inner_rect
 }
 
 /// Keyboard navigation for the page view: arrows scroll a little, PgUp/PgDn
@@ -5008,6 +5529,15 @@ fn merge_into(dst: &mut AppData, src: AppData) {
     }
 }
 
+/// "9 PDFs · 2 topics · 1 tag", with singular and plural right.
+fn library_counts(d: &AppData) -> String {
+    let (p, t, g) = (d.pdfs.len(), d.topics.len(), d.tags.len());
+    let p = if p == 1 { trf!("{n} PDF", n = p) } else { trf!("{n} PDFs", n = p) };
+    let t = if t == 1 { trf!("{n} topic", n = t) } else { trf!("{n} topics", n = t) };
+    let g = if g == 1 { trf!("{n} tag", n = g) } else { trf!("{n} tags", n = g) };
+    format!("{p} · {t} · {g}")
+}
+
 fn fmt_size(b: u64) -> String {
     if b < 1024 {
         format!("{b} B")
@@ -5283,5 +5813,54 @@ fn elide(s: &str, max: usize) -> String {
         format!("{t}…")
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod book_tests {
+    use super::*;
+
+    /// Walk every spread forwards, then backwards, and check each page is
+    /// shown exactly once and the walk comes back to the cover.
+    fn walk(n: u32, two: bool) -> Vec<(u32, Option<u32>)> {
+        let mut out = Vec::new();
+        let mut cur = Some(1);
+        while let Some(c) = cur {
+            assert_eq!(spread_start(c, two), c, "a spread starts on its own first page");
+            out.push(spread_pages(c, n, two));
+            cur = next_spread(c, n, two);
+        }
+        let mut back = spread_start(n, two);
+        let mut steps = 1;
+        while let Some(p) = prev_spread(back, two) {
+            back = p;
+            steps += 1;
+        }
+        assert_eq!(back, 1);
+        assert_eq!(steps, out.len(), "back and forth visit the same spreads");
+        out
+    }
+
+    #[test]
+    fn single_pages() {
+        assert_eq!(walk(3, false), vec![(1, None), (2, None), (3, None)]);
+        assert_eq!(walk(1, false), vec![(1, None)]);
+    }
+
+    #[test]
+    fn spreads_keep_the_cover_alone() {
+        assert_eq!(walk(5, true), vec![(1, None), (2, Some(3)), (4, Some(5))]);
+        // An even count ends on a page alone.
+        assert_eq!(walk(6, true), vec![(1, None), (2, Some(3)), (4, Some(5)), (6, None)]);
+        assert_eq!(walk(2, true), vec![(1, None), (2, None)]);
+    }
+
+    #[test]
+    fn any_page_finds_its_spread() {
+        assert_eq!(spread_start(3, true), 2);
+        assert_eq!(spread_start(4, true), 4);
+        assert_eq!(spread_start(1, true), 1);
+        assert_eq!(spread_start(7, false), 7);
+        assert_eq!(spread_start(0, false), 1);
     }
 }

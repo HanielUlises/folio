@@ -54,6 +54,7 @@ pub enum Icon {
     Minimize, // leave full screen
     Recent,   // continue reading (history)
     SaveCopy, // save to a new file
+    Book,     // book layout: turn pages sideways
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -64,7 +65,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 45] = [
+    const ALL: [Icon; 46] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -72,7 +73,7 @@ impl Icon {
         Icon::Success, Icon::Info, Icon::Warning, Icon::Error, Icon::File, Icon::Trash,
         Icon::Back, Icon::Rename, Icon::Export, Icon::Import, Icon::ZoomIn, Icon::ZoomOut,
         Icon::Language, Icon::Palette, Icon::SaveCopy, Icon::Settings,
-        Icon::Maximize, Icon::Minimize, Icon::Recent,
+        Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -122,6 +123,7 @@ impl Icon {
             Icon::Minimize => lucide!("shrink"),
             Icon::Recent => lucide!("history"),
             Icon::SaveCopy => lucide!("file-down"),
+            Icon::Book => lucide!("book-open"),
         }
     }
 }

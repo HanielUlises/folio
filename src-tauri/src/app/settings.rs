@@ -64,6 +64,7 @@ impl Folio {
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
         let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
+        let mut flip_book = false;
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
         let (mut drive_go, mut drive_off, mut copied) = (false, false, false);
@@ -120,6 +121,7 @@ impl Folio {
                         if let Some(i) = choice(ui, &pal, tr("Page colour"), None, &[tr("Normal"), tr("Sepia"), tr("Night")], tones.iter().position(|t| *t == self.tone)) {
                             tone = Some(tones[i]);
                         }
+                        flip_book = toggle(ui, &pal, tr("Book layout"), Some(tr("Turn pages sideways, like a book")), self.data.book);
                         if !mobile {
                             let labels: Vec<&str> = SPEEDS.iter().map(|(_, l)| tr(l)).collect();
                             if let Some(i) = choice(ui, &pal, tr("Scroll speed"), None, &labels, SPEEDS.iter().position(|(k, _)| *k == self.data.scroll_speed)) {
@@ -145,7 +147,7 @@ impl Folio {
                                     .clicked();
                             }
                         });
-                        hint(ui, &pal, &trf!("{p} PDFs · {t} topics · {g} tags", p = self.data.pdfs.len(), t = self.data.topics.len(), g = self.data.tags.len()));
+                        hint(ui, &pal, &library_counts(&self.data));
 
                         #[cfg(feature = "drive")]
                         {
@@ -217,6 +219,9 @@ impl Folio {
         if let Some(s) = speed {
             self.data.scroll_speed = s.to_string();
             self.save();
+        }
+        if flip_book {
+            self.set_book(!self.data.book);
         }
         if flip_lever {
             self.data.no_lever = !self.data.no_lever;

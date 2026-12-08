@@ -19,6 +19,7 @@ pub(super) struct ReaderActions {
     pub copy: bool,
     pub fit: Option<Fit>,
     pub tone: Option<Tone>,
+    pub book: Option<bool>,
 }
 
 /// Height of the touch top bar.
@@ -819,6 +820,7 @@ impl Folio {
         let Some(r) = self.reader.as_ref() else { return };
         let (can_undo, can_redo, fit, saving) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
+        let book = self.data.book;
         let mut close = false;
         let mut rename = false;
         let dismiss = bottom_sheet(ctx, &pal, "m-reader-menu", |ui| {
@@ -851,6 +853,9 @@ impl Folio {
             if in_library.is_some() && sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked() {
                 rename = true;
                 close = true;
+            }
+            if sheet_toggle(ui, &pal, Icon::Book, pal.txt, tr("Book layout"), book).clicked() {
+                a.book = Some(!book);
             }
             sheet_section(ui, &pal, tr("Page colour"));
             ui.horizontal(|ui| {

@@ -113,7 +113,12 @@ static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("Open a PDF to read, or build a library, o algo.", "Abre un PDF para leer, o arma una biblioteca, or sum."),
         ("or drop PDFs here", "o suelta PDFs aquí"),
         ("Drop one PDF to open it, or more to add them", "Suelta un PDF para abrirlo, o varios para agregarlos"),
-        ("{p} PDFs · {t} topics · {g} tags", "{p} PDFs · {t} temas · {g} etiquetas"),
+        ("{n} PDF", "{n} PDF"),
+        ("{n} PDFs", "{n} PDF"),
+        ("{n} topic", "{n} tema"),
+        ("{n} topics", "{n} temas"),
+        ("{n} tag", "{n} etiqueta"),
+        ("{n} tags", "{n} etiquetas"),
         ("{size} · {n} topics", "{size} · {n} temas"),
         ("missing", "falta"),
         ("Open", "Abrir"),
@@ -150,6 +155,7 @@ static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("Export failed", "No se pudo exportar"),
         ("Import failed", "No se pudo importar"),
         ("1 PDF added", "1 PDF agregado"),
+        ("1 match", "1 resultado"),
         ("{n} PDFs added", "{n} PDFs agregados"),
         ("Already in your library", "Ya está en tu biblioteca"),
         ("{a} added, {d} already there", "{a} agregados, {d} ya estaban"),
@@ -310,6 +316,10 @@ static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("Scroll handle", "Barra de desplazamiento"),
         ("Add drive-credentials.json at {hint}", "Pon drive-credentials.json en {hint}"),
         ("Save to device…", "Guardar en el dispositivo…"),
+        ("Book layout", "Modo libro"),
+        ("Turn pages sideways, like a book", "Pasa las páginas de lado, como un libro"),
+        ("Previous page", "Página anterior"),
+        ("Next page", "Página siguiente"),
     ]
     .into_iter()
     .collect()
