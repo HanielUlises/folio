@@ -23,6 +23,78 @@ pub type SaveHighlight = (u32, Vec<[f32; 4]>, String);
 /// One search match: the display-space rectangles (points) it covers.
 pub type MatchRects = Vec<(f32, f32, f32, f32)>;
 
+/// How a page's colours are presented.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Tone {
+    #[default]
+    Normal,
+    /// Warm paper with brown-black ink.
+    Sepia,
+    /// Light text on a dark page; hues are preserved, so figures and
+    /// highlights keep their colours.
+    Night,
+}
+
+impl Tone {
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "sepia" => Tone::Sepia,
+            "night" => Tone::Night,
+            _ => Tone::Normal,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tone::Normal => "normal",
+            Tone::Sepia => "sepia",
+            Tone::Night => "night",
+        }
+    }
+
+    /// The colour of blank paper in this tone (used while a page renders).
+    pub fn paper(self) -> [u8; 3] {
+        match self {
+            Tone::Normal => [255, 255, 255],
+            Tone::Sepia => [0xf4, 0xec, 0xd8],
+            Tone::Night => [0x1e, 0x1e, 0x21],
+        }
+    }
+
+    /// Recolour an RGBA bitmap in place.
+    fn apply(self, rgba: &mut [u8]) {
+        let (ink, paper): ([f32; 3], [f32; 3]) = match self {
+            Tone::Normal => return,
+            Tone::Sepia => ([0x3b as f32, 0x2f as f32, 0x22 as f32], [0xf4 as f32, 0xec as f32, 0xd8 as f32]),
+            Tone::Night => ([0xe2 as f32, 0xde as f32, 0xd6 as f32], [0x1e as f32, 0x1e as f32, 0x21 as f32]),
+        };
+        let night = self == Tone::Night;
+        for px in rgba.chunks_exact_mut(4) {
+            let mut c = [px[0] as f32, px[1] as f32, px[2] as f32];
+            if night {
+                // Invert, then rotate hue 180° (CSS hue-rotate matrix) so a
+                // red figure stays red while white paper turns dark.
+                let i = [255.0 - c[0], 255.0 - c[1], 255.0 - c[2]];
+                c = [
+                    -0.574 * i[0] + 1.430 * i[1] + 0.144 * i[2],
+                    0.426 * i[0] + 0.430 * i[1] + 0.144 * i[2],
+                    0.426 * i[0] + 1.430 * i[1] - 0.856 * i[2],
+                ];
+                // Now dark = paper, bright = ink: map 0..255 onto paper..ink.
+                for k in 0..3 {
+                    let t = (c[k] / 255.0).clamp(0.0, 1.0);
+                    px[k] = (paper[k] + (ink[k] - paper[k]) * t) as u8;
+                }
+            } else {
+                for k in 0..3 {
+                    let t = c[k] / 255.0;
+                    px[k] = (ink[k] + (paper[k] - ink[k]) * t) as u8;
+                }
+            }
+        }
+    }
+}
+
 pub enum Req {
     /// Open a document and report its page count + first page size.
     Open(String),
@@ -33,6 +105,14 @@ pub enum Req {
         page: u32,
         scale: f32,
         prefetch: bool,
+        tone: Tone,
+    },
+    /// A small preview of `page`, `width_px` wide, for the Pages panel.
+    Thumb {
+        path: String,
+        page: u32,
+        width_px: u32,
+        tone: Tone,
     },
     /// Search the open document for `query`, streaming `SearchHits` page by
     /// page. A newer `gen` supersedes (cancels) any search in progress; an
@@ -83,7 +163,14 @@ pub enum Res {
         path: String,
         page: u32,
         scale: f32,
+        tone: Tone,
         size_pts: (f32, f32),
+        img: ColorImage,
+    },
+    Thumb {
+        path: String,
+        page: u32,
+        tone: Tone,
         img: ColorImage,
     },
     Chars {
@@ -239,8 +326,14 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
 
 /// Queue a request, superseding an older render of the same page.
 fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
-    if let Req::Render { path, page, .. } = &req {
-        queue.retain(|q| !matches!(q, Req::Render { path: p, page: n, .. } if p == path && n == page));
+    match &req {
+        Req::Render { path, page, .. } => {
+            queue.retain(|q| !matches!(q, Req::Render { path: p, page: n, .. } if p == path && n == page));
+        }
+        Req::Thumb { path, page, .. } => {
+            queue.retain(|q| !matches!(q, Req::Thumb { path: p, page: n, .. } if p == path && n == page));
+        }
+        _ => {}
     }
     queue.push_back(req);
 }
@@ -252,7 +345,8 @@ fn priority(req: &Req) -> u8 {
         Req::Render { prefetch: false, .. } => 1,
         Req::Chars { .. } => 2,
         Req::Render { prefetch: true, .. } => 3,
-        Req::Cover { .. } => 4,
+        Req::Thumb { .. } => 4,
+        Req::Cover { .. } => 5,
     }
 }
 
@@ -308,23 +402,37 @@ fn handle(
             let result = ensure_open(engine, open, &path)
                 .and_then(|d| {
                     if in_place && d.is_signed() {
-                        Err("this PDF is digitally signed and saving into it would break the signature — use “Save a copy…”".to_string())
+                        Err("This PDF is digitally signed, and saving into it would break the signature. Use “Save a copy…” instead.".to_string())
                     } else {
+                        // pdfium's own errors are opaque codes; say what failed.
                         d.save_with_highlights(&highlights)
+                            .map_err(|e| format!("The PDF could not be written ({e})"))
                     }
                 })
                 .and_then(|bytes| write_atomically(&dest, &bytes));
             let _ = tx.send(Res::Saved { path, dest, result });
             ctx.request_repaint();
         }
-        Req::Render { path, page, scale, .. } => {
+        Req::Render { path, page, scale, tone, .. } => {
             // Only for the document on screen: a stale request for a book that
             // was just closed must not evict the one now open.
             if let Some(d) = current(open, &path) {
                 let size_pts = d.page_size(page).unwrap_or((595.0, 842.0));
-                if let Ok(img) = d.render(page, scale) {
+                if let Ok(mut img) = d.render(page, scale) {
+                    tone.apply(&mut img.rgba);
                     let color = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
-                    let _ = tx.send(Res::Page { path, page, scale, size_pts, img: color });
+                    let _ = tx.send(Res::Page { path, page, scale, tone, size_pts, img: color });
+                    ctx.request_repaint();
+                }
+            }
+        }
+        Req::Thumb { path, page, width_px, tone } => {
+            if let Some(d) = current(open, &path) {
+                let (w, _) = d.page_size(page).unwrap_or((595.0, 842.0));
+                if let Ok(mut img) = d.render(page, width_px as f32 / w.max(1.0)) {
+                    tone.apply(&mut img.rgba);
+                    let color = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                    let _ = tx.send(Res::Thumb { path, page, tone, img: color });
                     ctx.request_repaint();
                 }
             }
@@ -371,17 +479,32 @@ fn current<'a>(open: &'a Option<(String, Doc)>, path: &str) -> Option<&'a Doc> {
 /// never leave a truncated PDF behind.
 fn write_atomically(dest: &str, bytes: &[u8]) -> Result<(), String> {
     let dest = std::path::Path::new(dest);
-    let name = dest.file_name().ok_or("invalid file name")?.to_string_lossy();
+    let name = dest.file_name().ok_or("That is not a valid file name.")?.to_string_lossy();
     let tmp = dest.with_file_name(format!(".{name}.folio-tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io_message(&e)
+    })?;
     // Keep the original file's permissions.
     if let Ok(meta) = std::fs::metadata(dest) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
     std::fs::rename(&tmp, dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        e.to_string()
+        io_message(&e)
     })
+}
+
+/// A plain-language explanation of a file-system error.
+fn io_message(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        PermissionDenied => "Folio doesn't have permission to write there".to_string(),
+        ReadOnlyFilesystem => "That location is read-only".to_string(),
+        StorageFull => "The disk is full".to_string(),
+        NotFound => "The folder no longer exists".to_string(),
+        _ => format!("The file could not be written ({e})"),
+    }
 }
 
 // ── Cover disk cache ─────────────────────────────────────────────────────────
@@ -510,7 +633,7 @@ mod tests {
         assert!(page_count > 0, "document has pages");
 
         // Render page 0 → non-empty image.
-        worker.send(Req::Render { path: path.clone(), page: 0, scale: 1.0, prefetch: false });
+        worker.send(Req::Render { path: path.clone(), page: 0, scale: 1.0, prefetch: false, tone: Tone::Normal });
         let rendered = wait_for(&worker, long);
         let page_ok = rendered.iter().any(|r| {
             matches!(r, Res::Page { page: 0, img, .. } if img.width() > 0 && img.height() > 0)

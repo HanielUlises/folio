@@ -13,9 +13,11 @@ The application is built with egui/eframe for the interface and pdfium-render fo
 
 The library view presents a grid of PDF covers. Covers are rendered on a background thread and cached on disk so that subsequent launches remain responsive.
 
+A **Continue reading** shelf at the top of the library shows the documents read most recently, with the page reached and a progress bar; covers carry the same progress along their bottom edge.
+
 Documents may be organised under one or more topics (colour-coded and shown in the sidebar) and any number of tags. Both topics and tags support filtering, and the library can be shown flat or grouped by topic.
 
-The reader performs lazy per-page rendering and supports zoom (with fit-width and fit-page modes), navigation and continuous scrolling. Pages are rendered at the screen's physical resolution and aligned to whole pixels, so text stays sharp at any zoom on standard and HiDPI displays. Pages just outside the view are rendered ahead of time, and bitmaps far from the view are released to limit memory consumption. Each document reopens at the page and zoom where it was left.
+The reader performs lazy per-page rendering and supports zoom (with fit-width and fit-page modes), navigation and continuous scrolling. Pages are rendered at the screen's physical resolution and aligned to whole pixels, so text stays sharp at any zoom on standard and HiDPI displays. Pages just outside the view are rendered ahead of time, and bitmaps far from the view are released to limit memory consumption. Each document reopens at the page and zoom where it was left. The side panel offers the table of contents, a **Pages** strip of page previews that follows along as you read, and a **Highlights** list with the highlighted text: click an entry to jump to it. Pages can be shown on normal white paper, warm **sepia**, or a **night** page (light text on dark; figures keep their colours), chosen from the swatches at the right of the toolbar.
 
 Text can be selected directly on the page and copied, and searched with Find (Ctrl+F). Highlights in five colours are stored as normalised page coordinates and remain correctly aligned at any zoom level. Highlights may be removed by clicking them, and every highlight change can be undone.
 

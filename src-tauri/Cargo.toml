@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "Folio — a fast, native PDF reader and organiser (pure Rust, egui)"
 default-run = "folio"
@@ -18,6 +18,9 @@ eframe = { version = "=0.31", default-features = false, features = [
     "x11",
 ] }
 egui = "=0.31"
+# SVG image loader, used to draw the Lucide icon set (assets/icons) crisply at
+# any size and screen scale.
+egui_extras = { version = "=0.31", default-features = false, features = ["svg"] }
 
 # ── PDF engine: pdfium-render ────────────────────────────────────────────────
 pdfium-render = { version = "0.8", features = ["image"] }

@@ -70,6 +70,9 @@ pub struct PdfHighlight {
     pub page: u32,
     pub rects: Vec<HighlightRect>,
     pub color: String,
+    /// The highlighted text, shown in the reader's Highlights list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// Where the reader left a document, restored the next time it is opened.
@@ -77,6 +80,23 @@ pub struct PdfHighlight {
 pub struct ReadPos {
     pub page: u32,
     pub zoom: f32,
+    /// Page count when last read (for progress bars without opening the file).
+    #[serde(default)]
+    pub pages: u32,
+    /// When it was last read, in ms since the Unix epoch.
+    #[serde(default)]
+    pub opened: u64,
+}
+
+impl ReadPos {
+    /// Fraction of the document read, 0..1 (0 if unknown).
+    pub fn progress(&self) -> f32 {
+        if self.pages == 0 {
+            0.0
+        } else {
+            (self.page as f32 / self.pages as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +119,9 @@ pub struct AppData {
     /// into the PDF file itself.
     #[serde(default)]
     pub unsaved: HashSet<String>,
+    /// How pages are coloured: "normal" (default), "sepia" or "night".
+    #[serde(default)]
+    pub page_tone: String,
 }
 
 impl AppData {
@@ -147,6 +170,14 @@ impl AppData {
     pub fn tag(&self, id: &str) -> Option<&Tag> {
         self.tags.iter().find(|t| t.id == id)
     }
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Parse a `#rrggbb` string into an egui colour.

@@ -82,7 +82,7 @@ jobs:
   build-macos:
     # An Apple Silicon runner; it cross-compiles the Intel slice with the same
     # SDK, so one job produces the universal binary.
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       # Optional. Set these repository secrets to get a build that a
       # non-technical user can simply double-click; without them the DMG still
