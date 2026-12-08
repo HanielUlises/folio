@@ -155,6 +155,74 @@ pub struct AppData {
     /// Reader: turn pages sideways like a book instead of scrolling down.
     #[serde(default)]
     pub book: bool,
+    /// The user's handwritten signature, drawn once and reused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<Signature>,
+    /// Don't look for a newer Folio at startup.
+    #[serde(default)]
+    pub no_update_check: bool,
+    /// Install a newer Folio as soon as it's found, without asking.
+    #[serde(default)]
+    pub auto_update: bool,
+    /// "Organize by topic" was offered and answered (either way).
+    #[serde(default)]
+    pub organize_asked: bool,
+}
+
+/// A handwritten signature: the pen strokes, trimmed to the ink.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Signature {
+    /// Each stroke is a run of points normalised to the signature's own box
+    /// (0..1 across, 0..1 down).
+    pub strokes: Vec<Vec<[f32; 2]>>,
+    /// The box's width divided by its height.
+    pub aspect: f32,
+    /// Pen width as a fraction of the box's height.
+    pub pen: f32,
+    /// Ink colour, `#rrggbb`.
+    pub color: String,
+}
+
+/// Ink colours offered for signatures: black and a dark pen blue.
+pub const INK_COLORS: &[&str] = &["#1b1b1f", "#1d3c9b"];
+
+impl Signature {
+    /// Build a signature from strokes drawn in any units (y down) with a pen
+    /// `pen` units wide. The box hugs the ink, with half a pen width spare
+    /// around it. None when nothing was drawn.
+    pub fn from_strokes(strokes: &[Vec<[f32; 2]>], pen: f32, color: &str) -> Option<Self> {
+        let pts = strokes.iter().flatten();
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut any = false;
+        for p in pts {
+            any = true;
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        }
+        if !any {
+            return None;
+        }
+        let m = pen * 0.5;
+        let (x0, y0, x1, y1) = (x0 - m, y0 - m, x1 + m, y1 + m);
+        let (w, h) = ((x1 - x0).max(pen), (y1 - y0).max(pen));
+        let strokes = strokes
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().map(|p| [(p[0] - x0) / w, (p[1] - y0) / h]).collect())
+            .collect();
+        Some(Self { strokes, aspect: w / h, pen: pen / h, color: color.to_string() })
+    }
+
+    /// The largest rectangle with the signature's proportions that fits in
+    /// `[x, y, w, h]` (in units where both axes are the same scale), centred.
+    pub fn fit(&self, r: [f32; 4]) -> [f32; 4] {
+        let [x, y, w, h] = r;
+        let a = self.aspect.max(0.01);
+        let (fw, fh) = if w / h.max(1e-6) > a { (h * a, h) } else { (w, w / a) };
+        [x + (w - fw) / 2.0, y + (h - fh) / 2.0, fw, fh]
+    }
 }
 
 impl AppData {

@@ -130,6 +130,14 @@ pub enum Req {
         dest: String,
         highlights: Vec<SaveHighlight>,
     },
+    /// Write a copy of `path` to `dest` with `sig` drawn into its pages at
+    /// each `(0-based page, normalised display rect)`.
+    SaveSigned {
+        path: String,
+        dest: String,
+        sig: crate::model::Signature,
+        places: Vec<(u32, [f32; 4])>,
+    },
     /// Extract per-glyph boxes for `page` (0-based) of `path`.
     Chars { path: String, page: u32 },
     /// Render (or load from disk) a library cover for `id`/`path`.
@@ -138,6 +146,8 @@ pub enum Req {
         path: String,
         target_w: u32,
     },
+    /// Read what a document is about, for "Organize by topic".
+    Profile { id: String, path: String },
     /// Drop the cached reader document.
     Close,
 }
@@ -203,6 +213,17 @@ pub enum Res {
         gen: u64,
     },
     Saved {
+        path: String,
+        dest: String,
+        result: Result<(), String>,
+    },
+    /// What a document is about (None: it couldn't be read).
+    Profile {
+        id: String,
+        profile: Option<crate::organize::DocProfile>,
+    },
+    /// A signed copy was written (or not).
+    Signed {
         path: String,
         dest: String,
         result: Result<(), String>,
@@ -347,12 +368,12 @@ fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
 fn priority(req: &Req) -> u8 {
     match req {
         Req::Close => 0,
-        Req::Open(_) | Req::Save { .. } | Req::Search { .. } => 1,
+        Req::Open(_) | Req::Save { .. } | Req::SaveSigned { .. } | Req::Search { .. } => 1,
         Req::Render { prefetch: false, .. } => 1,
         Req::Chars { .. } => 2,
         Req::Render { prefetch: true, .. } => 3,
         Req::Thumb { .. } => 4,
-        Req::Cover { .. } => 5,
+        Req::Cover { .. } | Req::Profile { .. } => 5,
     }
 }
 
@@ -419,6 +440,17 @@ fn handle(
             let _ = tx.send(Res::Saved { path, dest, result });
             ctx.request_repaint();
         }
+        Req::SaveSigned { path, dest, sig, places } => {
+            // A fresh copy of the file, so the reader's document (with its
+            // highlights taken out to draw them as overlays) is untouched,
+            // and highlights already saved into the file come along.
+            let result = engine
+                .open(&path)
+                .and_then(|d| d.stamp_signature(&sig, &places).map_err(|e| trf!("Couldn't write the PDF ({e})", e = e)))
+                .and_then(|bytes| write_atomically(&dest, &bytes));
+            let _ = tx.send(Res::Signed { path, dest, result });
+            ctx.request_repaint();
+        }
         Req::Render { path, page, scale, tone, .. } => {
             // Only for the document on screen: a stale request for a book that
             // was just closed must not evict the one now open.
@@ -450,6 +482,12 @@ fn handle(
                 let _ = tx.send(Res::Chars { path, page, chars, links });
                 ctx.request_repaint();
             }
+        }
+        Req::Profile { id, path } => {
+            // A separate copy, so the reader's open document stays as it is.
+            let profile = engine.open(&path).ok().map(|d| d.profile());
+            let _ = tx.send(Res::Profile { id, profile });
+            ctx.request_repaint();
         }
         Req::Cover { id, path, target_w } => {
             let img = load_or_render_cover(engine, &path, target_w);
@@ -728,6 +766,43 @@ mod tests {
         let resaved = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
         assert!(resaved.iter().any(|r| matches!(r, Res::Saved { result: Ok(()), .. })));
         assert!(imported(&worker, &copy).is_empty(), "highlights removed on re-save");
+
+        // ── Sign a copy: ink appears where the signature was placed, and the
+        // original file is left alone. ──────────────────────────────────────
+        // A zig-zag across the box, plus a dot.
+        let strokes = vec![vec![[0.0, 0.0], [10.0, 10.0], [20.0, 0.0], [30.0, 10.0], [40.0, 0.0]], vec![[45.0, 5.0]]];
+        let sig = crate::model::Signature::from_strokes(&strokes, 1.5, "#000000").expect("signature");
+        let place = [0.3, 0.4, 0.4, 0.1];
+        let original = std::fs::read(&path).unwrap();
+        let signed = dir.join("signed.pdf").to_string_lossy().into_owned();
+        worker.send(Req::SaveSigned { path: path.clone(), dest: signed.clone(), sig, places: vec![(0, place)] });
+        let done = wait_until(&worker, long, |r| matches!(r, Res::Signed { .. }));
+        assert!(done.iter().any(|r| matches!(r, Res::Signed { result: Ok(()), .. })), "signed copy written");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "original untouched");
+        // Dark pixels inside the placed box, before and after.
+        let dark = |worker: &Worker, p: &str| -> usize {
+            worker.send(Req::Open(p.to_string()));
+            let _ = wait_until(worker, long, |r| matches!(r, Res::Outline { .. } | Res::OpenFailed { .. }));
+            worker.send(Req::Render { path: p.to_string(), page: 0, scale: 1.0, prefetch: false, tone: Tone::Normal });
+            let got = wait_until(worker, long, |r| matches!(r, Res::Page { .. }));
+            let img = got.into_iter().find_map(|r| match r { Res::Page { img, .. } => Some(img), _ => None }).expect("page rendered");
+            let [w, h] = img.size;
+            let (x0, y0) = ((place[0] * w as f32) as usize, (place[1] * h as f32) as usize);
+            let (x1, y1) = (((place[0] + place[2]) * w as f32) as usize, ((place[1] + place[3]) * h as f32) as usize);
+            let mut n = 0;
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    let c = img.pixels[y * w + x];
+                    if c.r() < 90 && c.g() < 90 && c.b() < 90 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let before = dark(&worker, &path);
+        let after = dark(&worker, &signed);
+        assert!(after > before + 50, "ink in the box: {before} dark pixels before, {after} after");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

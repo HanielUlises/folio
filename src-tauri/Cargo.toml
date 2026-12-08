@@ -1,6 +1,6 @@
 [package]
 name = "folio"
-version = "0.13.4"
+version = "0.14.0"
 edition = "2021"
 description = "Folio — a fast, native PDF reader and organiser (pure Rust, egui)"
 default-run = "folio"
@@ -78,8 +78,10 @@ ndk-context = "0.1"
 [features]
 # Networked Google Drive support. Off by default so the standard build stays
 # fully offline with no TLS/HTTP dependencies.
-default = ["drive"]
+default = ["drive", "update"]
 drive = ["dep:ureq", "dep:sha2", "dep:base64", "dep:getrandom"]
+# Checking GitHub for a newer release, and (Linux, Windows) installing it.
+update = ["dep:ureq"]
 
 [profile.release]
 opt-level     = 3

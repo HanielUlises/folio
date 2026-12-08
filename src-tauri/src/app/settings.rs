@@ -194,6 +194,9 @@ impl Folio {
                             });
                         }
 
+                        section(ui, &pal, tr("Updates"));
+                        self.ui_update_settings(ui, mobile);
+
                         section(ui, &pal, tr("About"));
                         ui.label(egui::RichText::new(concat!("Folio ", env!("CARGO_PKG_VERSION"))).color(pal.txt).size(15.0));
                         hint(ui, &pal, tr("Free and open source, under the MIT licence."));
@@ -348,7 +351,7 @@ pub(super) fn toggle(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&st
 }
 
 /// A plain button with an icon.
-fn button(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, h: f32) -> egui::Response {
+pub(super) fn button(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, h: f32) -> egui::Response {
     let font = egui::FontId::proportional(14.0);
     let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.txt).size().x + 52.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());

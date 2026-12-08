@@ -56,6 +56,9 @@ pub enum Icon {
     SaveCopy, // save to a new file
     Book,     // book layout: turn pages sideways
     Share,    // send a document to another app
+    Sign,     // a handwritten signature
+    Eraser,   // clear a drawing
+    Organize, // sort documents into topics
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -66,7 +69,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 47] = [
+    const ALL: [Icon; 50] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -75,6 +78,7 @@ impl Icon {
         Icon::Back, Icon::Rename, Icon::Export, Icon::Import, Icon::ZoomIn, Icon::ZoomOut,
         Icon::Language, Icon::Palette, Icon::SaveCopy, Icon::Settings,
         Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share,
+        Icon::Sign, Icon::Eraser, Icon::Organize,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -126,6 +130,9 @@ impl Icon {
             Icon::SaveCopy => lucide!("file-down"),
             Icon::Book => lucide!("book-open"),
             Icon::Share => lucide!("share-2"),
+            Icon::Sign => lucide!("signature"),
+            Icon::Eraser => lucide!("eraser"),
+            Icon::Organize => lucide!("folder-tree"),
         }
     }
 }

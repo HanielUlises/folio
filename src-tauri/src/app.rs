@@ -11,6 +11,9 @@ use crate::trf;
 mod browser;
 mod mobile;
 mod settings;
+mod sign;
+mod topics;
+mod updates;
 use browser::{FileBrowser, PickFor};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -149,6 +152,7 @@ enum ReaderTool {
     Pan,       // drag to move the page; no text selection
     Select,    // drag to select text
     Highlight, // drag to select text and highlight it in one gesture
+    Sign,      // signing: drag out a box for the signature
 }
 
 /// How the "All documents" view arranges cards.
@@ -385,6 +389,8 @@ struct Reader {
     book_press: Option<Pos2>,
     /// Book layout: a page just turned; stop the wheel's glide.
     book_stop_glide: bool,
+    /// Signing mode (see `sign.rs`).
+    sign: Option<sign::Signing>,
 }
 
 pub struct Folio {
@@ -481,6 +487,15 @@ pub struct Folio {
     /// shows when the cursor nears the top.
     full: bool,
     full_since: f64,
+    /// The signature pad, when open.
+    sign_pad: Option<sign::SignPad>,
+    /// A signed copy was just saved (its library id): offer to share it.
+    signed_done: Option<String>,
+    /// "Organize by topic" in progress (see `topics.rs`).
+    organize: Option<topics::Organize>,
+    /// Looking for (and installing) a newer Folio.
+    updater: crate::update::Updater,
+    upd: updates::UpdateUi,
 }
 
 impl Folio {
@@ -566,6 +581,11 @@ impl Folio {
             wheel_raw: (Vec2::ZERO, Vec2::ZERO),
             full: false,
             full_since: 0.0,
+            sign_pad: None,
+            signed_done: None,
+            organize: None,
+            updater: Default::default(),
+            upd: Default::default(),
         }
     }
 
@@ -946,6 +966,16 @@ impl Folio {
     /// When each document was last opened (0 = never), for "Continue reading".
     fn last_read(&self, id: &str) -> u64 {
         self.data.positions.get(id).filter(|r| r.pages > 0).map_or(0, |r| r.opened)
+    }
+
+    /// Take a document out of "Continue reading". Its page is kept, so it
+    /// still opens where it was left, and opening it brings it back.
+    fn forget_recent(&mut self, ctx: &egui::Context, id: &str) {
+        if let Some(pos) = self.data.positions.get_mut(id) {
+            pos.opened = 0;
+            self.save();
+            self.notify(ctx, ToastKind::Info, tr("Removed from Continue reading"), Some(tr("Opening it again brings it back.").to_string()));
+        }
     }
 
     fn filtered_pdfs(&self) -> Vec<PdfEntry> {
@@ -1372,6 +1402,7 @@ impl Folio {
             book_wheel_used: false,
             book_press: None,
             book_stop_glide: false,
+            sign: None,
         });
         self.m_immersive = false;
         self.m_menu = None;
@@ -1495,6 +1526,8 @@ impl Folio {
                     }
                 }
             }
+            Res::Signed { path, dest, result } => self.signed_result(ctx, path, dest, result),
+            Res::Profile { id, profile } => self.organize_profile(id, profile),
             Res::Saved { path, dest, result } => {
                 if let Some(r) = &mut self.reader {
                     if r.path == path {
@@ -1890,6 +1923,10 @@ impl eframe::App for Folio {
         // modals
         self.ui_modals(ctx);
         self.ui_settings(ctx);
+        self.ui_sign_pad(ctx);
+        self.ui_signed_done(ctx);
+        self.ui_organize(ctx);
+        self.ui_updates(ctx);
         // The frame that closes a dialog still drew it, and on a phone the
         // keyboard then takes a moment to slide away. Keep drawing until it
         // has, so neither the backdrop nor the patch the keyboard covered
@@ -2120,6 +2157,7 @@ impl Folio {
                 let show_recent = matches!(self.filter, Filter::All) && self.search.is_empty();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     if show_recent {
+                        self.ui_organize_offer(ui);
                         self.ui_continue(ui);
                     }
                     if grouped {
@@ -2290,14 +2328,18 @@ impl Folio {
         }
         ui.add_space(8.0);
         let mut open: Option<PdfEntry> = None;
+        let mut forget: Option<String> = None;
         for row in recent.chunks(cols) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
             for (pdf, pos) in row {
                 self.ensure_cover(pdf);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 92.0), Sense::click());
+                // An × in the corner (on hover) takes it out of the row.
+                let x_rect = Rect::from_min_size(Pos2::new(rect.right() - 30.0, rect.top() + 4.0), Vec2::splat(26.0));
+                let x_resp = ui.interact(x_rect, egui::Id::new(("recent-x", &pdf.id)), Sense::click());
                 let p = ui.painter();
-                let hov = resp.hovered();
+                let hov = resp.hovered() || x_resp.hovered();
                 p.rect_filled(rect, CornerRadius::same(10), if hov { pal.card_hov } else { pal.card });
                 p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0_f32, if hov { pal.accent.gamma_multiply(0.6) } else { pal.border }), egui::StrokeKind::Inside);
                 // small cover
@@ -2312,7 +2354,17 @@ impl Folio {
                 let x = cover.right() + 12.0;
                 let text_w = rect.right() - x - 12.0;
                 let name_font = egui::FontId::proportional(13.0);
-                p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &pdf.name, &name_font, text_w), name_font, pal.txt);
+                // The name stops short of the ×.
+                let name_w = text_w - 22.0;
+                let shown_name = fit_text(p, &pdf.name, &name_font, name_w);
+                let elided = shown_name != one_line(&pdf.name);
+                p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, shown_name, name_font, pal.txt);
+                if hov {
+                    if x_resp.hovered() {
+                        p.rect_filled(x_rect, CornerRadius::same(6), pal.border);
+                    }
+                    icon::draw(p, Icon::Close, x_rect.shrink(7.0), if x_resp.hovered() { pal.txt } else { pal.txt_dim });
+                }
                 let pct = (pos.progress() * 100.0).round() as i32;
                 p.text(
                     Pos2::new(x, rect.top() + 36.0),
@@ -2328,15 +2380,30 @@ impl Folio {
                 if hov {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                if resp.clicked() {
+                if x_resp.on_hover_text(tr("Remove from Continue reading")).clicked() {
+                    forget = Some(pdf.id.clone());
+                } else if resp.clicked() {
                     open = Some(pdf.clone());
                 }
+                let resp = if elided { resp.on_hover_text(one_line(&pdf.name)) } else { resp };
+                resp.context_menu(|ui| {
+                    if ui.button(tr("Open")).clicked() {
+                        open = Some(pdf.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button(tr("Remove from Continue reading")).clicked() {
+                        forget = Some(pdf.id.clone());
+                        ui.close_menu();
+                    }
+                });
             }
         });
         ui.add_space(spacing);
         }
         ui.add_space(10.0);
-        if let Some(pdf) = open {
+        if let Some(id) = forget {
+            self.forget_recent(ui.ctx(), &id);
+        } else if let Some(pdf) = open {
             self.open_reader(&pdf);
         }
     }
@@ -2429,6 +2496,12 @@ impl Folio {
                 }
                 if topics.is_empty() {
                     ui.label(egui::RichText::new(tr("No topics yet")).color(pal.txt_dim).size(11.0));
+                }
+                if self.data.pdfs.len() >= 2 && self.organize.is_none() {
+                    ui.add_space(2.0);
+                    if self.sidebar_action(ui, Icon::Organize, tr("Organize by topic…")).clicked() {
+                        self.start_organize();
+                    }
                 }
             }
 
@@ -2805,6 +2878,10 @@ impl Folio {
         }
         if ui.button(tr("Show in folder")).clicked() {
             self.share_pdf(&ctx, &pdf.id, &pdf.path, false);
+            ui.close_menu();
+        }
+        if self.last_read(&pdf.id) > 0 && ui.button(tr("Remove from Continue reading")).clicked() {
+            self.forget_recent(&ctx, &pdf.id);
             ui.close_menu();
         }
         ui.separator();
@@ -3189,6 +3266,16 @@ impl Folio {
     fn ui_reader(&mut self, ctx: &egui::Context) {
         let pal = self.pal;
         let now = ctx.input(|i| i.time);
+        // Signing takes Back / Escape first: the pad, then signing mode.
+        self.sign_escape(ctx);
+        // While signing, the pointer either moves the page or places a box.
+        if let Some(r) = &mut self.reader {
+            if r.sign.is_some() && !matches!(r.tool, ReaderTool::Pan | ReaderTool::Sign) {
+                r.tool = ReaderTool::Sign;
+            } else if r.sign.is_none() && r.tool == ReaderTool::Sign {
+                r.tool = ReaderTool::Pan;
+            }
+        }
 
         // ── Keyboard shortcuts ───────────────────────────────────────────────
         // While a text box (find, page number) has focus, editing keys belong
@@ -3230,6 +3317,7 @@ impl Folio {
         // Share: Some(true) copies the file, Some(false) shows it in its
         // folder (desktop); a phone opens the share sheet either way.
         let mut want_share: Option<bool> = None;
+        let mut want_sign = false;
         let cur_tone = self.tone;
         if self.mobile {
             let a = self.ui_mobile_reader_bars(ctx);
@@ -3246,6 +3334,7 @@ impl Folio {
             if a.share {
                 want_share = Some(true);
             }
+            want_sign |= a.sign;
             // Back (Escape on Android) closes the find bar, a pending
             // delete or the selection first (handled below), then the document.
             let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -3298,26 +3387,31 @@ impl Folio {
                         ui.memory_mut(|m| m.toggle_popup(more_id));
                     }
                     egui::popup_below_widget(ui, more_id, &more, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-                        ui.set_min_width(210.0);
-                        if ui.add(egui::Button::new(tr("Save")).shortcut_text("Ctrl+S")).clicked() {
+                        ui.set_min_width(250.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        if menu_item(ui, &pal, Icon::Save, tr("Save"), Some("Ctrl+S")).clicked() {
                             want_save = true;
                         }
-                        if ui.add(egui::Button::new(tr("Save a copy…")).shortcut_text("Ctrl+Shift+S")).clicked() {
+                        if menu_item(ui, &pal, Icon::SaveCopy, tr("Save a copy…"), Some("Ctrl+Shift+S")).clicked() {
                             want_save_copy = true;
                         }
-                        ui.separator();
-                        if ui.button(tr("Copy file")).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
+                        menu_rule(ui, &pal);
+                        if menu_item(ui, &pal, Icon::Sign, tr("Sign…"), None).on_hover_text(tr("Draw your signature on a page")).clicked() {
+                            want_sign = true;
+                        }
+                        menu_rule(ui, &pal);
+                        if menu_item(ui, &pal, Icon::Copy, tr("Copy file"), None).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
                             want_share = Some(true);
                         }
-                        if ui.button(tr("Show in folder")).clicked() {
+                        if menu_item(ui, &pal, Icon::Open, tr("Show in folder"), None).clicked() {
                             want_share = Some(false);
                         }
-                        ui.separator();
-                        if ui.add(egui::Button::new(tr("Find…")).shortcut_text("Ctrl+F")).clicked() {
+                        menu_rule(ui, &pal);
+                        if menu_item(ui, &pal, Icon::Search, tr("Find…"), Some("Ctrl+F")).clicked() {
                             want_find = true;
                         }
-                        ui.separator();
-                        if ui.add(egui::Button::new(tr("Close")).shortcut_text("Ctrl+W")).clicked() {
+                        menu_rule(ui, &pal);
+                        if menu_item(ui, &pal, Icon::Close, tr("Close"), Some("Ctrl+W")).clicked() {
                             want_close = true;
                         }
                     });
@@ -3480,6 +3574,12 @@ impl Folio {
         if want_close {
             self.close_reader_view();
             return;
+        }
+        if want_sign {
+            self.start_signing(ctx);
+        }
+        if self.reader.as_ref().is_some_and(|r| r.sign.is_some()) {
+            self.ui_sign_bar(ctx);
         }
         if let Some(copy) = want_share {
             if let Some((id, path)) = self.reader.as_ref().map(|r| (r.pdf_id.clone(), r.path.clone())) {
@@ -3936,6 +4036,7 @@ impl Folio {
         let default_size = reader.default_size;
         let page_count = reader.page_count;
         let highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
+        let signature = self.data.signature.clone();
         let tone = self.tone;
         let [pr, pg, pb] = tone.paper();
         let paper = Color32::from_rgb(pr, pg, pb);
@@ -3970,6 +4071,8 @@ impl Folio {
             follow_link: None,
             toggle_bars: false,
             turn: 0,
+            signature: signature.as_ref(),
+            sign_out: sign::SignOut::default(),
         };
         let mut top_visible_page = reader.current_page;
         let mut first_visible_set = false;
@@ -4046,12 +4149,14 @@ impl Folio {
             let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
             (area_out.inner_rect, (reader.scroll_offset / max_off).clamp(0.0, 1.0), max_off)
         };
-        let PageFrame { wake_in, new_selection, mut edits, start_confirm, deselect, requests, follow_link, toggle_bars, .. } = f;
+        let PageFrame { wake_in, new_selection, mut edits, start_confirm, deselect, requests, follow_link, toggle_bars, sign_out, .. } = f;
 
         // Reading progress: a hairline along the top of the page view, and a
         // floating "page / total" pill that appears while scrolling.
         let top = view_rect;
-        let fg = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("reading-progress")));
+        // Painted in the page view's own layer (after the pages), so menus
+        // and popups opening over the view cover it instead of the reverse.
+        let fg = ui.painter().with_clip_rect(view_rect);
         fg.rect_filled(
             Rect::from_min_size(top.left_top(), Vec2::new(top.width() * progress, 2.0)),
             CornerRadius::ZERO,
@@ -4222,6 +4327,9 @@ impl Folio {
         for e in edits {
             self.edit(e);
         }
+        if let Some(b) = sign_out.new_box {
+            self.open_pad(Some(b));
+        }
     }
 }
 
@@ -4259,6 +4367,9 @@ struct PageFrame<'a> {
     toggle_bars: bool,
     /// Book layout: a tap asked for the previous (-1) or next (1) page.
     turn: i32,
+    /// The saved signature, drawn in signing mode.
+    signature: Option<&'a Signature>,
+    sign_out: sign::SignOut,
 }
 
 /// How a page responds to the pointer. In Pan mode it only takes clicks
@@ -4423,9 +4534,16 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         }
     }
 
+    // Signing: the placed signatures, and dragging out a box for another.
+    if let Some(sign) = &mut reader.sign {
+        sign::sign_page(ui, sign, f.signature, &pal, idx, rect, disp, &resp, tool == ReaderTool::Sign, &mut f.sign_out);
+    }
+
     // Pan mode: no text interaction, just a grab cursor;
     // the drag is consumed by the scroll area.
-    if tool == ReaderTool::Pan {
+    if tool == ReaderTool::Sign {
+        // Handled above.
+    } else if tool == ReaderTool::Pan {
         if resp.hovered() {
             let down = ui.input(|i| i.pointer.primary_down());
             ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
@@ -5884,6 +6002,35 @@ fn fit_text(p: &egui::Painter, s: &str, font: &egui::FontId, max_w: f32) -> Stri
         }
     }
     chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
+/// A row in a drop-down menu: an icon, the label, and the keyboard shortcut
+/// (dim, on the right). The row tints on hover and the icon takes the accent.
+fn menu_item(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, shortcut: Option<&str>) -> egui::Response {
+    let w = ui.available_width().max(220.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    if hov {
+        p.rect_filled(rect, CornerRadius::same(6), pal.card_hov);
+    }
+    let ir = Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(17.0));
+    icon::draw(p, ic, ir, if hov { pal.accent } else { pal.txt_dim });
+    let sc_font = egui::FontId::proportional(11.5);
+    let sc_w = shortcut.map_or(0.0, |s| p.layout_no_wrap(s.to_string(), sc_font.clone(), pal.txt_dim).size().x + 16.0);
+    let font = egui::FontId::proportional(13.5);
+    let label_w = (rect.width() - 36.0 - sc_w - 8.0).max(20.0);
+    p.text(Pos2::new(rect.left() + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, fit_text(p, label, &font, label_w), font, pal.txt);
+    if let Some(s) = shortcut {
+        p.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, s, sc_font, pal.txt_dim.gamma_multiply(0.8));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A hairline between groups of menu rows.
+fn menu_rule(ui: &mut egui::Ui, pal: &Pal) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
+    ui.painter().line_segment([Pos2::new(r.left() + 8.0, r.center().y), Pos2::new(r.right() - 8.0, r.center().y)], Stroke::new(1.0_f32, pal.border));
 }
 
 /// A name made safe to use as a file name on any system: no path or

@@ -21,6 +21,7 @@ pub(super) struct ReaderActions {
     pub tone: Option<Tone>,
     pub book: Option<bool>,
     pub share: bool,
+    pub sign: bool,
 }
 
 /// Height of the touch top bar.
@@ -119,6 +120,7 @@ impl Folio {
                     ui.add_space(14.0);
                     let pdfs = self.filtered_pdfs();
                     if matches!(self.filter, Filter::All) && self.search.is_empty() {
+                        self.ui_organize_offer(ui);
                         self.ui_mobile_continue(ui);
                     }
                     if pdfs.is_empty() {
@@ -206,6 +208,7 @@ impl Folio {
                     Some(LibAction::Export) => want_export = true,
                     Some(LibAction::Import) => self.import_dialog(ctx),
                     Some(LibAction::Settings) => self.settings_open = true,
+                    Some(LibAction::Organize) => self.start_organize(),
                     #[cfg(feature = "drive")]
                     Some(LibAction::Drive) => self.drive_click(ctx),
                     #[cfg(not(feature = "drive"))]
@@ -311,12 +314,16 @@ impl Folio {
         ui.add_space(8.0);
         let card_w = (ui.available_width() * 0.82).min(300.0);
         let mut open = None;
+        let mut forget: Option<String> = None;
         egui::ScrollArea::horizontal().id_salt("m-recent").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 for (pdf, pos) in &recent {
                     self.ensure_cover(pdf);
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 96.0), Sense::click());
+                    // A finger-sized × in the corner takes it out of the strip.
+                    let x_rect = Rect::from_min_size(Pos2::new(rect.right() - 44.0, rect.top()), Vec2::splat(44.0));
+                    let x_resp = ui.interact(x_rect, egui::Id::new(("m-recent-x", &pdf.id)), Sense::click());
                     let p = ui.painter();
                     p.rect_filled(rect, CornerRadius::same(12), if resp.is_pointer_button_down_on() { pal.card_hov } else { pal.card });
                     p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
@@ -330,20 +337,28 @@ impl Folio {
                     let x = cover.right() + 12.0;
                     let w = rect.right() - x - 12.0;
                     let font = egui::FontId::proportional(14.0);
-                    p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &pdf.name, &font, w), font, pal.txt);
+                    p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &pdf.name, &font, w - 28.0), font, pal.txt);
+                    if x_resp.is_pointer_button_down_on() {
+                        p.circle_filled(x_rect.center(), 15.0, pal.card_hov);
+                    }
+                    icon::draw(p, Icon::Close, Rect::from_center_size(x_rect.center(), Vec2::splat(15.0)), pal.txt_dim);
                     let pct = (pos.progress() * 100.0).round() as i32;
                     p.text(Pos2::new(x, rect.top() + 38.0), egui::Align2::LEFT_TOP, trf!("Page {page} of {pages} · {pct}%", page = pos.page, pages = pos.pages, pct = pct), egui::FontId::proportional(12.0), pal.txt_dim);
                     let track = Rect::from_min_size(Pos2::new(x, rect.bottom() - 22.0), Vec2::new(w, 4.0));
                     p.rect_filled(track, CornerRadius::same(2), pal.border);
                     p.rect_filled(Rect::from_min_size(track.min, Vec2::new(w * pos.progress().max(0.02), 4.0)), CornerRadius::same(2), pal.accent);
-                    if resp.clicked() {
+                    if x_resp.clicked() {
+                        forget = Some(pdf.id.clone());
+                    } else if resp.clicked() {
                         open = Some(pdf.clone());
                     }
                 }
             });
         });
         ui.add_space(20.0);
-        if let Some(pdf) = open {
+        if let Some(id) = forget {
+            self.forget_recent(ui.ctx(), &id);
+        } else if let Some(pdf) = open {
             self.open_reader(&pdf);
         }
     }
@@ -397,7 +412,8 @@ impl Folio {
 
         // Highlight colours / copy, just above the tool bar when relevant.
         let has_sel = r.selection.as_ref().is_some_and(|s| !s.text.is_empty());
-        if r.tool == ReaderTool::Highlight || has_sel {
+        let signing = r.sign.is_some();
+        if !signing && (r.tool == ReaderTool::Highlight || has_sel) {
             egui::TopBottomPanel::bottom("m-reader-sub")
                 .exact_height(48.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(16, 0)))
@@ -437,7 +453,7 @@ impl Folio {
         egui::TopBottomPanel::bottom("m-reader-bottom")
             .exact_height(BOTTOM_H)
             .frame(egui::Frame::new().fill(pal.panel))
-            .show_animated(ctx, shown, |ui| {
+            .show_animated(ctx, shown && !signing, |ui| {
                 let w = ui.available_width();
                 let items: [(Icon, bool); 5] = [
                     (Icon::Contents, self.show_outline),
@@ -538,6 +554,7 @@ pub(super) enum LibAction {
     Add,
     Export,
     Import,
+    Organize,
     Settings,
     #[cfg_attr(not(feature = "drive"), allow(dead_code))]
     Drive,
@@ -616,7 +633,7 @@ fn bottom_sheet(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut 
 }
 
 /// A full-width menu row: icon and label, 52 pt tall.
-fn sheet_row(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool) -> egui::Response {
+pub(super) fn sheet_row(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool) -> egui::Response {
     sheet_row_ex(ui, pal, ic, tint, label, enabled, None)
 }
 
@@ -701,7 +718,7 @@ impl Folio {
         if self.drive.browsing {
             return true;
         }
-        self.settings_open || self.m_menu.is_some() || self.confirm.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+        self.settings_open || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
     }
 
     /// Library ⋮: open, add, export, import, Drive and settings.
@@ -714,6 +731,9 @@ impl Folio {
             }
             if sheet_row(ui, &pal, Icon::Plus, pal.txt, tr("Add PDFs"), true).clicked() {
                 act = Some(LibAction::Add);
+            }
+            if sheet_row(ui, &pal, Icon::Organize, pal.txt, tr("Organize by topic…"), true).clicked() {
+                act = Some(LibAction::Organize);
             }
             if sheet_row(ui, &pal, Icon::Export, pal.txt, tr("Export library"), true).clicked() {
                 act = Some(LibAction::Export);
@@ -744,6 +764,8 @@ impl Folio {
         let tags = self.data.tags.clone();
         let mut close = false;
         let (mut open, mut rename, mut remove, mut new_topic, mut new_tag, mut share) = (false, false, false, false, false, false);
+        let recent = self.last_read(id) > 0;
+        let mut forget = false;
         let mut flip_topic: Option<String> = None;
         let mut flip_tag: Option<String> = None;
         let dismiss = bottom_sheet(ctx, &pal, "m-card-menu", |ui| {
@@ -756,6 +778,9 @@ impl Folio {
             open = sheet_row(ui, &pal, Icon::File, pal.txt, tr("Open"), true).clicked();
             rename = sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked();
             share = sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked();
+            if recent {
+                forget = sheet_row(ui, &pal, Icon::Recent, pal.txt, tr("Remove from Continue reading"), true).clicked();
+            }
             sheet_section(ui, &pal, tr("Topics"));
             for t in &topics {
                 if sheet_toggle(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, pdf.in_topic(&t.id)).clicked() {
@@ -792,6 +817,10 @@ impl Folio {
         }
         if share {
             self.share_pdf(ctx, &pdf.id, &pdf.path, true);
+            close = true;
+        }
+        if forget {
+            self.forget_recent(ctx, &pdf.id);
             close = true;
         }
         if rename {
@@ -858,6 +887,10 @@ impl Folio {
             }
             if sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked() {
                 a.share = true;
+                close = true;
+            }
+            if sheet_row(ui, &pal, Icon::Sign, pal.txt, tr("Sign…"), true).clicked() {
+                a.sign = true;
                 close = true;
             }
             if in_library.is_some() && sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked() {

@@ -512,6 +512,96 @@ impl Doc {
         bytes
     }
 
+    /// What the document says it is about (title, subject, keywords) and the
+    /// text of its first pages, for "Organize by topic".
+    pub fn profile(&self) -> crate::organize::DocProfile {
+        let meta = self.inner.metadata();
+        let tag = |t: PdfDocumentMetadataTagType| meta.get(t).map(|m| m.value().to_string()).unwrap_or_default();
+        let mut text = String::new();
+        let pages = self.inner.pages();
+        for i in 0..self.page_count.min(3) {
+            if let Ok(page) = pages.get(i as u16) {
+                if let Ok(t) = page.text() {
+                    text.push_str(&t.all());
+                    text.push('\n');
+                }
+            }
+            if text.len() > 12_000 {
+                break;
+            }
+        }
+        let mut end = text.len().min(12_000);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        crate::organize::DocProfile {
+            title: tag(PdfDocumentMetadataTagType::Title),
+            subject: tag(PdfDocumentMetadataTagType::Subject),
+            keywords: tag(PdfDocumentMetadataTagType::Keywords),
+            text,
+        }
+    }
+
+    /// Draw `sig` into the pages as part of their content (not as an
+    /// annotation, so every viewer and printer shows it and it can't simply
+    /// be deleted), at each `(page, [x, y, w, h])` in normalised display
+    /// space, then serialise the document. Meant for a freshly opened copy:
+    /// the change can't be taken back in memory.
+    pub fn stamp_signature(&self, sig: &crate::model::Signature, places: &[(u32, [f32; 4])]) -> Result<Vec<u8>, String> {
+        let pages = self.inner.pages();
+        let color = PdfColor::from_hex(&sig.color).unwrap_or(PdfColor::new(0x1b, 0x1b, 0x1f, 255));
+        let err = |e: PdfiumError| format!("{e:?}");
+        for &(index, [rx, ry, rw, rh]) in places {
+            if index >= self.page_count {
+                continue;
+            }
+            let mut page = pages.get(index as u16).map_err(err)?;
+            // Stage every stroke, then write the page's content once.
+            page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
+            let frame = PageFrame::of(self, &page);
+            let (dw, dh) = frame.display();
+            let width = (sig.pen * rh * dh).clamp(0.4, 6.0);
+            // A signature point → PDF user space.
+            let at = |p: [f32; 2]| -> (PdfPoints, PdfPoints) {
+                let (u, v) = frame.to_user((rx + p[0] * rw) * dw, (ry + p[1] * rh) * dh);
+                (PdfPoints::new(u), PdfPoints::new(v))
+            };
+            for stroke in sig.strokes.iter().filter(|s| !s.is_empty()) {
+                let (x0, y0) = at(stroke[0]);
+                let mut path = PdfPagePathObject::new(&self.inner, x0, y0, Some(color), Some(PdfPoints::new(width)), None).map_err(err)?;
+                path.set_line_cap(PdfPageObjectLineCap::Round).map_err(err)?;
+                path.set_line_join(PdfPageObjectLineJoin::Round).map_err(err)?;
+                if stroke.len() == 1 {
+                    // A dot: a line too short to see, drawn with round ends.
+                    path.line_to(PdfPoints::new(x0.value + 0.05), y0).map_err(err)?;
+                } else {
+                    // Smooth the pen's polyline: a curve through the midpoints
+                    // of each pair of points, bent by the point between them
+                    // (a quadratic Bézier, written as the equivalent cubic).
+                    let mut prev = stroke[0];
+                    for i in 1..stroke.len() - 1 {
+                        let c = stroke[i];
+                        let n = stroke[i + 1];
+                        let mid = [(c[0] + n[0]) / 2.0, (c[1] + n[1]) / 2.0];
+                        let c1 = [prev[0] + (c[0] - prev[0]) * 2.0 / 3.0, prev[1] + (c[1] - prev[1]) * 2.0 / 3.0];
+                        let c2 = [mid[0] + (c[0] - mid[0]) * 2.0 / 3.0, mid[1] + (c[1] - mid[1]) * 2.0 / 3.0];
+                        let (ex, ey) = at(mid);
+                        let (ax, ay) = at(c1);
+                        let (bx, by) = at(c2);
+                        path.bezier_to(ex, ey, ax, ay, bx, by).map_err(err)?;
+                        prev = mid;
+                    }
+                    let (lx, ly) = at(stroke[stroke.len() - 1]);
+                    path.line_to(lx, ly).map_err(err)?;
+                }
+                page.objects_mut().add_path_object(path).map_err(err)?;
+            }
+            page.regenerate_content().map_err(err)?;
+        }
+        self.inner.save_to_bytes().map_err(err)
+    }
+
     /// Search one page for `needle` (already normalised with
     /// [`normalize_query`]). Returns one entry per match, each a list of
     /// display-space rectangles in points `(x0, y0, x1, y1)` — one per text line

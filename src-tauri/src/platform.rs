@@ -555,6 +555,18 @@ pub fn share(path: &Path, name: &str) -> bool {
     }
 }
 
+/// Hold the screen sideways (signing on a phone), or let it turn freely
+/// again. No-op on desktops.
+pub fn set_landscape(on: bool) {
+    #[cfg(target_os = "android")]
+    android::with_env(|env, act| {
+        env.call_method(act, "setLandscape", "(Z)V", &[jni::objects::JValue::Bool(on as u8)])?;
+        Ok(())
+    });
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
 /// Put a file on the clipboard, to paste into a chat, an email or a folder.
 /// False if the system clipboard couldn't take it.
 pub fn copy_file(path: &Path) -> bool {

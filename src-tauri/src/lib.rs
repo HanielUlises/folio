@@ -12,11 +12,13 @@ mod instance;
 mod integrate;
 mod kinetic;
 mod model;
+mod organize;
 pub mod paths;
 mod pdf;
 #[cfg(target_os = "linux")]
 mod pinch;
 mod platform;
+mod update;
 
 use eframe::egui;
 
@@ -37,12 +39,17 @@ pub fn run_desktop() -> eframe::Result<()> {
     // Already open? Hand it the file (or just bring it forward) and stop.
     // Screenshot runs are separate on purpose.
     if std::env::var_os("FOLIO_SCREENSHOT").is_none() {
-        if instance::forward(startup_open.as_deref()) {
+        // Restarted after an update: the old copy is still closing, so wait
+        // for it instead of handing it the launch.
+        if std::env::var_os("FOLIO_RESTARTED").is_some() {
+            instance::wait_gone();
+        } else if instance::forward(startup_open.as_deref()) {
             return Ok(());
         }
         instance::listen();
     }
 
+    update::clean_up();
     // Register in the OS app menu on first run (best-effort, per-user).
     integrate::ensure_registered();
 

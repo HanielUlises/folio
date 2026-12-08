@@ -27,6 +27,22 @@ pub fn forward(file: Option<&std::path::Path>) -> bool {
     s.write_all(&bytes).is_ok()
 }
 
+/// Wait (up to a few seconds) for the running copy to close.
+#[cfg(unix)]
+pub fn wait_gone() {
+    for _ in 0..60 {
+        if std::os::unix::net::UnixStream::connect(socket()).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn wait_gone() {
+    std::thread::sleep(std::time::Duration::from_millis(800));
+}
+
 #[cfg(not(unix))]
 pub fn forward(_file: Option<&std::path::Path>) -> bool {
     false

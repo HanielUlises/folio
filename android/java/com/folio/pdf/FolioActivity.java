@@ -3,6 +3,7 @@ package com.folio.pdf;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.net.Uri;
 
 import java.io.File;
@@ -14,7 +15,8 @@ import java.io.File;
  * arrives here instead of starting it. NativeActivity ignores that; keeping
  * the intent lets the Rust side find the document when Folio comes forward.
  *
- * It also opens the system share sheet for a PDF (called from Rust).
+ * It also opens the system share sheet for a PDF, and turns the screen
+ * sideways for the signature pad (both called from Rust).
  */
 public class FolioActivity extends NativeActivity {
     @Override
@@ -36,5 +38,12 @@ public class FolioActivity extends NativeActivity {
         Intent chooser = Intent.createChooser(send, null);
         chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         runOnUiThread(() -> startActivity(chooser));
+    }
+
+    /** Hold the screen sideways (signing), or let it follow the device again. */
+    public void setLandscape(boolean on) {
+        runOnUiThread(() -> setRequestedOrientation(on
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED));
     }
 }
