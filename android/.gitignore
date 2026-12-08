@@ -1,3 +1,4 @@
 target/
 libs/*/libpdfium.so
 Cargo.lock
+keys/
