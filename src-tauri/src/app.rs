@@ -4335,8 +4335,10 @@ impl Folio {
                 } else if hovered && (clickable || has_children) {
                     ui.painter().rect_filled(rect, CornerRadius::same(5), pal.card_hov.gamma_multiply(0.7));
                 }
-                if clickable || has_children {
-                    ui.ctx().set_cursor_icon(if hovered { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default });
+                // Only the row under the pointer sets the cursor: every row
+                // setting it (arrow when not hovered) left the last row's.
+                if hovered && (clickable || has_children) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 let base = if is_active { pal.accent } else if clickable { pal.txt } else { pal.txt_dim };
                 let color = if is_active || hovered { base } else { base.gamma_multiply(0.82) };
@@ -4905,19 +4907,30 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     if slot.lines.is_none() && slot.chars.is_some() {
         slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
     }
-    // Links work with every tool: a hand over them, and a
-    // click follows them.
-    let link_at = |pos: Pos2| {
-        slot.links.as_ref().and_then(|ls| {
-            ls.iter()
-                .find(|l| Rect::from_min_size(rect.min + Vec2::new(l.x, l.y) * zoom, Vec2::new(l.w, l.h) * zoom).contains(pos))
-                .map(|l| l.target.clone())
-        })
+    // Links work with every tool: a hand over them, and a click follows
+    // them. A fingertip is broad and a contents line is short at phone zoom,
+    // so a tap a little off a link still counts (the nearest one wins).
+    let link_slop = if mobile { LINK_SLOP } else { 0.0 };
+    let link_at = |pos: Pos2| -> Option<(Rect, LinkTarget)> {
+        slot.links
+            .as_ref()?
+            .iter()
+            .map(|l| (Rect::from_min_size(rect.min + Vec2::new(l.x, l.y) * zoom, Vec2::new(l.w, l.h) * zoom), l))
+            .filter(|(r, _)| r.expand(link_slop).contains(pos))
+            .min_by(|a, b| a.0.distance_sq_to_pos(pos).total_cmp(&b.0.distance_sq_to_pos(pos)))
+            .map(|(r, l)| (r, l.target.clone()))
     };
-    let hover_link = resp.hover_pos().and_then(link_at);
-    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at) } else { None };
+    let hover_link = if mobile { None } else { resp.hover_pos().and_then(link_at) };
+    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at).map(|(_, t)| t) } else { None };
+    // Held down on a link (not scrolling): tinted, so a tap visibly lands.
+    let pressed_link = if resp.is_pointer_button_down_on() && !resp.dragged() {
+        ui.input(|i| i.pointer.press_origin()).and_then(link_at).map(|(r, _)| r)
+    } else {
+        None
+    };
     let (on_link, link_clicked) = (hover_link.is_some(), clicked_link.is_some());
-    if let Some(t) = hover_link {
+    let hover_link_rect = hover_link.as_ref().map(|(r, _)| *r);
+    if let Some((_, t)) = hover_link {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if let LinkTarget::Url(u) = t {
             resp.clone().on_hover_text(u);
@@ -5032,6 +5045,24 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         p.image(tex.id(), page_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     } else {
         p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
+    }
+
+    // Links: a thin underline shows where they are (a phone has no hover to
+    // find them by), and the one under the pointer or finger is tinted.
+    if let Some(links) = slot.links.as_ref() {
+        let line = Stroke::new(1.0_f32, LINK_BLUE.gamma_multiply(0.55));
+        for l in links {
+            let r = Rect::from_min_size(rect.min + Vec2::new(l.x, l.y) * zoom, Vec2::new(l.w, l.h) * zoom);
+            if r.width() < 2.0 || r.height() < 2.0 {
+                continue;
+            }
+            p.hline(r.x_range().shrink(1.0), r.bottom() - 0.5, line);
+        }
+        for (r, alpha) in [(hover_link_rect, 0.10), (pressed_link, 0.22)] {
+            if let Some(r) = r {
+                p.rect_filled(r.expand(1.0), CornerRadius::same(2), LINK_BLUE.gamma_multiply(alpha));
+            }
+        }
     }
 
     // draw stored highlights for this page
@@ -5287,7 +5318,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             }
         }
     } else if tool == ReaderTool::Pan {
-        if resp.hovered() && hover_pin.is_none() {
+        if resp.hovered() && hover_pin.is_none() && !on_link {
             let down = ui.input(|i| i.pointer.primary_down());
             ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
@@ -5313,7 +5344,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         } else if resp.hovered() {
-            let on_hl = hover_pin.is_some() || resp.hover_pos().and_then(over_highlight).is_some();
+            let on_hl = hover_pin.is_some() || on_link || resp.hover_pos().and_then(over_highlight).is_some();
             ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
         }
 
@@ -5760,6 +5791,11 @@ fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
 
 /// Change the zoom keeping the content at `anchor` (px below the viewport
 /// top) fixed on screen. Returns the scroll offset to force this frame.
+/// Links in a PDF: underlined and tinted in this blue.
+const LINK_BLUE: Color32 = Color32::from_rgb(37, 99, 235);
+/// How far off a link (points) a tap on a phone still follows it.
+const LINK_SLOP: f32 = 10.0;
+
 /// Below this window width (points) a desktop window uses the touch layout…
 const COMPACT_IN: f32 = 700.0;
 /// …and above this one it goes back to the desktop layout.
