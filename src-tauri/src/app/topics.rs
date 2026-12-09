@@ -38,6 +38,15 @@ impl Folio {
         }
         self.organize = Some(Organize::Reading { want: docs.len(), got: HashMap::new() });
         for (id, path) in docs {
+            // Already read for search: no need to read it again.
+            let size = self.data.pdfs.iter().find(|p| p.id == id).map_or(0, |p| p.size);
+            if !self.index.needs(&id, size) {
+                if let Some(m) = self.index.docs.get(&id) {
+                    let profile = m.profile();
+                    self.organize_profile(id, Some(profile));
+                    continue;
+                }
+            }
             self.worker.send(Req::Profile { id, path });
         }
     }

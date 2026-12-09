@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, Default)]
 pub struct DocProfile {
     pub title: String,
+    /// Shown by search; not used for topics (a name isn't a subject).
+    pub author: String,
     pub subject: String,
     pub keywords: String,
     /// Text from the first pages.

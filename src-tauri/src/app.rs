@@ -12,6 +12,7 @@ mod browser;
 mod mobile;
 mod settings;
 mod sign;
+mod textbox;
 mod topics;
 mod updates;
 use browser::{FileBrowser, PickFor};
@@ -291,6 +292,8 @@ struct NoteEdit {
     color: String,
     /// A text box's font size.
     size: f32,
+    /// A text box's typeface, alignment and wrapping.
+    style: crate::model::TextStyle,
 }
 
 /// Ink for text boxes: readable on any page colour.
@@ -403,8 +406,11 @@ struct Reader {
     /// Ink and size for new text boxes.
     text_color: String,
     text_size: f32,
-    /// A text box being moved.
+    /// Typeface and alignment for new text boxes: as the last one was set.
+    text_style: crate::model::TextStyle,
+    /// A text box being moved, or having its width dragged.
     text_drag: Option<TextDrag>,
+    text_resize: Option<textbox::TextResize>,
     selection: Option<Selection>,
     open_failed: Option<String>,
     scroll_offset: f32, // last vertical scroll offset, for zoom-to-cursor
@@ -589,12 +595,25 @@ pub struct Folio {
     /// Looking for (and installing) a newer Folio.
     updater: crate::update::Updater,
     upd: updates::UpdateUi,
+    /// What Folio has read from each file, for search (see `search.rs`).
+    index: crate::search::Index,
+    /// Files being read for the index right now.
+    index_pending: HashSet<String>,
+    /// When the library was last checked for files to read, and how it
+    /// stood then (`data_gen`).
+    index_checked: f64,
+    index_seen: u64,
+    /// Goes up whenever the library is saved (see `search_hits`).
+    data_gen: std::cell::Cell<u64>,
+    /// The last search's results: (search, generations) and the matches.
+    search_cache: std::cell::RefCell<Option<((String, u64, u64), HashMap<String, crate::search::Hit>)>>,
 }
 
 impl Folio {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_open: Option<std::path::PathBuf>) -> Self {
         #[cfg(not(target_os = "android"))]
         crate::instance::set_ctx(&cc.egui_ctx);
+        textbox::install_fonts(&cc.egui_ctx);
         let mut data = AppData::load();
         // Someone with a library already has a language; only ask newcomers.
         if !data.pdfs.is_empty() {
@@ -680,6 +699,12 @@ impl Folio {
             organize: None,
             updater: Default::default(),
             upd: Default::default(),
+            index: crate::search::Index::load(),
+            index_pending: HashSet::new(),
+            index_checked: -10.0,
+            index_seen: 0,
+            data_gen: Default::default(),
+            search_cache: Default::default(),
         }
     }
 
@@ -696,6 +721,72 @@ impl Folio {
 
     fn save(&self) {
         self.data.save();
+        self.data_gen.set(self.data_gen.get() + 1);
+    }
+
+    /// Read files the search index doesn't have yet, two at a time, in the
+    /// background. Called every frame; looks at the library once a second.
+    fn index_library(&mut self, now: f64) {
+        let changed = self.index_seen != self.data_gen.get();
+        if self.index_pending.len() >= 2 || (now - self.index_checked < 1.0 && !changed) {
+            return;
+        }
+        self.index_checked = now;
+        self.index_seen = self.data_gen.get();
+        let ids: HashSet<&str> = self.data.pdfs.iter().map(|p| p.id.as_str()).collect();
+        self.index.retain(|id| ids.contains(id));
+        let todo: Vec<(String, String)> = self
+            .data
+            .pdfs
+            .iter()
+            .filter(|p| p.exists && !self.index_pending.contains(&p.id) && self.index.needs(&p.id, p.size))
+            .filter(|p| std::path::Path::new(&p.path).is_file())
+            .take(2 - self.index_pending.len())
+            .map(|p| (p.id.clone(), p.path.clone()))
+            .collect();
+        if todo.is_empty() && self.index_pending.is_empty() {
+            self.index.save();
+        }
+        for (id, path) in todo {
+            self.index_pending.insert(id.clone());
+            self.worker.send(Req::Profile { id, path });
+        }
+    }
+
+    /// A file has been read: keep it for search, and pass it on to
+    /// "Organize by topic" if that's waiting for it.
+    fn got_profile(&mut self, id: String, profile: Option<crate::organize::DocProfile>) {
+        self.index_pending.remove(&id);
+        // Look for the next file straight away.
+        self.index_checked = -10.0;
+        if let Some(size) = self.data.pdfs.iter().find(|p| p.id == id).map(|p| p.size) {
+            // A file that can't be read is kept as empty, so it isn't tried
+            // again until it changes.
+            let meta = profile.clone().map(|p| crate::search::DocMeta::from_profile(size, p)).unwrap_or_else(|| crate::search::DocMeta::unreadable(size));
+            self.index.insert(id.clone(), meta);
+        }
+        self.organize_profile(id, profile);
+    }
+
+    /// Documents matching the search box, with why each matched. Kept until
+    /// the search, the library or the index changes.
+    fn search_hits(&self) -> std::cell::Ref<'_, HashMap<String, crate::search::Hit>> {
+        let key = (self.search.clone(), self.data_gen.get(), self.index.generation);
+        let fresh = self.search_cache.borrow().as_ref().is_some_and(|(k, _)| *k == key);
+        if !fresh {
+            let q = crate::search::Query::new(&self.search);
+            let mut hits = HashMap::new();
+            for p in &self.data.pdfs {
+                let file = std::path::Path::new(&p.path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let topics: Vec<&str> = self.data.topics.iter().filter(|t| p.in_topic(&t.id)).map(|t| t.name.as_str()).collect();
+                let tags: Vec<&str> = self.data.tags.iter().filter(|t| p.tag_ids.contains(&t.id)).map(|t| t.name.as_str()).collect();
+                if let Some(h) = q.find(&p.name, &file, self.index.docs.get(&p.id), &topics, &tags) {
+                    hits.insert(p.id.clone(), h);
+                }
+            }
+            *self.search_cache.borrow_mut() = Some((key, hits));
+        }
+        std::cell::Ref::map(self.search_cache.borrow(), |c| &c.as_ref().expect("filled above").1)
     }
 
     /// Change how pages are coloured; every page re-renders in the new tone.
@@ -1085,10 +1176,14 @@ impl Folio {
                 Filter::Topic(id) => p.in_topic(id),
                 Filter::Tag(id) => p.tag_ids.iter().any(|t| t == id),
             })
-            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
             .cloned()
             .collect();
-        if matches!(self.filter, Filter::Reading) {
+        if !q.trim().is_empty() {
+            // Best matches first.
+            let hits = self.search_hits();
+            out.retain(|p| hits.contains_key(&p.id));
+            out.sort_by_key(|p| std::cmp::Reverse(hits.get(&p.id).map_or(0, |h| h.score)));
+        } else if matches!(self.filter, Filter::Reading) {
             out.sort_by_key(|p| std::cmp::Reverse(self.last_read(&p.id)));
         }
         out
@@ -1366,6 +1461,7 @@ impl Folio {
                         note: h.note.clone(),
                         kind: h.kind,
                         size: h.size,
+                        style: h.style,
                     })
                     .collect()
             })
@@ -1412,7 +1508,7 @@ impl Folio {
         let Some(r) = &mut self.reader else { return };
         r.pending_delete = None;
         let size = if mark.size > 0.0 { mark.size } else { TEXT_SIZES[1].0 };
-        self.note_edit = Some(NoteEdit { pdf_id: r.pdf_id.clone(), text: mark.note.clone(), color: mark.color.clone(), size, mark, is_new });
+        self.note_edit = Some(NoteEdit { pdf_id: r.pdf_id.clone(), text: mark.note.clone(), color: mark.color.clone(), size, style: mark.style, mark, is_new });
     }
 
     /// The note dialog: write, recolour or delete a note or text box.
@@ -1440,12 +1536,16 @@ impl Folio {
                 ui.add(egui::Label::new(egui::RichText::new(format!("“{}”", clip_chars(&ne.mark.text, 180))).italics().color(pal.txt_dim).size(12.5)).wrap());
                 ui.add_space(8.0);
             }
+            // A text box is written in its own typeface (the page shows the
+            // rest of its style as it changes).
+            let edit_px = if mobile { 17.0 } else { 14.0 };
+            let edit_font = if kind == MarkKind::Text { textbox::font_id(&ne.style, edit_px) } else { egui::FontId::proportional(edit_px) };
             let resp = ui.add(
                 egui::TextEdit::multiline(&mut ne.text)
                     .desired_width(f32::INFINITY)
                     .desired_rows(if mobile { 4 } else { 6 })
                     .char_limit(4000)
-                    .font(egui::FontId::proportional(if mobile { 17.0 } else { 14.0 }))
+                    .font(edit_font)
                     .margin(egui::Margin::symmetric(8, if mobile { 10 } else { 6 }))
                     .hint_text(egui::RichText::new(hint).color(pal.txt_dim.gamma_multiply(0.55))),
             );
@@ -1492,6 +1592,10 @@ impl Folio {
                     }
                 });
             }
+            if kind == MarkKind::Text {
+                ui.add_space(if mobile { 4.0 } else { 6.0 });
+                textbox::style_controls(ui, &pal, mobile, &mut ne.style, &mut ne.size);
+            }
             let (ok, cancel) = dialog_buttons_ex(ui, &pal, tr("Save"), true, false, false);
             save |= ok || cmd_enter;
             drop |= cancel && !esc;
@@ -1512,16 +1616,18 @@ impl Folio {
         if kind == MarkKind::Text {
             // Size the box to its text, kept on the page.
             after.size = ne.size;
-            let lines: Vec<&str> = text.split('\n').collect();
-            let font = egui::FontId::proportional(ne.size);
-            let widest = ctx.fonts(|f| lines.iter().map(|l| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x).fold(0.0, f32::max));
-            let w = ((widest + 2.0 * TEXT_PAD * ne.size) / w_pts).min(1.0);
-            let h = (text_box_height(lines.len(), ne.size) / h_pts).min(1.0);
-            if let Some(r) = after.rects.first_mut() {
-                *r = HighlightRect { x: r.x.min(1.0 - w).max(0.0), y: r.y.min(1.0 - h).max(0.0), w, h };
+            after.style = ne.style;
+            textbox::fit(ctx, &mut after, w_pts, h_pts);
+            // The next new box starts out the same (but as wide as its text).
+            if save {
+                if let Some(r) = self.reader.as_mut() {
+                    r.text_style = crate::model::TextStyle { wrap: false, ..ne.style };
+                    r.text_size = ne.size;
+                    r.text_color = ne.color.clone();
+                }
             }
         }
-        let changed = after.note != ne.mark.note || after.color != ne.mark.color || after.size != ne.mark.size;
+        let changed = after.note != ne.mark.note || after.color != ne.mark.color || after.size != ne.mark.size || after.style != ne.mark.style || after.rects != ne.mark.rects;
         let edit = if delete {
             if kind.is_highlight() {
                 Some(Edit::Change(ne.mark.clone(), PdfHighlight { note: String::new(), ..ne.mark.clone() }))
@@ -1598,7 +1704,9 @@ impl Folio {
             hl_color: HL_COLORS[0].to_string(),
             text_color: TEXT_COLORS[0].to_string(),
             text_size: TEXT_SIZES[1].0,
+            text_style: Default::default(),
             text_drag: None,
+            text_resize: None,
             selection: None,
             open_failed: None,
             scroll_offset: 0.0,
@@ -1777,7 +1885,7 @@ impl Folio {
                 }
             }
             Res::Signed { path, dest, result } => self.signed_result(ctx, path, dest, result),
-            Res::Profile { id, profile } => self.organize_profile(id, profile),
+            Res::Profile { id, profile } => self.got_profile(id, profile),
             Res::Saved { path, dest, result } => {
                 if let Some(r) = &mut self.reader {
                     if r.path == path {
@@ -1865,6 +1973,7 @@ impl Folio {
                         note: m.note.clone(),
                         kind: m.kind,
                         size: m.size,
+                        style: m.style,
                         ..Default::default()
                     });
                     changed = true;
@@ -1957,6 +2066,7 @@ impl eframe::App for Folio {
         for res in self.worker.drain() {
             self.handle_res(ctx, res);
         }
+        self.index_library(ctx.input(|i| i.time));
         // A PDF passed on the command line (or via "Open with") opens directly.
         if let Some(path) = self.startup_open.take() {
             self.open_path(ctx, path);
@@ -3059,15 +3169,25 @@ impl Folio {
         let name_pos = Pos2::new(rect.left() + 9.0, cover_rect.bottom() + 8.0);
         let name_font = egui::FontId::proportional(12.0);
         p.text(name_pos, egui::Align2::LEFT_TOP, fit_text(&p, &pdf.name, &name_font, w - 18.0), name_font.clone(), pal.txt);
+        // Found by something other than its name: say what ("Author: …").
+        let why = if self.search.trim().is_empty() { None } else { self.search_hits().get(&pdf.id).and_then(|h| h.why.clone()) };
         let meta = match topic_chips.len() {
+            _ if why.is_some() => why.as_ref().map(|(f, v)| format!("{}: {v}", f.label())).unwrap_or_default(),
             0 => fmt_size(pdf.size),
             1 => format!("{} · {}", fmt_size(pdf.size), topic_chips[0].0),
             n => trf!("{size} · {n} topics", size = fmt_size(pdf.size), n = n),
         };
         let meta_font = egui::FontId::proportional(10.5);
-        p.text(Pos2::new(rect.left() + 9.0, cover_rect.bottom() + 26.0), egui::Align2::LEFT_TOP, fit_text(&p, &meta, &meta_font, w - 18.0), meta_font, pal.txt_dim);
-        // The full name on hover, since the card may have shortened it.
-        let resp = if dragging { resp } else { resp.on_hover_text(&pdf.name) };
+        p.text(Pos2::new(rect.left() + 9.0, cover_rect.bottom() + 26.0), egui::Align2::LEFT_TOP, fit_text(&p, &meta, &meta_font, w - 18.0), meta_font, if why.is_some() { pal.accent } else { pal.txt_dim });
+        // The full name on hover, since the card may have shortened it (and
+        // the whole reason it was found).
+        let resp = if dragging {
+            resp
+        } else if let Some((f, v)) = &why {
+            resp.on_hover_text(format!("{}\n{}: {v}", pdf.name, f.label()))
+        } else {
+            resp.on_hover_text(&pdf.name)
+        };
 
         if !pdf.exists {
             // "Missing" badge: warning glyph + label on a dark pill.
@@ -3131,67 +3251,68 @@ impl Folio {
 
     fn card_menu(&mut self, ui: &mut egui::Ui, pdf: &PdfEntry) {
         let pal = self.pal;
-        ui.horizontal(|ui| {
-            if ui.button(tr("Open")).clicked() {
-                self.open_reader(pdf);
-                ui.close_menu();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icon::button(ui, Icon::Trash, 24.0, DANGER, DANGER.gamma_multiply(0.18)).on_hover_text(tr("Remove from library")).clicked() {
-                    self.confirm = Some(Confirm::RemovePdf(pdf.id.clone()));
-                    ui.close_menu();
-                }
-                if icon::button(ui, Icon::Rename, 24.0, pal.txt, pal.card_hov).on_hover_text(tr("Rename")).clicked() {
-                    self.start_rename(pdf);
-                    ui.close_menu();
-                }
-            });
-        });
-        ui.separator();
         let ctx = ui.ctx().clone();
-        if ui.button(tr("Copy file")).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
+        // Wide enough for the actions; long topic names are cut short.
+        ui.set_min_width(250.0);
+        ui.set_max_width(290.0);
+        if menu_item(ui, &pal, Icon::Book, tr("Open"), None).clicked() {
+            self.open_reader(pdf);
+            ui.close_menu();
+        }
+        if menu_item(ui, &pal, Icon::Rename, tr("Rename"), None).clicked() {
+            self.start_rename(pdf);
+            ui.close_menu();
+        }
+        if menu_item(ui, &pal, Icon::Copy, tr("Copy file"), None).on_hover_text(tr("Paste it into a chat, an email or a folder")).clicked() {
             self.share_pdf(&ctx, &pdf.id, &pdf.path, true);
             ui.close_menu();
         }
-        if ui.button(tr("Show in folder")).clicked() {
+        if menu_item(ui, &pal, Icon::Open, tr("Show in folder"), None).clicked() {
             self.share_pdf(&ctx, &pdf.id, &pdf.path, false);
             ui.close_menu();
         }
-        if self.last_read(&pdf.id) > 0 && ui.button(tr("Remove from Continue reading")).clicked() {
+        if self.last_read(&pdf.id) > 0 && menu_item(ui, &pal, Icon::Recent, tr("Remove from Continue reading"), None).clicked() {
             self.forget_recent(&ctx, &pdf.id);
             ui.close_menu();
         }
-        ui.separator();
-        ui.label(egui::RichText::new(tr("Topics")).color(pal.txt_dim).size(10.0));
-        let topics = self.data.topics.clone();
+        menu_rule(ui, &pal);
+        menu_heading(ui, &pal, tr("Topics"));
         // Multi-select: a PDF can belong to several topics at once.
+        let topics = self.data.topics.clone();
         for t in &topics {
             let has = pdf.in_topic(&t.id);
-            if ui.selectable_label(has, &t.name).clicked() {
+            if menu_check(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, has).clicked() {
                 if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == pdf.id) {
                     if has { p.topic_ids.retain(|x| x != &t.id); } else { p.topic_ids.push(t.id.clone()); }
                 }
                 self.save();
             }
         }
-        if ui.button(egui::RichText::new(format!("+ {}", tr("New topic…"))).color(pal.accent)).clicked() {
+        if menu_item_tinted(ui, &pal, Icon::Plus, tr("New topic…"), None, Some(pal.accent)).clicked() {
             self.show_new_topic = true;
             self.edit_name.clear();
             self.edit_color = PALETTE[0].to_string();
             self.pending_topic_pdf = Some(pdf.id.clone());
             ui.close_menu();
         }
-        ui.separator();
-        ui.label(egui::RichText::new(tr("Tags")).color(pal.txt_dim).size(10.0));
         let tags = self.data.tags.clone();
-        for t in &tags {
-            let has = pdf.tag_ids.contains(&t.id);
-            if ui.selectable_label(has, &t.name).clicked() {
-                if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == pdf.id) {
-                    if has { p.tag_ids.retain(|x| x != &t.id); } else { p.tag_ids.push(t.id.clone()); }
+        if !tags.is_empty() {
+            menu_rule(ui, &pal);
+            menu_heading(ui, &pal, tr("Tags"));
+            for t in &tags {
+                let has = pdf.tag_ids.contains(&t.id);
+                if menu_check(ui, &pal, Icon::Tag, parse_hex(&t.color), &t.name, has).clicked() {
+                    if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == pdf.id) {
+                        if has { p.tag_ids.retain(|x| x != &t.id); } else { p.tag_ids.push(t.id.clone()); }
+                    }
+                    self.save();
                 }
-                self.save();
             }
+        }
+        menu_rule(ui, &pal);
+        if menu_item_tinted(ui, &pal, Icon::Trash, tr("Remove from library"), None, Some(DANGER)).clicked() {
+            self.confirm = Some(Confirm::RemovePdf(pdf.id.clone()));
+            ui.close_menu();
         }
     }
 
@@ -4344,13 +4465,22 @@ impl Folio {
         let path = reader.path.clone();
         let pdf_id = reader.pdf_id.clone();
         let hl_color = reader.hl_color.clone();
-        let (text_color, text_size) = (reader.text_color.clone(), reader.text_size);
+        let (text_color, text_size, text_style) = (reader.text_color.clone(), reader.text_size, reader.text_style);
         let default_size = reader.default_size;
         let page_count = reader.page_count;
         let mut highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
-        // A note being placed shows on the page while it is written.
-        if let Some(n) = self.note_edit.as_ref().filter(|n| n.is_new && n.pdf_id == pdf_id) {
-            highlights.push(PdfHighlight { color: n.color.clone(), ..n.mark.clone() });
+        // A note being placed shows on the page while it is written; a text
+        // box shows as it's being written and styled.
+        if let Some(n) = self.note_edit.as_ref().filter(|n| n.pdf_id == pdf_id) {
+            if n.mark.kind == MarkKind::Text {
+                let (w_pts, h_pts) = reader.pages.get(n.mark.page.saturating_sub(1) as usize).and_then(|s| s.size_pts).unwrap_or(reader.default_size);
+                let mut live = PdfHighlight { color: n.color.clone(), note: n.text.trim_end().to_string(), size: n.size, style: n.style, ..n.mark.clone() };
+                textbox::fit(ctx, &mut live, w_pts, h_pts);
+                highlights.retain(|h| h.id != live.id);
+                highlights.push(live);
+            } else if n.is_new {
+                highlights.push(PdfHighlight { color: n.color.clone(), ..n.mark.clone() });
+            }
         }
         let signature = self.data.signature.clone();
         let tone = self.tone;
@@ -4367,7 +4497,7 @@ impl Folio {
             tool,
             path: &path,
             hl_color: &hl_color,
-            text_style: (&text_color, text_size),
+            text_style: (&text_color, text_size, text_style),
             highlights: &highlights,
             tone,
             paper,
@@ -4697,8 +4827,8 @@ struct PageFrame<'a> {
     tool: ReaderTool,
     path: &'a str,
     hl_color: &'a str,
-    /// Ink and size for a new text box.
-    text_style: (&'a str, f32),
+    /// Ink, size and style for a new text box.
+    text_style: (&'a str, f32, crate::model::TextStyle),
     highlights: &'a [PdfHighlight],
     tone: Tone,
     paper: Color32,
@@ -4913,21 +5043,36 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // Text boxes: the text itself, on the page. With the text tool, a
     // hairline shows each box (it can be moved or edited).
     for hl in highlights.iter().filter(|h| h.kind == MarkKind::Text && h.page == idx + 1) {
+        // Having its width dragged: shown at the new width, wrapping.
+        let resizing = reader.text_resize.as_ref().filter(|d| d.id == hl.id).map(|d| d.w);
+        // Measured as it's drawn, so the outline always fits the text (a box
+        // from an older Folio was measured in another font).
+        let mut shown = hl.clone();
+        if let Some(w) = resizing {
+            shown.style.wrap = true;
+            shown.rects[0].w = w;
+        }
+        if !shown.rects.is_empty() {
+            textbox::fit(ui.ctx(), &mut shown, w_pts, h_pts);
+        }
+        let resized = resizing.map(|_| ());
+        let hl = &shown;
         let Some(mut r) = hl.rects.first().copied() else { continue };
         if let Some(d) = reader.text_drag.as_ref().filter(|d| d.id == hl.id) {
             (r.x, r.y) = (d.at.x, d.at.y);
         }
         let b = Rect::from_min_size(Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y), Vec2::new(r.w * disp.x, r.h * disp.y));
-        let px = hl.size.max(1.0) * zoom;
-        let col = parse_hex(&hl.color);
-        let tp = p.with_clip_rect(page_rect.intersect(clip));
-        for (i, line) in hl.note.split('\n').enumerate() {
-            let at = Pos2::new(b.left() + TEXT_PAD * px, b.top() + (TEXT_PAD + i as f32 * TEXT_LEAD) * px + (TEXT_LEAD - 1.0) * px * 0.5);
-            tp.text(at, egui::Align2::LEFT_TOP, line, egui::FontId::proportional(px), col);
-        }
+        textbox::draw(&p.with_clip_rect(page_rect.intersect(clip)), ui.ctx(), hl, b, zoom);
         if tool == ReaderTool::Text {
-            let hot = resp.hover_pos().is_some_and(|q| b.contains(q)) || reader.text_drag.as_ref().is_some_and(|d| d.id == hl.id);
+            let busy = reader.text_drag.as_ref().is_some_and(|d| d.id == hl.id) || resized.is_some();
+            let near = resp.hover_pos().is_some_and(|q| b.contains(q) || textbox::handle_rect(b, f.mobile).contains(q));
+            let hot = near || busy;
             p.rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0_f32, pal.accent.gamma_multiply(if hot { 0.9 } else { 0.4 })), egui::StrokeKind::Outside);
+            // On a phone the handle always shows (there's no hover).
+            if hot || f.mobile {
+                let on_handle = resized.is_some() || resp.hover_pos().is_some_and(|q| textbox::handle_rect(b, f.mobile).contains(q));
+                textbox::draw_handle(&p, &pal, b, on_handle);
+            }
         }
     }
 
@@ -4990,13 +5135,34 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 .rev()
                 .find(|h| h.rects.first().is_some_and(|r| n.x >= r.x && n.x <= r.x + r.w && n.y >= r.y && n.y <= r.y + r.h))
         };
+        // The corner handle that sets a box's width.
+        let screen_box = |r: &HighlightRect| Rect::from_min_size(Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y), Vec2::new(r.w * disp.x, r.h * disp.y));
+        let handle_at = |q: Pos2| {
+            highlights
+                .iter()
+                .filter(|h| h.kind == MarkKind::Text && h.page == idx + 1)
+                .rev()
+                .find(|h| h.rects.first().is_some_and(|r| textbox::handle_rect(screen_box(r), f.mobile).contains(q)))
+        };
         if resp.hovered() && !resp.dragged() {
-            let on = resp.hover_pos().and_then(box_at).is_some();
-            ui.ctx().set_cursor_icon(if on { egui::CursorIcon::Grab } else if on_link || hover_pin.is_some() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+            let pos = resp.hover_pos();
+            let on_handle = pos.and_then(handle_at).is_some();
+            let on = pos.and_then(box_at).is_some();
+            ui.ctx().set_cursor_icon(if on_handle {
+                egui::CursorIcon::ResizeHorizontal
+            } else if on {
+                egui::CursorIcon::Grab
+            } else if on_link || hover_pin.is_some() {
+                egui::CursorIcon::PointingHand
+            } else {
+                egui::CursorIcon::Text
+            });
         }
         if resp.drag_started() {
             let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
-            if let Some((h, q)) = from.and_then(|q| box_at(q).map(|h| (h, q))) {
+            if let Some(h) = from.and_then(handle_at) {
+                reader.text_resize = Some(textbox::TextResize { id: h.id.clone(), w: h.rects[0].w });
+            } else if let Some((h, q)) = from.and_then(|q| box_at(q).map(|h| (h, q))) {
                 let r = h.rects[0];
                 let n = norm(q);
                 reader.text_drag = Some(TextDrag { id: h.id.clone(), grab: Vec2::new(n.x - r.x, n.y - r.y), at: Pos2::new(r.x, r.y) });
@@ -5012,7 +5178,29 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 }
             }
         }
+        if let (Some(d), Some(q)) = (reader.text_resize.as_mut(), resp.interact_pointer_pos()) {
+            if resp.dragged() {
+                if let Some(h) = highlights.iter().find(|h| h.id == d.id && h.page == idx + 1) {
+                    let r = h.rects[0];
+                    // At least a couple of letters wide, and on the page.
+                    let min_w = (h.size.max(1.0) * (2.0 + 2.0 * TEXT_PAD)) / w_pts;
+                    d.w = (norm(q).x - r.x).clamp(min_w.min(1.0 - r.x), (1.0 - r.x).max(min_w));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+            }
+        }
         if resp.drag_stopped() {
+            if let Some(d) = reader.text_resize.take() {
+                if let Some(h) = highlights.iter().find(|h| h.id == d.id) {
+                    let mut resized = h.clone();
+                    resized.style.wrap = true;
+                    resized.rects[0].w = d.w;
+                    textbox::fit(ui.ctx(), &mut resized, w_pts, h_pts);
+                    if resized.rects != h.rects || resized.style != h.style {
+                        f.edits.push(Edit::Change(h.clone(), resized));
+                    }
+                }
+            }
             if let Some(d) = reader.text_drag.take() {
                 if let Some(h) = highlights.iter().find(|h| h.id == d.id) {
                     let mut moved = h.clone();
@@ -5031,7 +5219,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                     Some(h) => OpenNote::Existing(h.id.clone()),
                     None => {
                         // The text starts where the click was.
-                        let (color, size) = f.text_style;
+                        let (color, size, style) = f.text_style;
                         let n = norm(q);
                         let x = (n.x - TEXT_PAD * size / w_pts).clamp(0.0, 0.98);
                         let y = (n.y - (TEXT_PAD + TEXT_LEAD * 0.5) * size / h_pts).clamp(0.0, 0.98);
@@ -5042,6 +5230,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                             color: color.to_string(),
                             kind: MarkKind::Text,
                             size,
+                            style,
                             ..Default::default()
                         })
                     }
@@ -6591,6 +6780,11 @@ fn fit_text(p: &egui::Painter, s: &str, font: &egui::FontId, max_w: f32) -> Stri
 /// A row in a drop-down menu: an icon, the label, and the keyboard shortcut
 /// (dim, on the right). The row tints on hover and the icon takes the accent.
 fn menu_item(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, shortcut: Option<&str>) -> egui::Response {
+    menu_item_tinted(ui, pal, ic, label, shortcut, None)
+}
+
+/// `menu_item` in a colour of its own (red for removing, gold for adding).
+fn menu_item_tinted(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, shortcut: Option<&str>, tint: Option<Color32>) -> egui::Response {
     let w = ui.available_width().max(220.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
     let hov = resp.hovered();
@@ -6599,16 +6793,54 @@ fn menu_item(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, shortcut: Opti
         p.rect_filled(rect, CornerRadius::same(6), pal.card_hov);
     }
     let ir = Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(17.0));
-    icon::draw(p, ic, ir, if hov { pal.accent } else { pal.txt_dim });
+    icon::draw(p, ic, ir, tint.unwrap_or(if hov { pal.accent } else { pal.txt_dim }));
     let sc_font = egui::FontId::proportional(11.5);
     let sc_w = shortcut.map_or(0.0, |s| p.layout_no_wrap(s.to_string(), sc_font.clone(), pal.txt_dim).size().x + 16.0);
     let font = egui::FontId::proportional(13.5);
     let label_w = (rect.width() - 36.0 - sc_w - 8.0).max(20.0);
-    p.text(Pos2::new(rect.left() + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, fit_text(p, label, &font, label_w), font, pal.txt);
+    p.text(Pos2::new(rect.left() + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, fit_text(p, label, &font, label_w), font, tint.unwrap_or(pal.txt));
     if let Some(s) = shortcut {
         p.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, s, sc_font, pal.txt_dim.gamma_multiply(0.8));
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small heading over a group of menu rows.
+fn menu_heading(ui: &mut egui::Ui, pal: &Pal, text: &str) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let font = egui::FontId::proportional(10.5);
+    let p = ui.painter();
+    p.text(Pos2::new(r.left() + 10.0, r.center().y + 1.0), egui::Align2::LEFT_CENTER, fit_text(p, &text.to_uppercase(), &font, r.width() - 20.0), font, pal.txt_dim);
+}
+
+/// A menu row that turns on and off: an icon in the item's colour (a
+/// topic's folder, a tag), its name, and a check box on the right.
+fn menu_check(ui: &mut egui::Ui, pal: &Pal, ic: Icon, color: Color32, label: &str, on: bool) -> egui::Response {
+    let w = ui.available_width().max(220.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let hov = resp.hovered();
+    let p = ui.painter();
+    if hov {
+        p.rect_filled(rect, CornerRadius::same(6), pal.card_hov);
+    }
+    icon::draw(p, ic, Rect::from_center_size(Pos2::new(rect.left() + 17.0, rect.center().y), Vec2::splat(16.0)), color);
+    // The box: filled gold with a drawn check when on, an outline when off.
+    let bx = Rect::from_center_size(Pos2::new(rect.right() - 18.0, rect.center().y), Vec2::splat(16.0));
+    if on {
+        p.rect_filled(bx, CornerRadius::same(4), pal.accent);
+        let pts = [bx.left_center() + Vec2::new(3.5, 0.5), bx.center_bottom() + Vec2::new(-1.5, -4.0), bx.right_top() + Vec2::new(-3.5, 4.5)];
+        p.line_segment([pts[0], pts[1]], Stroke::new(2.0_f32, Color32::BLACK));
+        p.line_segment([pts[1], pts[2]], Stroke::new(2.0_f32, Color32::BLACK));
+    } else {
+        p.rect_stroke(bx, CornerRadius::same(4), Stroke::new(1.3_f32, if hov { pal.txt_dim } else { pal.border }), egui::StrokeKind::Inside);
+    }
+    let font = egui::FontId::proportional(13.5);
+    let label_w = (bx.left() - rect.left() - 36.0 - 8.0).max(20.0);
+    let shown = fit_text(p, label, &font, label_w);
+    let elided = shown != one_line(label);
+    p.text(Pos2::new(rect.left() + 36.0, rect.center().y), egui::Align2::LEFT_CENTER, shown, font, if on { pal.txt } else { pal.txt.gamma_multiply(0.85) });
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided { resp.on_hover_text(label) } else { resp }
 }
 
 /// A hairline between groups of menu rows.

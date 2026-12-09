@@ -5,7 +5,7 @@
 //! book — pages, text and bounds are then read straight from the parsed
 //! document with no re-parsing per page, which keeps scrolling fast.
 
-use crate::model::{MarkKind, TEXT_LEAD, TEXT_PAD};
+use crate::model::{text_box_height, text_box_lines, MarkKind, TextAlign, TextFont, TextStyle, TEXT_LEAD, TEXT_PAD};
 use pdfium_render::prelude::*;
 use std::path::PathBuf;
 
@@ -452,16 +452,19 @@ impl Doc {
                 let rects: Vec<[f32; 4]> = rects.into_iter().filter(|r| r[2] > 0.0 && r[3] > 0.0).collect();
                 let color = annot_color(&annot).unwrap_or_else(|| "#f9e04b".to_string());
                 let note = annot.contents().unwrap_or_default();
-                // A text box's font size follows from its height.
-                let size = match (kind, rects.first()) {
-                    (MarkKind::Text, Some(r)) => {
+                let (mut size, mut style) = (0.0, TextStyle::default());
+                if let (MarkKind::Text, Some(r)) = (kind, rects.first()) {
+                    // Typeface and size from the text drawn; without it, the
+                    // size follows from the box's height.
+                    let read = read_text_style(&annot, &note, frame.rot);
+                    size = read.map(|(s, _)| s).unwrap_or_else(|| {
                         let lines = note.split('\n').count().max(1) as f32;
                         (r[3] * frame.display().1 / (lines * TEXT_LEAD + 2.0 * TEXT_PAD)).max(1.0)
-                    }
-                    _ => 0.0,
-                };
+                    });
+                    style = read.map(|(_, st)| st).unwrap_or_default();
+                }
                 if !rects.is_empty() {
-                    out.push(Mark { page: index, rects, color, note, kind, size });
+                    out.push(Mark { page: index, rects, color, note, kind, size, style });
                 }
                 doomed.push(i);
             }
@@ -481,10 +484,19 @@ impl Doc {
     /// show up in any PDF viewer. The in-memory document is restored
     /// afterwards, so the overlay stays the only copy Folio draws.
     pub fn save_with_highlights(&mut self, marks: &[Mark]) -> Result<Vec<u8>, String> {
-        let font = self.inner.fonts_mut().helvetica();
+        // The standard fonts, by typeface and then regular, bold, italic,
+        // bold italic.
+        let fonts = {
+            let f = self.inner.fonts_mut();
+            [
+                [f.helvetica(), f.helvetica_bold(), f.helvetica_oblique(), f.helvetica_bold_oblique()],
+                [f.times_roman(), f.times_bold(), f.times_italic(), f.times_bold_italic()],
+                [f.courier(), f.courier_bold(), f.courier_oblique(), f.courier_bold_oblique()],
+            ]
+        };
         let pages = self.inner.pages();
         let mut touched: Vec<u32> = Vec::new();
-        for Mark { page: index, rects, color, note, kind, size } in marks {
+        for Mark { page: index, rects, color, note, kind, size, style } in marks {
             if rects.is_empty() || *index >= self.page_count {
                 continue;
             }
@@ -499,23 +511,37 @@ impl Doc {
                 let (dw, dh) = frame.display();
                 let size = size.max(1.0);
                 let pad = TEXT_PAD * size;
+                let font = fonts[style.font as usize][style.bold as usize + 2 * style.italic as usize];
+                let measure = |s: &str| -> f32 {
+                    if s.is_empty() {
+                        return 0.0;
+                    }
+                    PdfPageTextObject::new(&self.inner, s, font, PdfPoints::new(size)).ok().and_then(|o| o.width().ok()).map_or(0.0, |w| w.value)
+                };
+                let mut r = rects[0];
+                // A box with a width of its own wraps its text in it.
+                let wrap = style.wrap.then(|| (r[2] * dw - 2.0 * pad).max(size));
+                let shown = text_box_lines(note, wrap, measure);
                 let mut lines = Vec::new();
                 let mut widest = 0.0f32;
-                for (i, line) in note.split('\n').enumerate() {
+                for (i, line) in shown.iter().enumerate() {
                     if line.trim().is_empty() {
                         continue;
                     }
                     let obj = PdfPageTextObject::new(&self.inner, line, font, PdfPoints::new(size)).map_err(err)?;
-                    widest = widest.max(obj.width().map(|w| w.value).unwrap_or(0.0));
-                    lines.push((i, obj));
+                    let w = obj.width().map(|w| w.value).unwrap_or(0.0);
+                    widest = widest.max(w);
+                    lines.push((i, w, obj));
                 }
                 if lines.is_empty() {
                     continue;
                 }
-                // Wide enough for the text in this font (the reader's own
-                // font may be a little narrower).
-                let mut r = rects[0];
-                r[2] = r[2].max((widest + 2.0 * pad) / dw).min(1.0 - r[0]);
+                // Otherwise it's as wide as its longest line.
+                if !style.wrap {
+                    r[2] = r[2].max((widest + 2.0 * pad) / dw);
+                }
+                r[2] = r[2].min(1.0 - r[0]);
+                r[3] = r[3].max(text_box_height(shown.len(), size) / dh);
                 let q = frame.norm_to_quad(r);
                 let (l, rt) = (q.left().value, q.right().value);
                 let (b, t) = (q.bottom().value, q.top().value);
@@ -525,9 +551,13 @@ impl Doc {
                 annot.set_stroke_color(color).map_err(err)?;
                 annot.set_creator(FOLIO_AUTHOR).map_err(err)?;
                 let _ = annot.set_is_printed(true);
-                for (i, mut obj) in lines {
+                for (i, w, mut obj) in lines {
                     // Baseline of line i, in display space.
-                    let x = r[0] * dw + pad;
+                    let x = match style.align {
+                        TextAlign::Left => r[0] * dw + pad,
+                        TextAlign::Center => r[0] * dw + (r[2] * dw - w) / 2.0,
+                        TextAlign::Right => (r[0] + r[2]) * dw - pad - w,
+                    };
                     let y = r[1] * dh + pad + (i as f32 * TEXT_LEAD + 0.95) * size;
                     let (u, v) = frame.to_user(x, y);
                     obj.set_fill_color(color).map_err(err)?;
@@ -612,6 +642,7 @@ impl Doc {
         text.truncate(end);
         crate::organize::DocProfile {
             title: tag(PdfDocumentMetadataTagType::Title),
+            author: tag(PdfDocumentMetadataTagType::Author),
             subject: tag(PdfDocumentMetadataTagType::Subject),
             keywords: tag(PdfDocumentMetadataTagType::Keywords),
             text,
@@ -747,6 +778,46 @@ fn annot_color(annot: &PdfPageAnnotation) -> Option<String> {
     annot.stroke_color().ok().map(hex)
 }
 
+/// A Folio text box's size and style, from the text its stamp draws.
+fn read_text_style(annot: &PdfPageAnnotation, note: &str, rot: u16) -> Option<(f32, TextStyle)> {
+    let objects = annot.objects();
+    let texts: Vec<(f32, f32, f32, String)> = objects
+        .iter()
+        .filter_map(|o| {
+            let t = o.as_text_object()?;
+            let b = o.bounds().ok()?;
+            Some((t.unscaled_font_size().value, b.left().value, b.right().value, t.font().name()))
+        })
+        .collect();
+    let (size, _, _, name) = texts.first()?.clone();
+    let lower = name.to_lowercase();
+    let font = if lower.contains("times") || lower.contains("serif") && !lower.contains("sans") {
+        TextFont::Serif
+    } else if lower.contains("courier") || lower.contains("mono") {
+        TextFont::Mono
+    } else {
+        TextFont::Sans
+    };
+    let bold = lower.contains("bold");
+    let italic = lower.contains("italic") || lower.contains("oblique");
+    // More lines drawn than written: it wraps.
+    let written = note.split('\n').filter(|l| !l.trim().is_empty()).count();
+    let wrap = texts.len() > written;
+    // Lines that start together are on the left, that end together on the
+    // right; otherwise centred. (Sideways pages are left as they are.)
+    let near = |a: f32, b: f32| (a - b).abs() < size * 0.15;
+    let align = if rot != 0 || texts.len() < 2 {
+        TextAlign::Left
+    } else if texts.iter().all(|t| near(t.1, texts[0].1)) {
+        TextAlign::Left
+    } else if texts.iter().all(|t| near(t.2, texts[0].2)) {
+        TextAlign::Right
+    } else {
+        TextAlign::Center
+    };
+    Some((size.max(1.0), TextStyle { font, bold, italic, align, wrap }))
+}
+
 /// A highlight, note or text box as written into (and read back from) a PDF.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mark {
@@ -762,6 +833,8 @@ pub struct Mark {
     pub kind: MarkKind,
     /// A text box's font size, in points.
     pub size: f32,
+    /// A text box's typeface, alignment and wrapping.
+    pub style: TextStyle,
 }
 
 /// Lower-case a search query and collapse its whitespace, matching how

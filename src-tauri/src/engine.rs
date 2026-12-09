@@ -739,16 +739,26 @@ mod tests {
         let rect = [0.12f32, 0.2, 0.3, 0.04];
         let hl = SaveHighlight { page: 0, rects: vec![rect, [0.12, 0.25, 0.2, 0.04]], color: "#7de87d".into(), note: "Check this — ¿sí?\nSecond line".into(), ..Default::default() };
         let pin_rect = [0.5f32, 0.6, 0.03, 0.025];
-        let pin = SaveHighlight { page: 0, rects: vec![pin_rect], color: "#6cb4ff".into(), note: "A note on the page".into(), kind: crate::model::MarkKind::Note, size: 0.0 };
+        let pin = SaveHighlight { page: 0, rects: vec![pin_rect], color: "#6cb4ff".into(), note: "A note on the page".into(), kind: crate::model::MarkKind::Note, ..Default::default() };
         // A text box of two lines at 14 pt: its height follows the shared layout.
         let tb_h = crate::model::text_box_height(2, 14.0);
-        let tb = SaveHighlight { page: 0, rects: vec![[0.1, 0.7, 0.5, 0.0]], color: "#1d4ed8".into(), note: "Written on the page\nsegunda línea".into(), kind: crate::model::MarkKind::Text, size: 14.0 };
+        let tb = SaveHighlight { page: 0, rects: vec![[0.1, 0.7, 0.5, 0.0]], color: "#1d4ed8".into(), note: "Written on the page\nsegunda línea".into(), kind: crate::model::MarkKind::Text, size: 14.0, ..Default::default() };
         let tb = {
             let mut tb = tb;
             tb.rects[0][3] = tb_h / page_h;
             tb
         };
-        worker.send(Req::Save { path: path.clone(), dest: copy.clone(), highlights: vec![hl, pin, tb] });
+        // A second text box: serif, bold, centred, narrow enough to wrap.
+        let styled = SaveHighlight {
+            page: 0,
+            rects: vec![[0.1, 0.3, 0.2, 0.05]],
+            color: "#c62828".into(),
+            note: "A sentence long enough to wrap in its box".into(),
+            kind: crate::model::MarkKind::Text,
+            size: 12.0,
+            style: crate::model::TextStyle { font: crate::model::TextFont::Serif, bold: true, align: crate::model::TextAlign::Center, wrap: true, ..Default::default() },
+        };
+        worker.send(Req::Save { path: path.clone(), dest: copy.clone(), highlights: vec![hl, pin, tb, styled] });
         let saved = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
         assert!(
             saved.iter().any(|r| matches!(r, Res::Saved { result: Ok(()), .. })),
@@ -765,7 +775,7 @@ mod tests {
                 .expect("import report")
         };
         let back = imported(&worker, &copy);
-        assert_eq!(back.len(), 3, "a highlight, a note and a text box in the saved copy: {back:?}");
+        assert_eq!(back.len(), 4, "a highlight, a note and two text boxes in the saved copy: {back:?}");
         let h = back.iter().find(|m| m.kind.is_highlight()).expect("the highlight");
         assert_eq!(h.page, 0);
         assert_eq!(h.color, "#7de87d");
@@ -774,7 +784,12 @@ mod tests {
         for (a, b) in h.rects[0].iter().zip(rect) {
             assert!((a - b).abs() < 0.003, "rect survives the round trip: {:?}", h.rects);
         }
-        let t = back.iter().find(|m| m.kind == crate::model::MarkKind::Text).expect("the text box");
+        let s = back.iter().find(|m| m.kind == crate::model::MarkKind::Text && m.color == "#c62828").expect("the styled text box");
+        assert_eq!(s.style, crate::model::TextStyle { font: crate::model::TextFont::Serif, bold: true, align: crate::model::TextAlign::Center, wrap: true, ..Default::default() }, "its style survives");
+        assert!((s.size - 12.0).abs() < 0.2, "the styled text keeps its size: {}", s.size);
+        assert!((s.rects[0][2] - 0.2).abs() < 0.003, "it keeps its width: {:?}", s.rects);
+        let t = back.iter().find(|m| m.kind == crate::model::MarkKind::Text && m.color == "#1d4ed8").expect("the text box");
+        assert_eq!(t.style, Default::default(), "a plain box stays plain");
         assert_eq!((t.color.as_str(), t.note.as_str()), ("#1d4ed8", "Written on the page\nsegunda línea"));
         assert!((t.size - 14.0).abs() < 0.2, "the text keeps its size: {}", t.size);
         assert!((t.rects[0][0] - 0.1).abs() < 0.003 && (t.rects[0][1] - 0.7).abs() < 0.003, "the box stays put: {:?}", t.rects);

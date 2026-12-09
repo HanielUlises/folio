@@ -56,7 +56,7 @@ fn yes() -> bool {
 
 /// Highlight rect in normalised page coordinates (0..1 of page width/height),
 /// so it stays aligned at any zoom.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HighlightRect {
     pub x: f32,
     pub y: f32,
@@ -98,6 +98,99 @@ fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// A text box's typeface. Folio draws them in fonts with the same letter
+/// widths as the PDF standard fonts it saves them in (Helvetica, Times,
+/// Courier), so a box measures and wraps the same in any viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl TextFont {
+    pub const ALL: [TextFont; 3] = [TextFont::Sans, TextFont::Serif, TextFont::Mono];
+    fn is_sans(&self) -> bool {
+        *self == TextFont::Sans
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    fn is_left(&self) -> bool {
+        *self == TextAlign::Left
+    }
+}
+
+/// How a text box's text looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TextStyle {
+    #[serde(default, skip_serializing_if = "TextFont::is_sans")]
+    pub font: TextFont,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "TextAlign::is_left")]
+    pub align: TextAlign,
+    /// The box has a width of its own (dragged to size) and the text wraps
+    /// in it. Otherwise the box is as wide as its longest line.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wrap: bool,
+}
+
+/// The lines a text box shows: its own lines, each wrapped at `width` when
+/// it has one. `measure` gives the width of a piece of text, in the same
+/// units as `width`. The reader and the PDF writer both use this, with
+/// fonts of the same widths, so the lines break in the same places.
+pub fn text_box_lines(text: &str, width: Option<f32>, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        let Some(width) = width.filter(|w| measure(line) > *w) else {
+            out.push(line.to_string());
+            continue;
+        };
+        let mut cur = String::new();
+        for word in line.split(' ') {
+            let candidate = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
+            if measure(&candidate) <= width {
+                cur = candidate;
+                continue;
+            }
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            // A word wider than the box is broken where it has to be.
+            let mut piece = String::new();
+            for c in word.chars() {
+                let next = format!("{piece}{c}");
+                if !piece.is_empty() && measure(&next) > width {
+                    out.push(std::mem::replace(&mut piece, c.to_string()));
+                } else {
+                    piece = next;
+                }
+            }
+            cur = piece;
+        }
+        out.push(cur);
+    }
+    out
+}
+
 /// A highlight of text, a note pinned to a spot, or a text box.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PdfHighlight {
@@ -118,6 +211,9 @@ pub struct PdfHighlight {
     /// A text box's font size, in points.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub size: f32,
+    /// A text box's typeface, alignment and wrapping.
+    #[serde(flatten)]
+    pub style: TextStyle,
 }
 
 /// Where the reader left a document, restored the next time it is opened.
@@ -355,3 +451,28 @@ pub const PALETTE: &[&str] = &[
 
 /// Highlight colours offered in the reader.
 pub const HL_COLORS: &[&str] = &["#f9e04b", "#7de87d", "#7dc3f9", "#f97d7d", "#d4a843"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_boxes_wrap() {
+        // One unit per character.
+        let m = |s: &str| s.chars().count() as f32;
+        assert_eq!(text_box_lines("one two\nthree", None, m), ["one two", "three"]);
+        assert_eq!(text_box_lines("the quick brown fox", Some(9.0), m), ["the quick", "brown fox"]);
+        assert_eq!(text_box_lines("abcdefghij xy", Some(4.0), m), ["abcd", "efgh", "ij", "xy"]);
+        assert_eq!(text_box_lines("", Some(4.0), m), [""]);
+    }
+
+    #[test]
+    fn text_style_is_left_out_when_plain() {
+        let h = PdfHighlight { id: "a".into(), kind: MarkKind::Text, size: 14.0, ..Default::default() };
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(!json.contains("font") && !json.contains("wrap"), "{json}");
+        let h2 = PdfHighlight { style: TextStyle { font: TextFont::Serif, bold: true, wrap: true, ..Default::default() }, ..h };
+        let back: PdfHighlight = serde_json::from_str(&serde_json::to_string(&h2).unwrap()).unwrap();
+        assert_eq!(back.style, h2.style);
+    }
+}

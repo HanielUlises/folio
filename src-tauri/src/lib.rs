@@ -18,6 +18,7 @@ mod pdf;
 #[cfg(target_os = "linux")]
 mod pinch;
 mod platform;
+mod search;
 mod update;
 
 use eframe::egui;
