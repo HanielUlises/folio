@@ -413,14 +413,29 @@ impl Folio {
         // Highlight colours / copy, just above the tool bar when relevant.
         let has_sel = r.selection.as_ref().is_some_and(|s| !s.text.is_empty());
         let signing = r.sign.is_some();
-        if !signing && (r.tool == ReaderTool::Highlight || has_sel) {
+        let colors = matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note | ReaderTool::Text);
+        if !signing && (colors || has_sel) {
             egui::TopBottomPanel::bottom("m-reader-sub")
                 .exact_height(48.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(16, 0)))
                 .show_separator_line(false)
                 .show_animated(ctx, shown, |ui| {
                     ui.horizontal_centered(|ui| {
-                        if r.tool == ReaderTool::Highlight {
+                        if r.tool == ReaderTool::Text {
+                            // Ink and size for text boxes.
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for c in super::TEXT_COLORS {
+                                if super::color_dot(ui, &pal, c, 40.0, r.text_color == c).clicked() {
+                                    r.text_color = c.to_string();
+                                }
+                            }
+                            ui.add_space(8.0);
+                            for (sz, _) in super::TEXT_SIZES {
+                                if super::size_chip(ui, &pal, *sz, 40.0, r.text_size == *sz).clicked() {
+                                    r.text_size = *sz;
+                                }
+                            }
+                        } else if colors {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for c in HL_COLORS {
                                 let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
@@ -455,11 +470,13 @@ impl Folio {
             .frame(egui::Frame::new().fill(pal.panel))
             .show_animated(ctx, shown && !signing, |ui| {
                 let w = ui.available_width();
-                let items: [(Icon, bool); 5] = [
+                let items: [(Icon, bool); 7] = [
                     (Icon::Contents, self.show_outline),
                     (Icon::Hand, r.tool == ReaderTool::Pan),
                     (Icon::Cursor, r.tool == ReaderTool::Select),
                     (Icon::Marker, r.tool == ReaderTool::Highlight),
+                    (Icon::Note, r.tool == ReaderTool::Note),
+                    (Icon::Text, r.tool == ReaderTool::Text),
                     (Icon::Search, r.find.open),
                 ];
                 let cell = w / items.len() as f32;
@@ -479,6 +496,8 @@ impl Folio {
                             1 => r.tool = ReaderTool::Pan,
                             2 => r.tool = ReaderTool::Select,
                             3 => r.tool = if r.tool == ReaderTool::Highlight { ReaderTool::Pan } else { ReaderTool::Highlight },
+                            4 => r.tool = if r.tool == ReaderTool::Note { ReaderTool::Pan } else { ReaderTool::Note },
+                            5 => r.tool = if r.tool == ReaderTool::Text { ReaderTool::Pan } else { ReaderTool::Text },
                             _ => {
                                 if r.find.open {
                                     close_find(&self.worker, r);
@@ -718,7 +737,7 @@ impl Folio {
         if self.drive.browsing {
             return true;
         }
-        self.settings_open || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+        self.settings_open || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
     }
 
     /// Library ⋮: open, add, export, import, Drive and settings.

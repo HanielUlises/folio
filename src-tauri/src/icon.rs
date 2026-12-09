@@ -56,6 +56,8 @@ pub enum Icon {
     SaveCopy, // save to a new file
     Book,     // book layout: turn pages sideways
     Share,    // send a document to another app
+    Note,     // a note written on the page
+    Text,     // a text box written on the page
     Sign,     // a handwritten signature
     Eraser,   // clear a drawing
     Organize, // sort documents into topics
@@ -69,7 +71,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 50] = [
+    const ALL: [Icon; 52] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -77,7 +79,7 @@ impl Icon {
         Icon::Success, Icon::Info, Icon::Warning, Icon::Error, Icon::File, Icon::Trash,
         Icon::Back, Icon::Rename, Icon::Export, Icon::Import, Icon::ZoomIn, Icon::ZoomOut,
         Icon::Language, Icon::Palette, Icon::SaveCopy, Icon::Settings,
-        Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share,
+        Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share, Icon::Note, Icon::Text,
         Icon::Sign, Icon::Eraser, Icon::Organize,
     ];
 
@@ -130,6 +132,8 @@ impl Icon {
             Icon::SaveCopy => lucide!("file-down"),
             Icon::Book => lucide!("book-open"),
             Icon::Share => lucide!("share-2"),
+            Icon::Note => lucide!("sticky-note"),
+            Icon::Text => lucide!("type"),
             Icon::Sign => lucide!("signature"),
             Icon::Eraser => lucide!("eraser"),
             Icon::Organize => lucide!("folder-tree"),

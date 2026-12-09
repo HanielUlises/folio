@@ -863,11 +863,14 @@ impl State {
             self.clipboard.set_text(copied_text);
         }
 
+        // Folio: on Android, winit's set_ime_allowed shows or hides the
+        // on-screen keyboard. egui drops text focus for a frame whenever a
+        // button next to the field is tapped, which made the keyboard (and the
+        // sheet sitting on it) drop and spring back. Folio shows and hides the
+        // keyboard itself, so this is left out.
         let allow_ime = ime.is_some();
         if self.allow_ime != allow_ime {
             self.allow_ime = allow_ime;
-            profiling::scope!("set_ime_allowed");
-            window.set_ime_allowed(allow_ime);
         }
 
         if let Some(ime) = ime {

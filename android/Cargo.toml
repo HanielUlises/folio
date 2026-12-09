@@ -4,7 +4,7 @@
 
 [package]
 name = "folio-android"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 publish = false
 
@@ -19,7 +19,7 @@ log = "0.4"
 android_logger = "0.14"
 
 [patch.crates-io]
-# One-line fix so Android's Back button reaches egui (see vendor/README.md).
+# Back button and keyboard fixes for Android (see vendor/README.md).
 egui-winit = { path = "vendor/egui-winit" }
 
 [profile.release]

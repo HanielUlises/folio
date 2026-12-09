@@ -153,6 +153,8 @@ enum ReaderTool {
     Select,    // drag to select text
     Highlight, // drag to select text and highlight it in one gesture
     Sign,      // signing: drag out a box for the signature
+    Note,      // tap the page to pin a note, or a highlight to write on it
+    Text,      // tap the page to write on it; drag a text box to move it
 }
 
 /// How the "All documents" view arranges cards.
@@ -265,6 +267,8 @@ enum Confirm {
 enum Edit {
     Add(PdfHighlight),
     Remove(PdfHighlight),
+    /// A highlight or note changed (its note written or edited): before, after.
+    Change(PdfHighlight, PdfHighlight),
 }
 
 impl Edit {
@@ -272,8 +276,86 @@ impl Edit {
         match self {
             Edit::Add(h) => Edit::Remove(h.clone()),
             Edit::Remove(h) => Edit::Add(h.clone()),
+            Edit::Change(a, b) => Edit::Change(b.clone(), a.clone()),
         }
     }
+}
+
+/// A note being written, in its dialog.
+struct NoteEdit {
+    pdf_id: String,
+    /// The highlight or note as it was; for a new note, as it will be.
+    mark: PdfHighlight,
+    is_new: bool,
+    text: String,
+    color: String,
+    /// A text box's font size.
+    size: f32,
+}
+
+/// Ink for text boxes: readable on any page colour.
+const TEXT_COLORS: [&str; 4] = ["#1f1f1f", "#1d4ed8", "#c62828", "#2e7d32"];
+/// Text box sizes in points, and what they are called.
+const TEXT_SIZES: &[(f32, &str)] = &[(10.0, "Small text"), (14.0, "Medium text"), (20.0, "Large text")];
+
+/// A round colour swatch to pick from; ringed when chosen. Dark inks get a
+/// hairline so they show on the dark theme.
+fn color_dot(ui: &mut egui::Ui, pal: &Pal, hex: &str, cell: f32, chosen: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+    let r = (cell * 0.3).min(12.0);
+    ui.painter().circle_filled(rect.center(), r, parse_hex(hex));
+    ui.painter().circle_stroke(rect.center(), r, Stroke::new(1.0_f32, pal.border));
+    if chosen {
+        ui.painter().circle_stroke(rect.center(), r + 3.5, Stroke::new(2.0_f32, pal.txt));
+    }
+    resp
+}
+
+/// A text size to pick: a letter "A" drawn at that size.
+fn size_chip(ui: &mut egui::Ui, pal: &Pal, size: f32, cell: f32, chosen: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
+    let box_ = rect.shrink(cell * 0.06);
+    if chosen {
+        ui.painter().rect_filled(box_, CornerRadius::same(6), pal.accent.gamma_multiply(0.22));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(box_, CornerRadius::same(6), pal.card_hov);
+    }
+    let px = cell * (0.35 + size / 60.0);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(px), if chosen { pal.accent } else { pal.txt });
+    resp
+}
+
+/// A text box being dragged to a new spot.
+struct TextDrag {
+    id: String,
+    /// Where on the box it was grabbed, from its top-left (normalised).
+    grab: Vec2,
+    /// Its top-left now (normalised).
+    at: Pos2,
+}
+
+/// A click asked to write a note.
+enum OpenNote {
+    /// On this highlight or pinned note.
+    Existing(String),
+    /// A new note pinned here.
+    New(PdfHighlight),
+}
+
+/// Size of a pinned note's icon on the page, in points.
+const PIN_PTS: f32 = 22.0;
+
+/// Where a pinned note's icon goes on screen, for a page drawn in `rect`
+/// at `disp` size: centred on its box, readable at any zoom.
+fn pin_screen_rect(h: &PdfHighlight, rect: Rect, disp: Vec2, zoom: f32) -> Rect {
+    let r = h.rects.first().copied().unwrap_or(HighlightRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+    let c = Pos2::new(rect.left() + (r.x + r.w / 2.0) * disp.x, rect.top() + (r.y + r.h / 2.0) * disp.y);
+    Rect::from_center_size(c, Vec2::splat((PIN_PTS * zoom).clamp(18.0, 32.0)))
+}
+
+/// At most `n` characters of `s`, with "…" if cut.
+fn clip_chars(s: &str, n: usize) -> String {
+    if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s.to_string() }
 }
 
 /// Find-in-document state.
@@ -318,6 +400,11 @@ struct Reader {
     pages: Vec<PageSlot>,
     current_page: u32,
     hl_color: String,
+    /// Ink and size for new text boxes.
+    text_color: String,
+    text_size: f32,
+    /// A text box being moved.
+    text_drag: Option<TextDrag>,
     selection: Option<Selection>,
     open_failed: Option<String>,
     scroll_offset: f32, // last vertical scroll offset, for zoom-to-cursor
@@ -415,6 +502,8 @@ pub struct Folio {
     pending_tag_pdf: Option<String>,
     /// A deletion waiting for the user to confirm it.
     confirm: Option<Confirm>,
+    /// A note being written (its dialog is open).
+    note_edit: Option<NoteEdit>,
     /// Phone: which ⋮ sheet is open.
     m_menu: Option<mobile::MMenu>,
     /// The document being renamed (its id); the new name is in `edit_name`.
@@ -542,6 +631,7 @@ impl Folio {
             pending_tag_pdf: None,
             m_menu: None,
             confirm: None,
+            note_edit: None,
             toast: None,
             card_w: 156.0,
             show_sidebar: !mobile,
@@ -1195,6 +1285,8 @@ impl Folio {
                                 (ReaderTool::Pan, Icon::Hand, tip("Move", "1")),
                                 (ReaderTool::Select, Icon::Cursor, tip("Select", "2")),
                                 (ReaderTool::Highlight, Icon::Marker, tip("Highlight", "3")),
+                                (ReaderTool::Note, Icon::Note, tip("Note", "4")),
+                                (ReaderTool::Text, Icon::Text, tip("Text box", "5")),
                             ] {
                                 if icon::toggle(ui, ic, 32.0, pal.txt, active_bg, pal.card_hov, r.tool == tool).on_hover_text(tip).clicked() {
                                     r.tool = tool;
@@ -1263,7 +1355,14 @@ impl Folio {
             .get(&r.pdf_id)
             .map(|v| {
                 v.iter()
-                    .map(|h| (h.page.saturating_sub(1), h.rects.iter().map(|q| [q.x, q.y, q.w, q.h]).collect(), h.color.clone()))
+                    .map(|h| SaveHighlight {
+                        page: h.page.saturating_sub(1),
+                        rects: h.rects.iter().map(|q| [q.x, q.y, q.w, q.h]).collect(),
+                        color: h.color.clone(),
+                        note: h.note.clone(),
+                        kind: h.kind,
+                        size: h.size,
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -1285,6 +1384,11 @@ impl Folio {
                 self.data.highlights.entry(id.clone()).or_default().push(h.clone());
                 r.selection = None;
             }
+            Edit::Change(_, after) => {
+                if let Some(x) = self.data.highlights.get_mut(&id).and_then(|v| v.iter_mut().find(|x| x.id == after.id)) {
+                    *x = after.clone();
+                }
+            }
             Edit::Remove(h) => {
                 if let Some(v) = self.data.highlights.get_mut(&id) {
                     v.retain(|x| x.id != h.id);
@@ -1296,6 +1400,143 @@ impl Folio {
         }
         self.data.unsaved.insert(id);
         self.save();
+    }
+
+    /// Open the note dialog for a highlight or pinned note (`is_new`: a note
+    /// not yet on the page, added when it is saved with some text).
+    fn start_note(&mut self, mark: PdfHighlight, is_new: bool) {
+        let Some(r) = &mut self.reader else { return };
+        r.pending_delete = None;
+        let size = if mark.size > 0.0 { mark.size } else { TEXT_SIZES[1].0 };
+        self.note_edit = Some(NoteEdit { pdf_id: r.pdf_id.clone(), text: mark.note.clone(), color: mark.color.clone(), size, mark, is_new });
+    }
+
+    /// The note dialog: write, recolour or delete a note or text box.
+    /// Closing it with Escape or a click outside keeps what was written;
+    /// Cancel drops it.
+    fn ui_note_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut ne) = self.note_edit.take() else { return };
+        let Some(r) = self.reader.as_ref().filter(|r| r.pdf_id == ne.pdf_id) else { return };
+        let (w_pts, h_pts) = r.pages.get(ne.mark.page.saturating_sub(1) as usize).and_then(|s| s.size_pts).unwrap_or(r.default_size);
+        let pal = self.pal;
+        let mobile = self.mobile;
+        let kind = ne.mark.kind;
+        let outside = backdrop(ctx, "note-backdrop");
+        let (esc, cmd_enter) = ctx.input(|i| (i.key_pressed(egui::Key::Escape), i.modifiers.command && i.key_pressed(egui::Key::Enter)));
+        let (mut save, mut drop, mut delete) = (false, false, false);
+        let (title, ic, tint, hint) = match kind {
+            MarkKind::Note => (tr("Note"), Icon::Note, parse_hex(&ne.color), tr("Write a note…")),
+            MarkKind::Text => (tr("Text box"), Icon::Text, pal.accent, tr("Type the text…")),
+            MarkKind::Highlight => (tr("Note on a highlight"), Icon::Note, parse_hex(&ne.color), tr("Write a note…")),
+        };
+        let page = trf!("Page {p}", p = ne.mark.page);
+        dialog(ctx, &pal, "note", |ui| {
+            dialog_header(ui, &pal, ic, tint, title, Some(&page));
+            if kind.is_highlight() && !ne.mark.text.is_empty() {
+                ui.add(egui::Label::new(egui::RichText::new(format!("“{}”", clip_chars(&ne.mark.text, 180))).italics().color(pal.txt_dim).size(12.5)).wrap());
+                ui.add_space(8.0);
+            }
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut ne.text)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(if mobile { 4 } else { 6 })
+                    .char_limit(4000)
+                    .font(egui::FontId::proportional(if mobile { 17.0 } else { 14.0 }))
+                    .margin(egui::Margin::symmetric(8, if mobile { 10 } else { 6 }))
+                    .hint_text(egui::RichText::new(hint).color(pal.txt_dim.gamma_multiply(0.55))),
+            );
+            if ui.memory(|m| m.focused().is_none()) {
+                resp.request_focus();
+            }
+            let can_delete = !ne.is_new && (!kind.is_highlight() || !ne.mark.note.is_empty());
+            if !kind.is_highlight() || can_delete {
+                ui.add_space(8.0);
+                let row_h = if mobile { 44.0 } else { 26.0 };
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = if mobile { 2.0 } else { 6.0 };
+                    let d = if mobile { 40.0 } else { 20.0 };
+                    let colors: &[&str] = match kind {
+                        MarkKind::Note => HL_COLORS,
+                        MarkKind::Text => &TEXT_COLORS,
+                        MarkKind::Highlight => &[],
+                    };
+                    for c in colors {
+                        if color_dot(ui, &pal, c, d, &ne.color == c).clicked() {
+                            ne.color = c.to_string();
+                        }
+                    }
+                    if kind == MarkKind::Text {
+                        ui.add_space(if mobile { 6.0 } else { 10.0 });
+                        for (sz, label) in TEXT_SIZES {
+                            if size_chip(ui, &pal, *sz, d, ne.size == *sz).on_hover_text(tr(label)).clicked() {
+                                ne.size = *sz;
+                            }
+                        }
+                    }
+                    if can_delete {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let size = if mobile { 44.0 } else { 26.0 };
+                            let label = match kind {
+                                MarkKind::Note => tr("Delete note"),
+                                MarkKind::Text => tr("Delete text box"),
+                                MarkKind::Highlight => tr("Remove note"),
+                            };
+                            if icon::button(ui, Icon::Trash, size, DANGER, DANGER.gamma_multiply(0.18)).on_hover_text(label).clicked() {
+                                delete = true;
+                            }
+                        });
+                    }
+                });
+            }
+            let (ok, cancel) = dialog_buttons_ex(ui, &pal, tr("Save"), true, false, false);
+            save |= ok || cmd_enter;
+            drop |= cancel && !esc;
+        });
+        // Escape or a click outside: keep what was written.
+        if !save && !drop && !delete && (esc || outside) {
+            save = true;
+        }
+        if !(save || drop || delete) {
+            self.note_edit = Some(ne);
+            return;
+        }
+        let text = if kind == MarkKind::Text { ne.text.trim_end().trim_start_matches('\n').to_string() } else { ne.text.trim().to_string() };
+        let mut after = PdfHighlight { note: text.clone(), ..ne.mark.clone() };
+        if !kind.is_highlight() {
+            after.color = ne.color.clone();
+        }
+        if kind == MarkKind::Text {
+            // Size the box to its text, kept on the page.
+            after.size = ne.size;
+            let lines: Vec<&str> = text.split('\n').collect();
+            let font = egui::FontId::proportional(ne.size);
+            let widest = ctx.fonts(|f| lines.iter().map(|l| f.layout_no_wrap(l.to_string(), font.clone(), Color32::WHITE).size().x).fold(0.0, f32::max));
+            let w = ((widest + 2.0 * TEXT_PAD * ne.size) / w_pts).min(1.0);
+            let h = (text_box_height(lines.len(), ne.size) / h_pts).min(1.0);
+            if let Some(r) = after.rects.first_mut() {
+                *r = HighlightRect { x: r.x.min(1.0 - w).max(0.0), y: r.y.min(1.0 - h).max(0.0), w, h };
+            }
+        }
+        let changed = after.note != ne.mark.note || after.color != ne.mark.color || after.size != ne.mark.size;
+        let edit = if delete {
+            if kind.is_highlight() {
+                Some(Edit::Change(ne.mark.clone(), PdfHighlight { note: String::new(), ..ne.mark.clone() }))
+            } else {
+                Some(Edit::Remove(ne.mark.clone()))
+            }
+        } else if drop {
+            None
+        } else if ne.is_new {
+            (!text.trim().is_empty()).then_some(Edit::Add(after))
+        } else if !kind.is_highlight() && text.trim().is_empty() {
+            // Emptied out, it is gone (Ctrl+Z brings it back).
+            Some(Edit::Remove(ne.mark.clone()))
+        } else {
+            changed.then_some(Edit::Change(ne.mark.clone(), after))
+        };
+        if let Some(e) = edit {
+            self.edit(e);
+        }
     }
 
     /// Make a highlight edit the user can undo.
@@ -1351,6 +1592,9 @@ impl Folio {
             pages: Vec::new(),
             current_page: 1,
             hl_color: HL_COLORS[0].to_string(),
+            text_color: TEXT_COLORS[0].to_string(),
+            text_size: TEXT_SIZES[1].0,
+            text_drag: None,
             selection: None,
             open_failed: None,
             scroll_offset: 0.0,
@@ -1598,19 +1842,30 @@ impl Folio {
         }
         let list = self.data.highlights.entry(id.clone()).or_default();
         let mut changed = false;
-        for (page, rects, color) in &from_file {
-            if !list.iter().any(|h| same_highlight(h, *page, rects)) {
-                list.push(PdfHighlight {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    page: page + 1,
-                    rects: rects.iter().map(|r| HighlightRect { x: r[0], y: r[1], w: r[2], h: r[3] }).collect(),
-                    color: color.clone(),
-                    text: String::new(),
-                });
-                changed = true;
+        for m in &from_file {
+            match list.iter_mut().find(|h| same_mark(h, m)) {
+                // The file is current (nothing unsaved), so its note wins.
+                Some(h) if h.note != m.note => {
+                    h.note = m.note.clone();
+                    changed = true;
+                }
+                Some(_) => {}
+                None => {
+                    list.push(PdfHighlight {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        page: m.page + 1,
+                        rects: m.rects.iter().map(|r| HighlightRect { x: r[0], y: r[1], w: r[2], h: r[3] }).collect(),
+                        color: m.color.clone(),
+                        note: m.note.clone(),
+                        kind: m.kind,
+                        size: m.size,
+                        ..Default::default()
+                    });
+                    changed = true;
+                }
             }
         }
-        let ahead = list.iter().any(|h| !from_file.iter().any(|(p, rects, _)| same_highlight(h, *p, rects)));
+        let ahead = list.iter().any(|h| !from_file.iter().any(|m| same_mark(h, m)));
         if ahead {
             self.data.unsaved.insert(id);
             changed = true;
@@ -1940,7 +2195,10 @@ impl eframe::App for Folio {
         self.ui_browser(ctx);
 
         // Android: bring up the on-screen keyboard while a text box has focus.
-        let typing = ctx.wants_keyboard_input();
+        // The note dialog has colour and size buttons under its editor; a tap
+        // on one takes the focus for a frame, and the keyboard (with the sheet
+        // on it) would drop and spring back. Leave it as it is while it's open.
+        let typing = ctx.wants_keyboard_input() || (self.note_edit.is_some() && self.kb_shown);
         // Hide it only once the finger is up: a tap on a button in a sheet
         // takes the focus on touch-down, and if the keyboard (and the sheet
         // sitting on it) dropped right then, the button would slide out from
@@ -1950,6 +2208,19 @@ impl eframe::App for Folio {
             platform::set_keyboard(typing);
             self.kb_shown = typing;
             self.settle_until = self.settle_until.max(now + 0.6);
+        }
+        // Back hides the keyboard without telling Folio, and the field keeps its
+        // focus. A tap on that field should bring the keyboard up again.
+        if typing && self.kb_shown && self.mobile && platform::keyboard_px() < 1.0 && ctx.input(|i| i.pointer.any_click()) {
+            let on_field = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id))
+                .zip(ctx.input(|i| i.pointer.interact_pos()))
+                .is_some_and(|(r, p)| r.rect.contains(p));
+            if on_field {
+                platform::set_keyboard(true);
+                self.settle_until = self.settle_until.max(now + 0.6);
+            }
         }
         if now < self.settle_until {
             ctx.request_repaint();
@@ -3055,8 +3326,13 @@ impl Folio {
                     let name = self.data.tag(id).map(|t| t.name.clone()).unwrap_or_default();
                     (trf!("Delete “{name}”?", name = name), Some(tr("Your documents stay. Only the tag goes.").to_string()), tr("Delete"))
                 }
-                Confirm::DeleteHighlight(_) => (
-                    tr("Delete this highlight?").to_string(),
+                Confirm::DeleteHighlight(h) => (
+                    match h.kind {
+                        MarkKind::Note => tr("Delete this note?"),
+                        MarkKind::Text => tr("Delete this text box?"),
+                        MarkKind::Highlight => tr("Delete this highlight?"),
+                    }
+                    .to_string(),
                     (!self.mobile).then(|| tr("Ctrl+Z brings it back.").to_string()),
                     tr("Delete"),
                 ),
@@ -3152,6 +3428,8 @@ impl Folio {
                 self.renaming = None;
             }
         }
+
+        self.ui_note_dialog(ctx);
 
         // Rename a topic.
         if let Some(id) = self.renaming_topic.clone() {
@@ -3303,7 +3581,8 @@ impl Folio {
             let f3 = i.key_pressed(egui::Key::F3) || (i.modifiers.command && i.key_pressed(egui::Key::G));
             (f3 && !i.modifiers.shift, f3 && i.modifiers.shift)
         });
-        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Escape belongs to an open dialog first.
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !self.modal_open();
 
         // ── Toolbar ──────────────────────────────────────────────────────────
         let unsaved = self.reader_unsaved();
@@ -3484,6 +3763,8 @@ impl Folio {
                         (ReaderTool::Pan, Icon::Hand, tip("Move", "1")),
                         (ReaderTool::Select, Icon::Cursor, tip("Select", "2")),
                         (ReaderTool::Highlight, Icon::Marker, tip("Highlight", "3")),
+                        (ReaderTool::Note, Icon::Note, tip("Note", "4")),
+                        (ReaderTool::Text, Icon::Text, tip("Text box", "5")),
                     ] {
                         if icon::toggle(ui, ic, 26.0, pal.txt, active_bg, pal.card_hov, r.tool == t)
                             .on_hover_text(tip)
@@ -3494,7 +3775,7 @@ impl Folio {
                     }
                     // The highlight palette appears only once the marker is
                     // chosen, rather than always occupying the toolbar.
-                    if r.tool == ReaderTool::Highlight {
+                    if matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note) {
                         ui.separator();
                         for c in HL_COLORS {
                             let sel = &r.hl_color == c;
@@ -3505,6 +3786,21 @@ impl Folio {
                             }
                             if resp.clicked() {
                                 r.hl_color = c.to_string();
+                            }
+                        }
+                    }
+                    // Text boxes: ink and size.
+                    if r.tool == ReaderTool::Text {
+                        ui.separator();
+                        for c in TEXT_COLORS {
+                            if color_dot(ui, &pal, c, 22.0, r.text_color == c).clicked() {
+                                r.text_color = c.to_string();
+                            }
+                        }
+                        ui.add_space(4.0);
+                        for (sz, label) in TEXT_SIZES {
+                            if size_chip(ui, &pal, *sz, 26.0, r.text_size == *sz).on_hover_text(tr(label)).clicked() {
+                                r.text_size = *sz;
                             }
                         }
                     }
@@ -3644,15 +3940,19 @@ impl Folio {
         // Number keys switch tools — but not while a text field (the page jump
         // box) is focused, where they are ordinary input.
         if !typing {
-            let (t1, t2, t3) = ctx.input(|i| (
+            let (t1, t2, t3, t4, t5) = ctx.input(|i| (
                 i.key_pressed(egui::Key::Num1),
                 i.key_pressed(egui::Key::Num2),
                 i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num4),
+                i.key_pressed(egui::Key::Num5),
             ));
             if let Some(r) = &mut self.reader {
                 if t1 { r.tool = ReaderTool::Pan; }
                 if t2 { r.tool = ReaderTool::Select; }
                 if t3 { r.tool = ReaderTool::Highlight; }
+                if t4 { r.tool = ReaderTool::Note; }
+                if t5 { r.tool = ReaderTool::Text; }
             }
         }
 
@@ -3780,7 +4080,7 @@ impl Folio {
             for (tab, ic, tip) in [
                 (SideTab::Contents, Icon::Contents, tr("Contents").to_string()),
                 (SideTab::Pages, Icon::Grid, tr("Pages").to_string()),
-                (SideTab::Highlights, Icon::Marker, trf!("Highlights ({n})", n = n_hl)),
+                (SideTab::Highlights, Icon::Marker, trf!("Notes and highlights ({n})", n = n_hl)),
             ] {
                 let active = self.side_tab == tab;
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
@@ -3805,11 +4105,15 @@ impl Folio {
             }
             SideTab::Highlights => {
                 let hls = self.data.highlights.get(&r.pdf_id).cloned().unwrap_or_default();
-                match side_highlights(ui, &pal, r, &hls) {
+                let (edit, note) = side_highlights(ui, &pal, r, &hls);
+                match edit {
                     // Deleting asks first.
                     Some(Edit::Remove(h)) => self.confirm = Some(Confirm::DeleteHighlight(h)),
                     Some(e) => self.edit(e),
                     None => {}
+                }
+                if let Some(h) = note.and_then(|id| hls.into_iter().find(|h| h.id == id)) {
+                    self.start_note(h, false);
                 }
                 return;
             }
@@ -4033,9 +4337,14 @@ impl Folio {
         let path = reader.path.clone();
         let pdf_id = reader.pdf_id.clone();
         let hl_color = reader.hl_color.clone();
+        let (text_color, text_size) = (reader.text_color.clone(), reader.text_size);
         let default_size = reader.default_size;
         let page_count = reader.page_count;
-        let highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
+        let mut highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
+        // A note being placed shows on the page while it is written.
+        if let Some(n) = self.note_edit.as_ref().filter(|n| n.is_new && n.pdf_id == pdf_id) {
+            highlights.push(PdfHighlight { color: n.color.clone(), ..n.mark.clone() });
+        }
         let signature = self.data.signature.clone();
         let tone = self.tone;
         let [pr, pg, pb] = tone.paper();
@@ -4051,6 +4360,7 @@ impl Folio {
             tool,
             path: &path,
             hl_color: &hl_color,
+            text_style: (&text_color, text_size),
             highlights: &highlights,
             tone,
             paper,
@@ -4073,6 +4383,7 @@ impl Folio {
             turn: 0,
             signature: signature.as_ref(),
             sign_out: sign::SignOut::default(),
+            open_note: None,
         };
         let mut top_visible_page = reader.current_page;
         let mut first_visible_set = false;
@@ -4149,7 +4460,7 @@ impl Folio {
             let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
             (area_out.inner_rect, (reader.scroll_offset / max_off).clamp(0.0, 1.0), max_off)
         };
-        let PageFrame { wake_in, new_selection, mut edits, start_confirm, deselect, requests, follow_link, toggle_bars, sign_out, .. } = f;
+        let PageFrame { wake_in, new_selection, mut edits, start_confirm, deselect, requests, follow_link, toggle_bars, sign_out, mut open_note, .. } = f;
 
         // Reading progress: a hairline along the top of the page view, and a
         // floating "page / total" pill that appears while scrolling.
@@ -4273,6 +4584,7 @@ impl Folio {
 
         // Delete-confirmation popup, anchored just off the cursor where the
         // highlight was clicked. Nothing is removed until "Delete" is pressed.
+        let mut note_for: Option<String> = None;
         if let Some((id, pos)) = reader.pending_delete.clone() {
             let mut confirm = false;
             let mut cancel = false;
@@ -4287,24 +4599,36 @@ impl Folio {
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                    icon::draw(ui.painter(), Icon::Trash, ir, DANGER);
-                                    ui.label(egui::RichText::new(tr("Delete this highlight?")).color(pal.txt).size(13.0));
-                                });
-                                if !platform::is_mobile() {
-                                    ui.label(egui::RichText::new(tr("Ctrl+Z brings it back.")).color(pal.txt_dim).size(11.0));
+                                // Its note, if it has one.
+                                let note = highlights.iter().find(|h| h.id == id).map(|h| h.note.clone()).unwrap_or_default();
+                                if !note.is_empty() {
+                                    ui.set_max_width(280.0);
+                                    ui.horizontal_top(|ui| {
+                                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        icon::draw(ui.painter(), Icon::Note, ir, pal.txt_dim);
+                                        ui.add(egui::Label::new(egui::RichText::new(clip_chars(&note, 400)).color(pal.txt).size(13.0)).wrap());
+                                    });
+                                    ui.add_space(8.0);
                                 }
-                                ui.add_space(8.0);
+                                let h = if mobile { 40.0 } else { 28.0 };
                                 ui.horizontal(|ui| {
-                                    let del = egui::Button::new(egui::RichText::new(tr("Delete")).color(Color32::WHITE)).fill(DANGER).corner_radius(CornerRadius::same(6));
+                                    let label = if note.is_empty() { tr("Add note") } else { tr("Edit note") };
+                                    let write = egui::Button::new(egui::RichText::new(label).color(pal.txt)).min_size(Vec2::new(0.0, h)).corner_radius(CornerRadius::same(6));
+                                    if ui.add(write).clicked() {
+                                        note_for = Some(id.clone());
+                                    }
+                                    let del = egui::Button::new(egui::RichText::new(tr("Delete")).color(Color32::WHITE)).fill(DANGER).min_size(Vec2::new(0.0, h)).corner_radius(CornerRadius::same(6));
                                     if ui.add(del).clicked() {
                                         confirm = true;
                                     }
-                                    if ui.add(egui::Button::new(tr("Cancel")).corner_radius(CornerRadius::same(6))).clicked() {
+                                    if ui.add(egui::Button::new(tr("Cancel")).min_size(Vec2::new(0.0, h)).corner_radius(CornerRadius::same(6))).clicked() {
                                         cancel = true;
                                     }
                                 });
+                                if !mobile {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(tr("Ctrl+Z brings it back.")).color(pal.txt_dim).size(11.0));
+                                }
                             });
                         });
                 });
@@ -4313,9 +4637,12 @@ impl Folio {
                     edits.push(Edit::Remove(hl.clone()));
                 }
                 reader.pending_delete = None;
-            } else if cancel {
+            } else if cancel || note_for.is_some() {
                 reader.pending_delete = None;
             }
+        }
+        if let Some(id) = note_for {
+            open_note = Some(OpenNote::Existing(id));
         }
 
         if let Some(wait) = wake_in {
@@ -4326,6 +4653,15 @@ impl Folio {
         }
         for e in edits {
             self.edit(e);
+        }
+        match open_note {
+            Some(OpenNote::Existing(id)) => {
+                if let Some(h) = self.data.highlights.get(&pdf_id).and_then(|v| v.iter().find(|h| h.id == id)).cloned() {
+                    self.start_note(h, false);
+                }
+            }
+            Some(OpenNote::New(h)) => self.start_note(h, true),
+            None => {}
         }
         if let Some(b) = sign_out.new_box {
             self.open_pad(Some(b));
@@ -4343,6 +4679,8 @@ struct PageFrame<'a> {
     tool: ReaderTool,
     path: &'a str,
     hl_color: &'a str,
+    /// Ink and size for a new text box.
+    text_style: (&'a str, f32),
     highlights: &'a [PdfHighlight],
     tone: Tone,
     paper: Color32,
@@ -4370,13 +4708,15 @@ struct PageFrame<'a> {
     /// The saved signature, drawn in signing mode.
     signature: Option<&'a Signature>,
     sign_out: sign::SignOut,
+    /// A click asked to write a note.
+    open_note: Option<OpenNote>,
 }
 
 /// How a page responds to the pointer. In Pan mode it only takes clicks
 /// (links, taps), so drags fall through to the scroll area and move the page.
 fn page_sense(tool: ReaderTool) -> Sense {
     match tool {
-        ReaderTool::Pan => Sense::click(),
+        ReaderTool::Pan | ReaderTool::Note => Sense::click(),
         _ => Sense::click_and_drag(),
     }
 }
@@ -4405,13 +4745,52 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     };
     let hover_link = resp.hover_pos().and_then(link_at);
     let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at) } else { None };
+    let (on_link, link_clicked) = (hover_link.is_some(), clicked_link.is_some());
     if let Some(t) = hover_link {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if let LinkTarget::Url(u) = t {
             resp.clone().on_hover_text(u);
         }
     }
-    if clicked_link.is_some() {
+    // Notes pinned to the page open with a click, whatever the tool.
+    let pin_at = |pos: Pos2| {
+        highlights
+            .iter()
+            .filter(|h| h.kind == MarkKind::Note && h.page == idx + 1)
+            .rev()
+            .find(|h| {
+                // A fingertip needs 44 points.
+                let r = pin_screen_rect(h, rect, disp, zoom);
+                r.expand(if mobile { ((44.0 - r.width()) / 2.0).max(4.0) } else { 4.0 }).contains(pos)
+            })
+            .map(|h| h.id.clone())
+    };
+    // Which highlight (if any) is under a screen position?
+    let over_highlight = |pos: Pos2| -> Option<String> {
+        let fx = (pos.x - rect.left()) / disp.x;
+        let fy = (pos.y - rect.top()) / disp.y;
+        highlights
+            .iter()
+            .filter(|h| h.kind.is_highlight() && h.page == idx + 1)
+            .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
+            .map(|h| h.id.clone())
+    };
+    let hover_pin = resp.hover_pos().and_then(pin_at);
+    let clicked_pin = if resp.clicked() { resp.interact_pointer_pos().and_then(pin_at) } else { None };
+    let pin_clicked = clicked_pin.is_some();
+    // A note shows when hovered (desktop; a tap opens it on a phone).
+    if !mobile && !resp.dragged() {
+        let hovered = hover_pin.clone().or_else(|| resp.hover_pos().and_then(over_highlight));
+        if let Some(note) = hovered.and_then(|id| highlights.iter().find(|h| h.id == id)).map(|h| h.note.as_str()).filter(|n| !n.is_empty()) {
+            resp.clone().on_hover_ui(|ui| {
+                ui.set_max_width(320.0);
+                ui.add(egui::Label::new(clip_chars(note, 600)).wrap());
+            });
+        }
+    }
+    if let Some(id) = clicked_pin {
+        f.open_note = Some(OpenNote::Existing(id));
+    } else if clicked_link.is_some() {
         f.follow_link = clicked_link;
     } else if mobile && tool == ReaderTool::Pan && resp.clicked() {
         // In the book layout a tap near either edge turns the
@@ -4485,7 +4864,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     }
 
     // draw stored highlights for this page
-    for hl in highlights.iter().filter(|h| h.page == idx + 1) {
+    for hl in highlights.iter().filter(|h| h.kind.is_highlight() && h.page == idx + 1) {
         let col = parse_hex(&hl.color).gamma_multiply(0.42);
         for r in &hl.rects {
             let hr = Rect::from_min_size(
@@ -4493,6 +4872,44 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 Vec2::new(r.w * disp.x, r.h * disp.y),
             );
             p.rect_filled(hr, CornerRadius::same(2), col);
+        }
+        // A highlight with a note wears a small note mark at its start.
+        if let (false, Some(r)) = (hl.note.is_empty(), hl.rects.first()) {
+            let s = (11.0 * zoom).clamp(12.0, 18.0);
+            let at = Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y);
+            let badge = Rect::from_center_size(at + Vec2::new(-s * 0.15, -s * 0.15), Vec2::splat(s));
+            p.rect_filled(badge, CornerRadius::same(3), parse_hex(&hl.color));
+            icon::draw(&p, Icon::Note, badge.shrink(s * 0.18), Color32::from_black_alpha(200));
+        }
+    }
+    // Notes pinned to the page.
+    for hl in highlights.iter().filter(|h| h.kind == MarkKind::Note && h.page == idx + 1) {
+        let r = pin_screen_rect(hl, rect, disp, zoom);
+        let col = parse_hex(&hl.color);
+        let radius = CornerRadius::same((r.width() * 0.22) as u8);
+        p.rect_filled(r.translate(Vec2::new(0.0, 1.5)), radius, Color32::from_black_alpha(55));
+        p.rect_filled(r, radius, col);
+        p.rect_stroke(r, radius, Stroke::new(1.0_f32, Color32::from_black_alpha(70)), egui::StrokeKind::Inside);
+        icon::draw(&p, Icon::Note, r.shrink(r.width() * 0.2), Color32::from_black_alpha(200));
+    }
+    // Text boxes: the text itself, on the page. With the text tool, a
+    // hairline shows each box (it can be moved or edited).
+    for hl in highlights.iter().filter(|h| h.kind == MarkKind::Text && h.page == idx + 1) {
+        let Some(mut r) = hl.rects.first().copied() else { continue };
+        if let Some(d) = reader.text_drag.as_ref().filter(|d| d.id == hl.id) {
+            (r.x, r.y) = (d.at.x, d.at.y);
+        }
+        let b = Rect::from_min_size(Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y), Vec2::new(r.w * disp.x, r.h * disp.y));
+        let px = hl.size.max(1.0) * zoom;
+        let col = parse_hex(&hl.color);
+        let tp = p.with_clip_rect(page_rect.intersect(clip));
+        for (i, line) in hl.note.split('\n').enumerate() {
+            let at = Pos2::new(b.left() + TEXT_PAD * px, b.top() + (TEXT_PAD + i as f32 * TEXT_LEAD) * px + (TEXT_LEAD - 1.0) * px * 0.5);
+            tp.text(at, egui::Align2::LEFT_TOP, line, egui::FontId::proportional(px), col);
+        }
+        if tool == ReaderTool::Text {
+            let hot = resp.hover_pos().is_some_and(|q| b.contains(q)) || reader.text_drag.as_ref().is_some_and(|d| d.id == hl.id);
+            p.rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0_f32, pal.accent.gamma_multiply(if hot { 0.9 } else { 0.4 })), egui::StrokeKind::Outside);
         }
     }
 
@@ -4543,24 +4960,110 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // the drag is consumed by the scroll area.
     if tool == ReaderTool::Sign {
         // Handled above.
-    } else if tool == ReaderTool::Pan {
+    } else if tool == ReaderTool::Text {
+        // Click empty page to write; click a box to edit it; drag one to
+        // move it.
+        let norm = |q: Pos2| Pos2::new((q.x - rect.left()) / disp.x, (q.y - rect.top()) / disp.y);
+        let box_at = |q: Pos2| {
+            let n = norm(q);
+            highlights
+                .iter()
+                .filter(|h| h.kind == MarkKind::Text && h.page == idx + 1)
+                .rev()
+                .find(|h| h.rects.first().is_some_and(|r| n.x >= r.x && n.x <= r.x + r.w && n.y >= r.y && n.y <= r.y + r.h))
+        };
+        if resp.hovered() && !resp.dragged() {
+            let on = resp.hover_pos().and_then(box_at).is_some();
+            ui.ctx().set_cursor_icon(if on { egui::CursorIcon::Grab } else if on_link || hover_pin.is_some() { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
+        }
+        if resp.drag_started() {
+            let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+            if let Some((h, q)) = from.and_then(|q| box_at(q).map(|h| (h, q))) {
+                let r = h.rects[0];
+                let n = norm(q);
+                reader.text_drag = Some(TextDrag { id: h.id.clone(), grab: Vec2::new(n.x - r.x, n.y - r.y), at: Pos2::new(r.x, r.y) });
+            }
+        }
+        if let (Some(d), Some(q)) = (reader.text_drag.as_mut(), resp.interact_pointer_pos()) {
+            if resp.dragged() {
+                if let Some(h) = highlights.iter().find(|h| h.id == d.id && h.page == idx + 1) {
+                    let r = h.rects[0];
+                    let n = norm(q);
+                    d.at = Pos2::new((n.x - d.grab.x).clamp(0.0, (1.0 - r.w).max(0.0)), (n.y - d.grab.y).clamp(0.0, (1.0 - r.h).max(0.0)));
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(d) = reader.text_drag.take() {
+                if let Some(h) = highlights.iter().find(|h| h.id == d.id) {
+                    let mut moved = h.clone();
+                    if let Some(r) = moved.rects.first_mut() {
+                        (r.x, r.y) = (d.at.x, d.at.y);
+                    }
+                    if (moved.rects[0].x - h.rects[0].x).abs() > 1e-4 || (moved.rects[0].y - h.rects[0].y).abs() > 1e-4 {
+                        f.edits.push(Edit::Change(h.clone(), moved));
+                    }
+                }
+            }
+        }
+        if resp.clicked() && !pin_clicked && !link_clicked {
+            if let Some(q) = resp.interact_pointer_pos() {
+                f.open_note = Some(match box_at(q) {
+                    Some(h) => OpenNote::Existing(h.id.clone()),
+                    None => {
+                        // The text starts where the click was.
+                        let (color, size) = f.text_style;
+                        let n = norm(q);
+                        let x = (n.x - TEXT_PAD * size / w_pts).clamp(0.0, 0.98);
+                        let y = (n.y - (TEXT_PAD + TEXT_LEAD * 0.5) * size / h_pts).clamp(0.0, 0.98);
+                        OpenNote::New(PdfHighlight {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            page: idx + 1,
+                            rects: vec![HighlightRect { x, y, w: 0.0, h: 0.0 }],
+                            color: color.to_string(),
+                            kind: MarkKind::Text,
+                            size,
+                            ..Default::default()
+                        })
+                    }
+                });
+            }
+        }
+    } else if tool == ReaderTool::Note {
+        // A click on a highlight writes on it; anywhere else pins a note.
         if resp.hovered() {
+            let on = hover_pin.is_some() || on_link || resp.hover_pos().and_then(over_highlight).is_some();
+            ui.ctx().set_cursor_icon(if on { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Cell });
+        }
+        if resp.clicked() && !pin_clicked && !link_clicked {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                f.open_note = Some(match over_highlight(pos) {
+                    Some(id) => OpenNote::Existing(id),
+                    None => {
+                        let (w, h) = (PIN_PTS / w_pts, PIN_PTS / h_pts);
+                        let x = ((pos.x - rect.left()) / disp.x - w / 2.0).clamp(0.0, (1.0 - w).max(0.0));
+                        let y = ((pos.y - rect.top()) / disp.y - h / 2.0).clamp(0.0, (1.0 - h).max(0.0));
+                        OpenNote::New(PdfHighlight {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            page: idx + 1,
+                            rects: vec![HighlightRect { x, y, w, h }],
+                            color: hl_color.to_string(),
+                            kind: MarkKind::Note,
+                            ..Default::default()
+                        })
+                    }
+                });
+            }
+        }
+    } else if tool == ReaderTool::Pan {
+        if resp.hovered() && hover_pin.is_none() {
             let down = ui.input(|i| i.pointer.primary_down());
             ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         }
     }
     // text interaction: I-beam cursor, drag-select, word-select, hit-testing
     else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
-        // Which stored highlight (if any) is under a page-point position?
-        let over_highlight = |pos: Pos2| -> Option<String> {
-            let fx = (pos.x - rect.left()) / disp.x;
-            let fy = (pos.y - rect.top()) / disp.y;
-            highlights
-                .iter()
-                .filter(|h| h.page == idx + 1)
-                .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
-                .map(|h| h.id.clone())
-        };
         // Pointer position → caret index (0..=len) in page points.
         let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
         // A selection range → a highlight in normalised page coordinates.
@@ -4573,13 +5076,14 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 .collect(),
             color: color.to_string(),
             text: selection_text(chars, a, b).split_whitespace().collect::<Vec<_>>().join(" "),
+            ..Default::default()
         };
 
         // Desktop-style cursor: I-beam over text, hand over a highlight.
         if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         } else if resp.hovered() {
-            let on_hl = resp.hover_pos().and_then(&over_highlight).is_some();
+            let on_hl = hover_pin.is_some() || resp.hover_pos().and_then(over_highlight).is_some();
             ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
         }
 
@@ -4616,7 +5120,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                     f.new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
                 }
             }
-        } else if resp.clicked() {
+        } else if resp.clicked() && !pin_clicked {
             // Click a highlight → ask for confirmation near the
             // cursor; click empty text → clear the selection.
             if let Some(pos) = resp.interact_pointer_pos() {
@@ -4884,38 +5388,59 @@ fn side_pages(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, tone: Tone) -> Vec<R
     reqs
 }
 
-/// The Highlights tab: every highlight in reading order with its text; click
-/// to jump to it, right-click to delete. Returns an edit to apply.
-fn side_highlights(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, hls: &[PdfHighlight]) -> Option<Edit> {
+/// The Notes and highlights tab: everything marked in reading order, with
+/// its text and note; click to jump to it, right-click (long-press) to write
+/// a note or delete. Returns an edit to apply, and a note to open.
+fn side_highlights(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, hls: &[PdfHighlight]) -> (Option<Edit>, Option<String>) {
     if hls.is_empty() {
         ui.add_space(20.0);
         ui.vertical_centered(|ui| {
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-            icon::draw(ui.painter(), Icon::Marker, ir, pal.txt_dim.gamma_multiply(0.6));
+            icon::draw(ui.painter(), Icon::Note, ir, pal.txt_dim.gamma_multiply(0.6));
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(tr("No highlights yet")).color(pal.txt_dim).size(12.0));
+            ui.label(egui::RichText::new(tr("No notes or highlights yet")).color(pal.txt_dim).size(12.0));
             ui.add_space(2.0);
-            ui.add(egui::Label::new(egui::RichText::new(tr("Pick the marker and drag over text.")).color(pal.txt_dim.gamma_multiply(0.75)).size(11.0)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(tr("Drag over text with the marker, or tap the page with the note or text tool.")).color(pal.txt_dim.gamma_multiply(0.75)).size(11.0)).wrap());
         });
-        return None;
+        return (None, None);
     }
     let mut sorted: Vec<&PdfHighlight> = hls.iter().collect();
     let top = |h: &PdfHighlight| h.rects.iter().map(|q| q.y).fold(f32::MAX, f32::min);
     sorted.sort_by(|a, b| a.page.cmp(&b.page).then(top(a).total_cmp(&top(b))));
-    let mut out = None;
+    let (mut out, mut note) = (None, None);
     egui::ScrollArea::vertical().id_salt("hl-list").auto_shrink([false, false]).show(ui, |ui| {
         for h in sorted {
-            let col = parse_hex(&h.color);
+            // Black ink would vanish on the dark theme.
+            let col = if h.color == TEXT_COLORS[0] { pal.txt_dim } else { parse_hex(&h.color) };
             let resp = egui::Frame::new()
                 .fill(pal.card)
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin { left: 12, right: 10, top: 8, bottom: 8 })
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new(trf!("Page {p}", p = h.page)).color(pal.txt_dim).size(10.5).strong());
-                    let text = if h.text.is_empty() { tr("(highlight)").to_string() } else { h.text.clone() };
-                    let clipped: String = if text.chars().count() > 220 { text.chars().take(219).collect::<String>() + "…" } else { text };
-                    ui.add(egui::Label::new(egui::RichText::new(clipped).color(pal.txt).size(12.0)).wrap());
+                    let head = match h.kind {
+                        MarkKind::Note => format!("{} · {}", trf!("Page {p}", p = h.page), tr("Note")),
+                        MarkKind::Text => format!("{} · {}", trf!("Page {p}", p = h.page), tr("Text box")),
+                        MarkKind::Highlight => trf!("Page {p}", p = h.page),
+                    };
+                    ui.label(egui::RichText::new(head).color(pal.txt_dim).size(10.5).strong());
+                    if h.kind.is_highlight() {
+                        let text = if h.text.is_empty() { tr("(highlight)").to_string() } else { h.text.clone() };
+                        let color = if h.note.is_empty() { pal.txt } else { pal.txt_dim };
+                        ui.add(egui::Label::new(egui::RichText::new(clip_chars(&text, 220)).color(color).size(12.0)).wrap());
+                    }
+                    if !h.note.is_empty() {
+                        if h.kind.is_highlight() {
+                            ui.add_space(3.0);
+                        }
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            let ic = if h.kind == MarkKind::Text { Icon::Text } else { Icon::Note };
+                            icon::draw(ui.painter(), ic, ir, if h.kind == MarkKind::Text { pal.txt_dim } else { col });
+                            ui.add(egui::Label::new(egui::RichText::new(clip_chars(&h.note, 400)).color(pal.txt).size(12.0)).wrap());
+                        });
+                    }
                 })
                 .response;
             // colour bar on the left edge
@@ -4934,7 +5459,21 @@ fn side_highlights(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, hls: &[PdfHighl
                 r.scroll_to = Some((h.page, (top(h) * h_pts).max(0.01)));
             }
             resp.context_menu(|ui| {
-                if ui.button(tr("Delete highlight")).clicked() {
+                let write = match h.kind {
+                    MarkKind::Text => tr("Edit text"),
+                    _ if h.note.is_empty() => tr("Add note"),
+                    _ => tr("Edit note"),
+                };
+                if ui.button(write).clicked() {
+                    note = Some(h.id.clone());
+                    ui.close_menu();
+                }
+                let del = match h.kind {
+                    MarkKind::Note => tr("Delete note"),
+                    MarkKind::Text => tr("Delete text box"),
+                    MarkKind::Highlight => tr("Delete highlight"),
+                };
+                if ui.button(del).clicked() {
                     out = Some(Edit::Remove(h.clone()));
                     ui.close_menu();
                 }
@@ -4942,7 +5481,7 @@ fn side_highlights(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, hls: &[PdfHighl
             ui.add_space(6.0);
         }
     });
-    out
+    (out, note)
 }
 
 // ── Reader helpers ──────────────────────────────────────────────────────────
@@ -5475,6 +6014,19 @@ fn close_find(worker: &Worker, r: &mut Reader) {
 
 /// Whether `h` is the highlight described by (0-based `page`, `rects`), within
 /// the rounding a round-trip through a PDF file introduces.
+/// Whether a mark read from the file is this one. A text box matches by
+/// where it starts (the file's box may be a little wider: see
+/// `Doc::save_with_highlights`).
+fn same_mark(h: &PdfHighlight, m: &crate::pdf::Mark) -> bool {
+    if h.kind != m.kind {
+        return false;
+    }
+    match (h.kind, h.rects.first(), m.rects.first()) {
+        (MarkKind::Text, Some(a), Some(b)) => h.page == m.page + 1 && (a.x - b[0]).abs() < 0.003 && (a.y - b[1]).abs() < 0.003,
+        _ => same_highlight(h, m.page, &m.rects),
+    }
+}
+
 fn same_highlight(h: &PdfHighlight, page: u32, rects: &[[f32; 4]]) -> bool {
     h.page == page + 1
         && h.rects.len() == rects.len()
@@ -5936,9 +6488,15 @@ fn dialog_header(ui: &mut egui::Ui, pal: &Pal, ic: Icon, accent: Color32, title:
 /// action (when enabled — but never a destructive one, which needs a
 /// deliberate click) and Escape cancels. Returns `(confirmed, cancelled)`.
 fn dialog_buttons(ui: &mut egui::Ui, pal: &Pal, primary: &str, enabled: bool, danger: bool) -> (bool, bool) {
+    dialog_buttons_ex(ui, pal, primary, enabled, danger, true)
+}
+
+/// `dialog_buttons`, where Enter confirms only if `enter_ok` (not while
+/// writing several lines).
+fn dialog_buttons_ex(ui: &mut egui::Ui, pal: &Pal, primary: &str, enabled: bool, danger: bool, enter_ok: bool) -> (bool, bool) {
     ui.add_space(16.0);
     let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-    let mut ok = enabled && enter && !danger;
+    let mut ok = enabled && enter && enter_ok && !danger;
     let mut cancel = esc;
     let (fill, text) = if danger { (DANGER, Color32::WHITE) } else { (pal.accent, Color32::BLACK) };
     if platform::is_mobile() {

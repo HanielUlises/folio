@@ -5,6 +5,7 @@
 //! book — pages, text and bounds are then read straight from the parsed
 //! document with no re-parsing per page, which keeps scrolling fast.
 
+use crate::model::{MarkKind, TEXT_LEAD, TEXT_PAD};
 use pdfium_render::prelude::*;
 use std::path::PathBuf;
 
@@ -419,7 +420,7 @@ impl Doc {
     /// — otherwise pdfium would bake them into the page image as well and every
     /// highlight would show twice (and could no longer be removed). The file on
     /// disk is untouched; `save_with_highlights` writes them back.
-    pub fn take_folio_highlights(&self) -> Vec<(u32, Vec<[f32; 4]>, String)> {
+    pub fn take_folio_highlights(&self) -> Vec<Mark> {
         let mut out = Vec::new();
         let pages = self.inner.pages();
         for index in 0..self.page_count {
@@ -433,23 +434,34 @@ impl Doc {
             let frame = PageFrame::of(self, &page);
             let mut doomed = Vec::new();
             for (i, annot) in page.annotations().iter().enumerate() {
-                if annot.annotation_type() != PdfPageAnnotationType::Highlight
-                    || annot.creator().as_deref() != Some(FOLIO_AUTHOR)
-                {
+                let kind = match annot.annotation_type() {
+                    PdfPageAnnotationType::Highlight => MarkKind::Highlight,
+                    PdfPageAnnotationType::Text => MarkKind::Note,
+                    PdfPageAnnotationType::Stamp => MarkKind::Text,
+                    _ => continue,
+                };
+                if annot.creator().as_deref() != Some(FOLIO_AUTHOR) {
                     continue;
                 }
-                let rects: Vec<[f32; 4]> = annot
-                    .attachment_points()
-                    .iter()
-                    .map(|q| frame.quad_to_norm(&q))
-                    .filter(|r| r[2] > 0.0 && r[3] > 0.0)
-                    .collect();
-                let color = annot
-                    .stroke_color()
-                    .map(|c| format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue()))
-                    .unwrap_or_else(|_| "#f9e04b".to_string());
+                let rects: Vec<[f32; 4]> = if kind.is_highlight() {
+                    annot.attachment_points().iter().map(|q| frame.quad_to_norm(&q)).collect()
+                } else {
+                    // A note or text box: the box it sits in.
+                    annot.bounds().map(|b| vec![frame.quad_to_norm(&PdfQuadPoints::from_rect(&b))]).unwrap_or_default()
+                };
+                let rects: Vec<[f32; 4]> = rects.into_iter().filter(|r| r[2] > 0.0 && r[3] > 0.0).collect();
+                let color = annot_color(&annot).unwrap_or_else(|| "#f9e04b".to_string());
+                let note = annot.contents().unwrap_or_default();
+                // A text box's font size follows from its height.
+                let size = match (kind, rects.first()) {
+                    (MarkKind::Text, Some(r)) => {
+                        let lines = note.split('\n').count().max(1) as f32;
+                        (r[3] * frame.display().1 / (lines * TEXT_LEAD + 2.0 * TEXT_PAD)).max(1.0)
+                    }
+                    _ => 0.0,
+                };
                 if !rects.is_empty() {
-                    out.push((index, rects, color));
+                    out.push(Mark { page: index, rects, color, note, kind, size });
                 }
                 doomed.push(i);
             }
@@ -464,15 +476,15 @@ impl Doc {
         out
     }
 
-    /// Serialise the document with `highlights` added as standard PDF
-    /// highlight annotations, so they show up in any PDF viewer. Each entry is
-    /// `(page, normalised display-space rects, #rrggbb colour)`. The in-memory
-    /// document is restored afterwards, so the overlay stays the only copy
-    /// Folio draws.
-    pub fn save_with_highlights(&self, highlights: &[(u32, Vec<[f32; 4]>, String)]) -> Result<Vec<u8>, String> {
+    /// Serialise the document with `marks` added as standard PDF annotations
+    /// (highlights, with their notes as comments, and sticky notes), so they
+    /// show up in any PDF viewer. The in-memory document is restored
+    /// afterwards, so the overlay stays the only copy Folio draws.
+    pub fn save_with_highlights(&mut self, marks: &[Mark]) -> Result<Vec<u8>, String> {
+        let font = self.inner.fonts_mut().helvetica();
         let pages = self.inner.pages();
         let mut touched: Vec<u32> = Vec::new();
-        for (index, rects, color) in highlights {
+        for Mark { page: index, rects, color, note, kind, size } in marks {
             if rects.is_empty() || *index >= self.page_count {
                 continue;
             }
@@ -480,6 +492,66 @@ impl Doc {
             page.set_content_regeneration_strategy(PdfPageContentRegenerationStrategy::Manual);
             let frame = PageFrame::of(self, &page);
             let color = PdfColor::from_hex(color).unwrap_or(PdfColor::new(0xf9, 0xe0, 0x4b, 255));
+            if *kind == MarkKind::Text {
+                // A stamp that draws the text, so any viewer shows it; its
+                // contents keep the text itself for Folio.
+                let err = |e: PdfiumError| format!("{e:?}");
+                let (dw, dh) = frame.display();
+                let size = size.max(1.0);
+                let pad = TEXT_PAD * size;
+                let mut lines = Vec::new();
+                let mut widest = 0.0f32;
+                for (i, line) in note.split('\n').enumerate() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let obj = PdfPageTextObject::new(&self.inner, line, font, PdfPoints::new(size)).map_err(err)?;
+                    widest = widest.max(obj.width().map(|w| w.value).unwrap_or(0.0));
+                    lines.push((i, obj));
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                // Wide enough for the text in this font (the reader's own
+                // font may be a little narrower).
+                let mut r = rects[0];
+                r[2] = r[2].max((widest + 2.0 * pad) / dw).min(1.0 - r[0]);
+                let q = frame.norm_to_quad(r);
+                let (l, rt) = (q.left().value, q.right().value);
+                let (b, t) = (q.bottom().value, q.top().value);
+                let mut annot = page.annotations_mut().create_stamp_annotation().map_err(err)?;
+                annot.set_bounds(PdfRect::new_from_values(b, l, t, rt)).map_err(err)?;
+                annot.set_contents(note).map_err(err)?;
+                annot.set_stroke_color(color).map_err(err)?;
+                annot.set_creator(FOLIO_AUTHOR).map_err(err)?;
+                let _ = annot.set_is_printed(true);
+                for (i, mut obj) in lines {
+                    // Baseline of line i, in display space.
+                    let x = r[0] * dw + pad;
+                    let y = r[1] * dh + pad + (i as f32 * TEXT_LEAD + 0.95) * size;
+                    let (u, v) = frame.to_user(x, y);
+                    obj.set_fill_color(color).map_err(err)?;
+                    if frame.rot != 0 {
+                        obj.rotate_counter_clockwise_degrees(frame.rot as f32).map_err(err)?;
+                    }
+                    obj.translate(PdfPoints::new(u), PdfPoints::new(v)).map_err(err)?;
+                    annot.objects_mut().add_text_object(obj).map_err(err)?;
+                }
+                touched.push(*index);
+                continue;
+            }
+            if *kind == MarkKind::Note {
+                let q = frame.norm_to_quad(rects[0]);
+                let (l, r) = (q.left().value, q.right().value);
+                let (b, t) = (q.bottom().value, q.top().value);
+                let mut annot = page.annotations_mut().create_text_annotation(note).map_err(|e| format!("{e:?}"))?;
+                annot.set_bounds(PdfRect::new_from_values(b, l, t, r)).map_err(|e| format!("{e:?}"))?;
+                annot.set_stroke_color(color).map_err(|e| format!("{e:?}"))?;
+                annot.set_creator(FOLIO_AUTHOR).map_err(|e| format!("{e:?}"))?;
+                let _ = annot.set_is_printed(true);
+                touched.push(*index);
+                continue;
+            }
             let mut annot = page
                 .annotations_mut()
                 .create_highlight_annotation()
@@ -501,6 +573,9 @@ impl Doc {
                 .map_err(|e| format!("{e:?}"))?;
             annot.set_stroke_color(color).map_err(|e| format!("{e:?}"))?;
             annot.set_creator(FOLIO_AUTHOR).map_err(|e| format!("{e:?}"))?;
+            if !note.is_empty() {
+                annot.set_contents(note).map_err(|e| format!("{e:?}"))?;
+            }
             let _ = annot.set_is_printed(true);
             touched.push(*index);
         }
@@ -658,6 +733,36 @@ impl Doc {
 /// Author ("T") recorded on highlight annotations Folio writes, so it can tell
 /// its own annotations apart from ones made in other applications.
 const FOLIO_AUTHOR: &str = "Folio";
+
+/// An annotation's colour as `#rrggbb`. pdfium-render's `stroke_color()`
+/// crashes on an annotation that carries its own appearance (a text box
+/// always does; another app may add one to a highlight), so for those the
+/// colour comes from what the appearance draws.
+fn annot_color(annot: &PdfPageAnnotation) -> Option<String> {
+    let hex = |c: PdfColor| format!("#{:02x}{:02x}{:02x}", c.red(), c.green(), c.blue());
+    let objects = annot.objects();
+    if objects.len() > 0 {
+        return objects.iter().find_map(|o| o.fill_color().ok().filter(|c| c.alpha() > 0)).map(hex);
+    }
+    annot.stroke_color().ok().map(hex)
+}
+
+/// A highlight, note or text box as written into (and read back from) a PDF.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mark {
+    /// 0-based page.
+    pub page: u32,
+    /// Normalised display-space rects `[x, y, w, h]`: the highlighted lines,
+    /// or for a note or text box the one box it sits in.
+    pub rects: Vec<[f32; 4]>,
+    /// `#rrggbb`.
+    pub color: String,
+    /// The note written on it; for a note or text box, its text.
+    pub note: String,
+    pub kind: MarkKind,
+    /// A text box's font size, in points.
+    pub size: f32,
+}
 
 /// Lower-case a search query and collapse its whitespace, matching how
 /// [`Doc::find_in_page`] normalises page text.

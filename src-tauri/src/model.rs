@@ -64,7 +64,42 @@ pub struct HighlightRect {
     pub h: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// What a mark on a page is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkKind {
+    /// Highlighted text.
+    #[default]
+    Highlight,
+    /// A sticky note pinned to a spot.
+    Note,
+    /// Text written on the page itself.
+    Text,
+}
+
+impl MarkKind {
+    pub fn is_highlight(&self) -> bool {
+        *self == MarkKind::Highlight
+    }
+}
+
+/// Text box layout, in multiples of its font size: the space around the
+/// text, and from one line to the next. Shared by the reader and the PDF
+/// writer so a box is the same size in both.
+pub const TEXT_PAD: f32 = 0.3;
+pub const TEXT_LEAD: f32 = 1.25;
+
+/// Height in points of a text box of `lines` lines at `size` points.
+pub fn text_box_height(lines: usize, size: f32) -> f32 {
+    (lines.max(1) as f32 * TEXT_LEAD + 2.0 * TEXT_PAD) * size
+}
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+/// A highlight of text, a note pinned to a spot, or a text box.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PdfHighlight {
     pub id: String,
     pub page: u32,
@@ -73,6 +108,16 @@ pub struct PdfHighlight {
     /// The highlighted text, shown in the reader's Highlights list.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// A note written on it; for a pinned note or text box, its text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// A highlight, a note or a text box. For the last two `rects` holds
+    /// the one box it sits in.
+    #[serde(default, skip_serializing_if = "MarkKind::is_highlight")]
+    pub kind: MarkKind,
+    /// A text box's font size, in points.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub size: f32,
 }
 
 /// Where the reader left a document, restored the next time it is opened.

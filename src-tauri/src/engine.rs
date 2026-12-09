@@ -23,7 +23,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
 /// A highlight to write into a saved PDF: `(0-based page, normalised display
 /// rects [x, y, w, h], #rrggbb colour)`.
-pub type SaveHighlight = (u32, Vec<[f32; 4]>, String);
+pub type SaveHighlight = crate::pdf::Mark;
 
 /// One search match: the display-space rectangles (points) it covers.
 pub type MatchRects = Vec<(f32, f32, f32, f32)>;
@@ -504,14 +504,14 @@ fn ensure_open<'a>(
     engine: &Engine,
     open: &'a mut Option<(String, Doc)>,
     path: &str,
-) -> Result<&'a Doc, String> {
+) -> Result<&'a mut Doc, String> {
     let need = !matches!(open, Some((p, _)) if p == path);
     if need {
         let doc = engine.open(path)?;
         doc.take_folio_highlights();
         *open = Some((path.to_string(), doc));
     }
-    Ok(&open.as_ref().unwrap().1)
+    Ok(&mut open.as_mut().unwrap().1)
 }
 
 /// The open document, if it is the one at `path`.
@@ -673,6 +673,13 @@ mod tests {
             })
             .expect("document opened with a page count");
         assert!(page_count > 0, "document has pages");
+        let page_h = opened
+            .iter()
+            .find_map(|r| match r {
+                Res::Opened { first_size, .. } => Some(first_size.1),
+                _ => None,
+            })
+            .unwrap_or(792.0);
 
         // Render page 0 → non-empty image.
         worker.send(Req::Render { path: path.clone(), page: 0, scale: 1.0, prefetch: false, tone: Tone::Normal });
@@ -730,8 +737,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("annotated.pdf").to_string_lossy().into_owned();
         let rect = [0.12f32, 0.2, 0.3, 0.04];
-        let hl: SaveHighlight = (0, vec![rect, [0.12, 0.25, 0.2, 0.04]], "#7de87d".to_string());
-        worker.send(Req::Save { path: path.clone(), dest: copy.clone(), highlights: vec![hl] });
+        let hl = SaveHighlight { page: 0, rects: vec![rect, [0.12, 0.25, 0.2, 0.04]], color: "#7de87d".into(), note: "Check this — ¿sí?\nSecond line".into(), ..Default::default() };
+        let pin_rect = [0.5f32, 0.6, 0.03, 0.025];
+        let pin = SaveHighlight { page: 0, rects: vec![pin_rect], color: "#6cb4ff".into(), note: "A note on the page".into(), kind: crate::model::MarkKind::Note, size: 0.0 };
+        // A text box of two lines at 14 pt: its height follows the shared layout.
+        let tb_h = crate::model::text_box_height(2, 14.0);
+        let tb = SaveHighlight { page: 0, rects: vec![[0.1, 0.7, 0.5, 0.0]], color: "#1d4ed8".into(), note: "Written on the page\nsegunda línea".into(), kind: crate::model::MarkKind::Text, size: 14.0 };
+        let tb = {
+            let mut tb = tb;
+            tb.rects[0][3] = tb_h / page_h;
+            tb
+        };
+        worker.send(Req::Save { path: path.clone(), dest: copy.clone(), highlights: vec![hl, pin, tb] });
         let saved = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
         assert!(
             saved.iter().any(|r| matches!(r, Res::Saved { result: Ok(()), .. })),
@@ -748,13 +765,23 @@ mod tests {
                 .expect("import report")
         };
         let back = imported(&worker, &copy);
-        assert_eq!(back.len(), 1, "one highlight in the saved copy");
-        let (page, rects, color) = &back[0];
-        assert_eq!(*page, 0);
-        assert_eq!(color, "#7de87d");
-        assert_eq!(rects.len(), 2);
-        for (a, b) in rects[0].iter().zip(rect) {
-            assert!((a - b).abs() < 0.003, "rect survives the round trip: {rects:?}");
+        assert_eq!(back.len(), 3, "a highlight, a note and a text box in the saved copy: {back:?}");
+        let h = back.iter().find(|m| m.kind.is_highlight()).expect("the highlight");
+        assert_eq!(h.page, 0);
+        assert_eq!(h.color, "#7de87d");
+        assert_eq!(h.note, "Check this — ¿sí?\nSecond line", "the highlight's note survives");
+        assert_eq!(h.rects.len(), 2);
+        for (a, b) in h.rects[0].iter().zip(rect) {
+            assert!((a - b).abs() < 0.003, "rect survives the round trip: {:?}", h.rects);
+        }
+        let t = back.iter().find(|m| m.kind == crate::model::MarkKind::Text).expect("the text box");
+        assert_eq!((t.color.as_str(), t.note.as_str()), ("#1d4ed8", "Written on the page\nsegunda línea"));
+        assert!((t.size - 14.0).abs() < 0.2, "the text keeps its size: {}", t.size);
+        assert!((t.rects[0][0] - 0.1).abs() < 0.003 && (t.rects[0][1] - 0.7).abs() < 0.003, "the box stays put: {:?}", t.rects);
+        let n = back.iter().find(|m| m.kind == crate::model::MarkKind::Note).expect("the note");
+        assert_eq!((n.page, n.color.as_str(), n.note.as_str()), (0, "#6cb4ff", "A note on the page"));
+        for (a, b) in n.rects[0].iter().zip(pin_rect) {
+            assert!((a - b).abs() < 0.003, "the note stays where it was put: {:?}", n.rects);
         }
         // The original is untouched by saving a copy.
         assert!(imported(&worker, &path).is_empty(), "original has no Folio highlights");
