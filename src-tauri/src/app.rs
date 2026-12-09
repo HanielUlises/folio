@@ -585,10 +585,15 @@ pub struct Folio {
     /// mouse-wheel notches, and how far trackpad fingers moved (points).
     /// The book layout turns pages by these.
     wheel_raw: (Vec2, Vec2),
-    /// Desktop full screen while reading: the bars hide, and a small one
-    /// shows when the cursor nears the top.
+    /// Full screen while reading: the bars hide, and a small one shows when
+    /// the cursor nears the top, or (touch) when the page is tapped.
     full: bool,
     full_since: f64,
+    /// The full-screen bar was tapped open and stays until tapped away.
+    full_dock: bool,
+    /// The last pointer input came from a finger rather than a mouse: there
+    /// is no hover then, so nothing may rely on it.
+    touch: bool,
     /// The signature pad, when open.
     sign_pad: Option<sign::SignPad>,
     /// A signed copy was just saved (its library id): offer to share it.
@@ -698,6 +703,8 @@ impl Folio {
             wheel_raw: (Vec2::ZERO, Vec2::ZERO),
             full: false,
             full_since: 0.0,
+            full_dock: false,
+            touch: false,
             sign_pad: None,
             signed_done: None,
             organize: None,
@@ -1345,25 +1352,38 @@ impl Folio {
 
     /// Leave the reader for the library.
     /// Full screen: a small bar of icons (tools, contents, leave full screen)
-    /// that slides down while the cursor is near the top of the screen.
+    /// that slides down while the cursor is near the top of the screen. A
+    /// finger can't hover, so on a touch screen a tap on the page (or on the
+    /// top edge) opens it and it stays until the next tap.
     fn ui_full_bar(&mut self, ctx: &egui::Context, now: f64, want_full: &mut Option<bool>, toggle_outline: &mut bool) {
         let pal = self.pal;
         let id = egui::Id::new("full-bar");
         let screen = ctx.screen_rect();
-        let pointer = ctx.input(|i| i.pointer.hover_pos());
         let last = ctx.data(|d| d.get_temp::<Rect>(id));
-        let near = pointer.is_some_and(|p| p.y < screen.top() + 60.0 || last.is_some_and(|r| r.expand(16.0).contains(p)));
+        let near = if self.touch {
+            // A finger touching the top edge opens it.
+            let edge = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten());
+            if edge.is_some_and(|p| p.y < screen.top() + 48.0) {
+                self.full_dock = true;
+            }
+            false
+        } else {
+            let pointer = ctx.input(|i| i.pointer.hover_pos());
+            pointer.is_some_and(|p| p.y < screen.top() + 60.0 || last.is_some_and(|r| r.expand(16.0).contains(p)))
+        };
         // Shown for a moment on entering, so it's clear where it lives.
         let fresh = now - self.full_since < 2.0;
         if fresh {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh, 0.18);
+        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh || self.full_dock, 0.18);
         if t <= 0.0 {
             ctx.data_mut(|d| d.remove::<Rect>(id));
             return;
         }
         let outline = self.show_outline;
+        // Fingertip-sized buttons when used by touch.
+        let sz = if self.touch { 44.0 } else { 32.0 };
         let Some(r) = &mut self.reader else { return };
         let active_bg = pal.accent.gamma_multiply(0.32);
         let out = egui::Area::new(id)
@@ -1380,7 +1400,7 @@ impl Folio {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            if icon::toggle(ui, Icon::Contents, 32.0, pal.txt, active_bg, pal.card_hov, outline).on_hover_text(tr("Contents")).clicked() {
+                            if icon::toggle(ui, Icon::Contents, sz, pal.txt, active_bg, pal.card_hov, outline).on_hover_text(tr("Contents")).clicked() {
                                 *toggle_outline = true;
                             }
                             ui.separator();
@@ -1391,12 +1411,12 @@ impl Folio {
                                 (ReaderTool::Note, Icon::Note, tip("Note", "4")),
                                 (ReaderTool::Text, Icon::Text, tip("Text box", "5")),
                             ] {
-                                if icon::toggle(ui, ic, 32.0, pal.txt, active_bg, pal.card_hov, r.tool == tool).on_hover_text(tip).clicked() {
+                                if icon::toggle(ui, ic, sz, pal.txt, active_bg, pal.card_hov, r.tool == tool).on_hover_text(tip).clicked() {
                                     r.tool = tool;
                                 }
                             }
                             ui.separator();
-                            if icon::button(ui, Icon::Minimize, 32.0, pal.txt, pal.card_hov).on_hover_text(tip("Leave full screen", "Esc")).clicked() {
+                            if icon::button(ui, Icon::Minimize, sz, pal.txt, pal.card_hov).on_hover_text(tip("Leave full screen", "Esc")).clicked() {
                                 *want_full = Some(false);
                             }
                         });
@@ -1422,6 +1442,9 @@ impl Folio {
     fn set_full(&mut self, ctx: &egui::Context, on: bool) {
         self.full = on;
         self.full_since = ctx.input(|i| i.time);
+        self.full_dock = false;
+        // The touch layout has no full-screen bar: it hides its own bars.
+        self.m_immersive = on && self.mobile;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
@@ -2075,8 +2098,27 @@ impl eframe::App for Folio {
                 } else {
                     self.show_outline = self.outline_wide;
                 }
+                // Turned upright while in full screen: keep reading without
+                // bars; turned back, show where the full-screen bar lives.
+                if self.full {
+                    self.m_immersive = compact;
+                    self.full_dock = false;
+                    self.full_since = ctx.input(|i| i.time);
+                }
                 ctx.request_repaint();
             }
+        }
+        // Finger or mouse? Touches also arrive as pointer events, so a touch
+        // in this frame wins.
+        let (touched, moved) = ctx.input(|i| {
+            let touched = i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            let moved = i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }));
+            (touched, moved)
+        });
+        if touched {
+            self.touch = true;
+        } else if moved {
+            self.touch = false;
         }
         // Drain any trackpad pinch that arrived since the last frame. Done every
         // frame (not only in the reader) so factors never pile up in the channel
@@ -2193,6 +2235,10 @@ impl eframe::App for Folio {
         // While files hover over the window, show a drop hint.
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
+        // Full screen is for reading: leaving the reader leaves it too.
+        if self.full && !matches!(self.view, View::Reader) {
+            self.set_full(ctx, false);
+        }
         if self.mobile {
             // Keep clear of Android's status and navigation bars (apps are
             // drawn edge to edge underneath them).
@@ -2213,10 +2259,6 @@ impl eframe::App for Folio {
         // top bar
         let mut want_open = false;
         let mut want_library = false;
-        // Full screen is for reading: leaving the reader leaves it too.
-        if self.full && !matches!(self.view, View::Reader) {
-            self.set_full(ctx, false);
-        }
         let bars = !self.full;
         egui::TopBottomPanel::top("topbar")
             .exact_height(44.0)
@@ -3764,17 +3806,28 @@ impl Folio {
                 want_share = Some(true);
             }
             want_sign |= a.sign;
+            // A narrow desktop window still has a window to fill.
+            let mut want_full = a.full;
+            if !platform::is_phone() && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+                want_full = Some(!self.full);
+            }
             // Back (Escape on Android) closes the find bar, a pending
             // delete or the selection first (handled below), then the document.
             let back = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let busy = self.reader.as_ref().is_some_and(|r| r.find.open || r.pending_delete.is_some() || r.selection.is_some());
             if back && !busy && !self.show_outline && self.browser.is_none() && !self.modal_open() {
-                if self.m_immersive {
+                if self.full {
+                    // Escape leaves full screen before anything else.
+                    want_full = Some(false);
+                } else if self.m_immersive {
                     // First Back brings the bars back.
                     self.m_immersive = false;
                 } else {
                     want_close = true;
                 }
+            }
+            if let Some(on) = want_full {
+                self.set_full(ctx, on);
             }
         } else {
         let mut want_full: Option<bool> = None;
@@ -4425,6 +4478,7 @@ impl Folio {
         let mut forced_offset = self.apply_scroll_zoom(ctx, viewport, now);
 
         let mobile = self.mobile;
+        let full = self.full;
         let Some(reader) = self.reader.as_mut() else { return };
         reader.viewport = viewport.size();
         reader.book = self.data.book;
@@ -4542,6 +4596,7 @@ impl Folio {
             requests: Vec::new(),
             follow_link: None,
             toggle_bars: false,
+            taps_bars: mobile || full,
             turn: 0,
             signature: signature.as_ref(),
             sign_out: sign::SignOut::default(),
@@ -4739,8 +4794,17 @@ impl Folio {
             let page_label = (!self.data.no_lever_page).then_some((top_visible_page, page_count));
             scroll_lever(ui, &pal, reader, view_rect, max_off, page_label, !mobile, now);
         }
-        if mobile && toggle_bars {
-            self.m_immersive = !self.m_immersive;
+        if toggle_bars {
+            if mobile {
+                self.m_immersive = !self.m_immersive;
+            } else {
+                // A finger on the top edge has opened the bar already.
+                let top = ctx.screen_rect().top() + 48.0;
+                let edge = self.touch && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y < top);
+                if !edge {
+                    self.full_dock = !self.full_dock;
+                }
+            }
         }
 
         if let Some(sel) = new_selection {
@@ -4876,6 +4940,9 @@ struct PageFrame<'a> {
     requests: Vec<Req>,
     follow_link: Option<LinkTarget>,
     toggle_bars: bool,
+    /// A tap on the page shows or hides the bars: the touch layout's, or
+    /// the full-screen bar.
+    taps_bars: bool,
     /// Book layout: a tap asked for the previous (-1) or next (1) page.
     turn: i32,
     /// The saved signature, drawn in signing mode.
@@ -4976,7 +5043,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         f.open_note = Some(OpenNote::Existing(id));
     } else if clicked_link.is_some() {
         f.follow_link = clicked_link;
-    } else if mobile && tool == ReaderTool::Pan && resp.clicked() {
+    } else if f.taps_bars && tool == ReaderTool::Pan && resp.clicked() {
         // In the book layout a tap near either edge turns the
         // page; anywhere else it hides or shows the bars.
         let x = resp.interact_pointer_pos().map(|p| p.x);

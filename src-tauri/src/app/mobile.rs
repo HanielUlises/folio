@@ -22,6 +22,8 @@ pub(super) struct ReaderActions {
     pub book: Option<bool>,
     pub share: bool,
     pub sign: bool,
+    /// Enter (true) or leave full screen: a desktop window only.
+    pub full: Option<bool>,
 }
 
 /// Height of the touch top bar.
@@ -875,6 +877,8 @@ impl Folio {
         let (can_undo, can_redo, fit, saving) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
         let book = self.data.book;
+        // A phone is always full screen; a narrow desktop window is not.
+        let full = (!platform::is_phone()).then_some(self.full);
         let mut close = false;
         let mut rename = false;
         let dismiss = bottom_sheet(ctx, &pal, "m-reader-menu", |ui| {
@@ -918,6 +922,12 @@ impl Folio {
             }
             if sheet_toggle(ui, &pal, Icon::Book, pal.txt, tr("Book layout"), book).clicked() {
                 a.book = Some(!book);
+            }
+            if let Some(on) = full {
+                if sheet_toggle(ui, &pal, Icon::Maximize, pal.txt, tr("Full screen"), on).clicked() {
+                    a.full = Some(!on);
+                    close = true;
+                }
             }
             sheet_section(ui, &pal, tr("Page colour"));
             ui.horizontal(|ui| {
