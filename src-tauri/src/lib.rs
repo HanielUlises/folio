@@ -55,12 +55,31 @@ pub fn run_desktop() -> eframe::Result<()> {
     integrate::ensure_registered();
 
     // `FOLIO_MOBILE=1` previews the touch layout in a phone-sized window.
-    let (size, min) = if platform::is_mobile() { ([412.0, 880.0], [320.0, 480.0]) } else { ([1440.0, 900.0], [900.0, 600.0]) };
+    // The desktop window can be as narrow as a phone: below a certain width it
+    // switches to the touch layout (see `Folio::update`).
+    let (size, min) = if platform::is_phone() { ([412.0, 880.0], [320.0, 480.0]) } else { ([1440.0, 900.0], [360.0, 480.0]) };
     let mut viewport = egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size(min).with_title("Folio");
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    let native_options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Matches `StartupWMClass` in the desktop entry, so the dock groups the
+    // window under Folio's launcher.
+    viewport = viewport.with_app_id("folio");
+    #[allow(unused_mut)]
+    let mut native_options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Linux: open the window through XWayland when it's there. On Wayland,
+    // winit draws its own bare title bar (GNOME draws none for Wayland apps),
+    // can't receive files dropped on the window, and copes poorly with the
+    // desktop's window management (tiling, maximise, a screen that rotates).
+    // As an X11 window, the desktop draws the title bar and handles all that.
+    // `FOLIO_WAYLAND=1` keeps the native Wayland window.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some() && std::env::var_os("FOLIO_WAYLAND").is_none() {
+        native_options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
 
     eframe::run_native("Folio", native_options, Box::new(move |cc| Ok(Box::new(app::Folio::new(cc, startup_open)))))
 }

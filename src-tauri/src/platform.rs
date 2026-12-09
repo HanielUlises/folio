@@ -19,7 +19,21 @@ pub fn builtin_picker() -> bool {
 
 /// True on a phone or tablet: use the touch layout.
 pub fn is_mobile() -> bool {
+    is_phone() || COMPACT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Running on a phone (or previewing one with `FOLIO_MOBILE=1`), as opposed
+/// to a desktop window that is merely narrow enough for the touch layout.
+pub fn is_phone() -> bool {
     cfg!(target_os = "android") || std::env::var_os("FOLIO_MOBILE").is_some()
+}
+
+static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A desktop window too narrow for the desktop layout (a laptop turned
+/// upright, a window tiled to a third of the screen) uses the touch layout.
+pub fn set_compact(on: bool) {
+    COMPACT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Where the file browser starts.

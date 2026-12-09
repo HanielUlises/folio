@@ -525,6 +525,9 @@ pub struct Folio {
     card_w: f32,
     show_sidebar: bool,
     show_outline: bool, // reader: table-of-contents panel
+    /// The desktop layout's `show_outline`, kept while a narrow window shows
+    /// the touch layout (where it would open the contents over the page).
+    outline_wide: bool,
     lib_layout: LibLayout,
     show_topics: bool, // sidebar: topics section expanded
     show_tags: bool,   // sidebar: tags section expanded
@@ -659,6 +662,7 @@ impl Folio {
             card_w: 156.0,
             show_sidebar: !mobile,
             show_outline: !mobile,
+            outline_wide: !mobile,
             lib_layout: LibLayout::Grouped,
             show_topics: true,
             show_tags: true,
@@ -2055,6 +2059,25 @@ impl eframe::App for Folio {
         #[cfg(debug_assertions)]
         debug_screenshot(ctx);
         let pal = self.pal;
+        // A narrow desktop window (a laptop turned upright, a window tiled to a
+        // third of the screen) gets the touch layout, and widening it brings the
+        // desktop one back. The gap between the two widths keeps it from
+        // flipping back and forth at the edge.
+        if !platform::is_phone() {
+            let w = ctx.screen_rect().width();
+            let compact = if self.mobile { w < COMPACT_OUT } else { w < COMPACT_IN };
+            if compact != self.mobile {
+                self.mobile = compact;
+                platform::set_compact(compact);
+                if compact {
+                    self.outline_wide = self.show_outline;
+                    self.show_outline = false;
+                } else {
+                    self.show_outline = self.outline_wide;
+                }
+                ctx.request_repaint();
+            }
+        }
         // Drain any trackpad pinch that arrived since the last frame. Done every
         // frame (not only in the reader) so factors never pile up in the channel
         // and fire late; `apply_scroll_zoom` consumes this when a doc is open.
@@ -5737,6 +5760,11 @@ fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
 
 /// Change the zoom keeping the content at `anchor` (px below the viewport
 /// top) fixed on screen. Returns the scroll offset to force this frame.
+/// Below this window width (points) a desktop window uses the touch layout…
+const COMPACT_IN: f32 = 700.0;
+/// …and above this one it goes back to the desktop layout.
+const COMPACT_OUT: f32 = 760.0;
+
 fn zoom_to(r: &mut Reader, new: f32, anchor: f32, anchor_x: f32, view_w: f32, now: f64) -> Option<f32> {
     let new = new.clamp(ZOOM_MIN, ZOOM_MAX);
     let old = r.zoom;

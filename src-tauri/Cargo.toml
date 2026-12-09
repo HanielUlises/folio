@@ -58,6 +58,9 @@ arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "=0.31", default-features = false, features = ["wayland", "x11"] }
+# Only for `EventLoopBuilderExtX11`: Folio opens its window through XWayland
+# (see `lib.rs`). Same version eframe uses.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 input = { version = "0.10", default-features = false, features = ["udev", "libinput_1_19"] }
 libc  = "0.2"
 
