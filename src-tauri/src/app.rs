@@ -314,6 +314,105 @@ fn color_dot(ui: &mut egui::Ui, pal: &Pal, hex: &str, cell: f32, chosen: bool) -
     resp
 }
 
+/// The tool's own controls: the marker's colours, the text box's ink and
+/// size, and Copy while text is selected. `below`: in the strip under the
+/// tool bar, where nothing needs separating from what comes before.
+fn tool_palette(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, do_copy: &mut bool, below: bool) {
+    let mut first = below;
+    let mut sep = |ui: &mut egui::Ui| {
+        if !first {
+            ui.separator();
+        }
+        first = false;
+    };
+    if matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note) {
+        sep(ui);
+        for c in HL_COLORS {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+            ui.painter().circle_filled(rect.center(), 8.0, parse_hex(c));
+            if &r.hl_color == c {
+                ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(2.0_f32, pal.txt));
+            }
+            if resp.clicked() {
+                r.hl_color = c.to_string();
+            }
+        }
+    }
+    if r.tool == ReaderTool::Text {
+        sep(ui);
+        for c in TEXT_COLORS {
+            if color_dot(ui, pal, c, 22.0, r.text_color == c).clicked() {
+                r.text_color = c.to_string();
+            }
+        }
+        ui.add_space(4.0);
+        for (sz, label) in TEXT_SIZES {
+            if size_chip(ui, pal, *sz, 26.0, r.text_size == *sz).on_hover_text(tr(label)).clicked() {
+                r.text_size = *sz;
+            }
+        }
+    }
+    if r.selection.as_ref().is_some_and(|s| !s.text.is_empty()) {
+        sep(ui);
+        if ui.button(tr("Copy")).clicked() {
+            *do_copy = true;
+        }
+    }
+}
+
+/// Whether `tool_palette` has anything to show.
+fn has_tool_palette(r: &Reader) -> bool {
+    matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note | ReaderTool::Text) || r.selection.as_ref().is_some_and(|s| !s.text.is_empty())
+}
+
+/// The paper swatches (normal, sepia, night), reversed for a right-to-left
+/// row so they still read in that order. Returns the one picked.
+fn tone_swatches(ui: &mut egui::Ui, pal: &Pal, cur: Tone, rtl: bool) -> Option<Tone> {
+    let mut tones = [
+        (Tone::Normal, Color32::WHITE, tr("Normal")),
+        (Tone::Sepia, Color32::from_rgb(0xf4, 0xec, 0xd8), tr("Sepia")),
+        (Tone::Night, Color32::from_rgb(0x1e, 0x1e, 0x21), tr("Night")),
+    ];
+    if rtl {
+        tones.reverse();
+    }
+    let mut picked = None;
+    for (t, fill, tip) in tones {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+        ui.painter().circle_filled(rect.center(), 8.0, fill);
+        ui.painter().circle_stroke(rect.center(), 8.0, Stroke::new(1.0_f32, pal.border));
+        if cur == t {
+            ui.painter().circle_stroke(rect.center(), 10.5, Stroke::new(1.8_f32, pal.accent));
+        }
+        if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            picked = Some(t);
+        }
+    }
+    picked
+}
+
+/// Measured widths (points) of the desktop reader tool bar's parts, from
+/// the last frame each was drawn, to decide what fits.
+#[derive(Clone, Copy)]
+struct TbWidths {
+    /// Everything on the left that always shows.
+    base: f32,
+    /// Fit width, fit page, book layout.
+    opt: f32,
+    /// The tool's colours and sizes (`tool_palette`).
+    palette: f32,
+    /// The paper swatches and their separator, on the right.
+    tones: f32,
+    /// Find and full screen, on the right.
+    rest: f32,
+}
+
+impl Default for TbWidths {
+    fn default() -> Self {
+        TbWidths { base: 600.0, opt: 110.0, palette: 240.0, tones: 110.0, rest: 70.0 }
+    }
+}
+
 /// A text size to pick: a letter "A" drawn at that size.
 fn size_chip(ui: &mut egui::Ui, pal: &Pal, size: f32, cell: f32, chosen: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(cell), Sense::click());
@@ -3835,16 +3934,32 @@ impl Folio {
             want_full = Some(!self.full);
         }
         let bars = !self.full;
+        // A narrow window (a tablet held upright) can't fit the whole bar.
+        // What doesn't fit goes elsewhere, in this order: the fit buttons
+        // (also in the zoom menu), the tool's colours (to a strip below),
+        // then the paper swatches (to the ⋮ menu).
+        let widths_id = egui::Id::new("reader-tb-widths");
+        let mut wd = ctx.data(|d| d.get_temp::<TbWidths>(widths_id)).unwrap_or_default();
+        let mut palette_below = false;
         egui::TopBottomPanel::top("reader-tb")
             .exact_height(40.0)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)))
             .show_animated(ctx, bars, |ui| {
                 ui.horizontal_centered(|ui| {
+                    let x0 = ui.cursor().min.x;
+                    let room = ui.available_width();
                     if icon::button(ui, Icon::Contents, 26.0, pal.txt, pal.card_hov).on_hover_text(tr("Contents")).clicked() {
                         toggle_outline = true;
                     }
                     ui.separator();
                     let Some(r) = &mut self.reader else { return };
+                    let fits = |w: f32| w + 8.0 <= room;
+                    let wants_palette = has_tool_palette(r);
+                    let show_tones = fits(wd.base + wd.rest + wd.tones);
+                    let show_palette = wants_palette && fits(wd.base + wd.palette + wd.rest + wd.tones);
+                    let right = wd.rest + if show_tones { wd.tones } else { 0.0 };
+                    let show_opt = fits(wd.base + wd.opt + right + if show_palette { wd.palette } else { 0.0 });
+                    palette_below = wants_palette && !show_palette;
 
                     // File: save into the PDF, or to a new file.
                     let save_tint = if unsaved { pal.accent } else { pal.txt };
@@ -3893,6 +4008,19 @@ impl Folio {
                             want_find = true;
                         }
                         menu_rule(ui, &pal);
+                        if !show_tones {
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new(tr("Page colour")).color(pal.txt_dim));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add_space(6.0);
+                                    if let Some(t) = tone_swatches(ui, &pal, cur_tone, true) {
+                                        tone_set = Some(t);
+                                    }
+                                });
+                            });
+                            menu_rule(ui, &pal);
+                        }
                         if menu_item(ui, &pal, Icon::Close, tr("Close"), Some("Ctrl+W")).clicked() {
                             want_close = true;
                         }
@@ -3936,28 +4064,38 @@ impl Folio {
                             fit_set = Some(Fit::Page);
                             ui.close_menu();
                         }
+                        if !show_opt && ui.selectable_label(r.book, tr("Book layout")).clicked() {
+                            book_set = Some(!r.book);
+                            ui.close_menu();
+                        }
                     });
                     if icon::button(ui, Icon::ZoomIn, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom in", "Ctrl++")).clicked() {
                         zoom_step = 1;
                     }
                     let active_bg = pal.accent.gamma_multiply(0.32);
-                    if icon::toggle(ui, Icon::FitWidth, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Width))
-                        .on_hover_text(tip("Fit width", "Ctrl+0"))
-                        .clicked()
-                    {
-                        fit_set = Some(Fit::Width);
-                    }
-                    if icon::toggle(ui, Icon::FitPage, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Page))
-                        .on_hover_text(tr("Fit page"))
-                        .clicked()
-                    {
-                        fit_set = Some(Fit::Page);
-                    }
-                    if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
-                        .on_hover_text(tr("Book layout"))
-                        .clicked()
-                    {
-                        book_set = Some(!r.book);
+                    let mut opt_w = 0.0;
+                    if show_opt {
+                        let a = ui.cursor().min.x;
+                        if icon::toggle(ui, Icon::FitWidth, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Width))
+                            .on_hover_text(tip("Fit width", "Ctrl+0"))
+                            .clicked()
+                        {
+                            fit_set = Some(Fit::Width);
+                        }
+                        if icon::toggle(ui, Icon::FitPage, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Page))
+                            .on_hover_text(tr("Fit page"))
+                            .clicked()
+                        {
+                            fit_set = Some(Fit::Page);
+                        }
+                        if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
+                            .on_hover_text(tr("Book layout"))
+                            .clicked()
+                        {
+                            book_set = Some(!r.book);
+                        }
+                        opt_w = ui.cursor().min.x - a;
+                        wd.opt = opt_w;
                     }
                     ui.separator();
 
@@ -3976,63 +4114,26 @@ impl Folio {
                             r.tool = t;
                         }
                     }
-                    // The highlight palette appears only once the marker is
-                    // chosen, rather than always occupying the toolbar.
-                    if matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note) {
-                        ui.separator();
-                        for c in HL_COLORS {
-                            let sel = &r.hl_color == c;
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-                            ui.painter().circle_filled(rect.center(), 8.0, parse_hex(c));
-                            if sel {
-                                ui.painter().circle_stroke(rect.center(), 9.0, Stroke::new(2.0_f32, pal.txt));
-                            }
-                            if resp.clicked() {
-                                r.hl_color = c.to_string();
-                            }
-                        }
-                    }
-                    // Text boxes: ink and size.
-                    if r.tool == ReaderTool::Text {
-                        ui.separator();
-                        for c in TEXT_COLORS {
-                            if color_dot(ui, &pal, c, 22.0, r.text_color == c).clicked() {
-                                r.text_color = c.to_string();
-                            }
-                        }
-                        ui.add_space(4.0);
-                        for (sz, label) in TEXT_SIZES {
-                            if size_chip(ui, &pal, *sz, 26.0, r.text_size == *sz).on_hover_text(tr(label)).clicked() {
-                                r.text_size = *sz;
-                            }
-                        }
-                    }
-                    if r.selection.as_ref().map(|s| !s.text.is_empty()).unwrap_or(false) {
-                        ui.separator();
-                        if ui.button(tr("Copy")).clicked() {
-                            do_copy = true;
-                        }
+                    wd.base = ui.cursor().min.x - x0 - opt_w;
+                    // The tool's colours appear only once a tool needs them,
+                    // rather than always occupying the toolbar.
+                    if show_palette {
+                        let a = ui.cursor().min.x;
+                        tool_palette(ui, &pal, r, &mut do_copy, false);
+                        wd.palette = ui.cursor().min.x - a;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Page appearance: paper swatches (right to left: night, sepia, normal).
-                        for (t, fill, tip) in [
-                            (Tone::Night, Color32::from_rgb(0x1e, 0x1e, 0x21), tr("Night")),
-                            (Tone::Sepia, Color32::from_rgb(0xf4, 0xec, 0xd8), tr("Sepia")),
-                            (Tone::Normal, Color32::WHITE, tr("Normal")),
-                        ] {
-                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                            let sel = cur_tone == t;
-                            ui.painter().circle_filled(rect.center(), 8.0, fill);
-                            ui.painter().circle_stroke(rect.center(), 8.0, Stroke::new(1.0_f32, pal.border));
-                            if sel {
-                                ui.painter().circle_stroke(rect.center(), 10.5, Stroke::new(1.8_f32, pal.accent));
-                            }
-                            if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        let a = ui.cursor().max.x;
+                        if show_tones {
+                            // Page appearance: paper swatches.
+                            if let Some(t) = tone_swatches(ui, &pal, cur_tone, true) {
                                 tone_set = Some(t);
                             }
+                            ui.separator();
+                            wd.tones = a - ui.cursor().max.x;
                         }
-                        ui.separator();
+                        let b = ui.cursor().max.x;
                         if icon::toggle(ui, Icon::Search, 26.0, pal.txt, active_bg, pal.card_hov, r.find.open)
                             .on_hover_text(tip("Find", "Ctrl+F"))
                             .clicked()
@@ -4046,9 +4147,24 @@ impl Folio {
                         if icon::button(ui, Icon::Maximize, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Full screen", "F11")).clicked() {
                             want_full = Some(true);
                         }
+                        wd.rest = b - ui.cursor().max.x;
                     });
                 });
             });
+        ctx.data_mut(|d| d.insert_temp(widths_id, wd));
+        // The tool's colours, when the bar has no room for them.
+        if palette_below {
+            egui::TopBottomPanel::top("reader-tb-palette")
+                .exact_height(36.0)
+                .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)))
+                .show_animated(ctx, bars, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if let Some(r) = &mut self.reader {
+                            tool_palette(ui, &pal, r, &mut do_copy, true);
+                        }
+                    });
+                });
+        }
         if self.full {
             self.ui_full_bar(ctx, now, &mut want_full, &mut toggle_outline);
         }
