@@ -688,8 +688,9 @@ pub struct Folio {
     /// the cursor nears the top, or (touch) when the page is tapped.
     full: bool,
     full_since: f64,
-    /// The full-screen bar was tapped open and stays until tapped away.
-    full_dock: bool,
+    /// Tapped open: the full-screen bar and the book layout's arrows stay
+    /// until the next tap.
+    peek: bool,
     /// The last pointer input came from a finger rather than a mouse: there
     /// is no hover then, so nothing may rely on it.
     touch: bool,
@@ -802,7 +803,7 @@ impl Folio {
             wheel_raw: (Vec2::ZERO, Vec2::ZERO),
             full: false,
             full_since: 0.0,
-            full_dock: false,
+            peek: false,
             touch: false,
             sign_pad: None,
             signed_done: None,
@@ -1454,7 +1455,7 @@ impl Folio {
     /// that slides down while the cursor is near the top of the screen. A
     /// finger can't hover, so on a touch screen a tap on the page (or on the
     /// top edge) opens it and it stays until the next tap.
-    fn ui_full_bar(&mut self, ctx: &egui::Context, now: f64, want_full: &mut Option<bool>, toggle_outline: &mut bool) {
+    fn ui_full_bar(&mut self, ctx: &egui::Context, now: f64, want_full: &mut Option<bool>, toggle_outline: &mut bool, book_set: &mut Option<bool>) {
         let pal = self.pal;
         let id = egui::Id::new("full-bar");
         let screen = ctx.screen_rect();
@@ -1463,7 +1464,7 @@ impl Folio {
             // A finger touching the top edge opens it.
             let edge = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten());
             if edge.is_some_and(|p| p.y < screen.top() + 48.0) {
-                self.full_dock = true;
+                self.peek = true;
             }
             false
         } else {
@@ -1475,7 +1476,7 @@ impl Folio {
         if fresh {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh || self.full_dock, 0.18);
+        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh || self.peek, 0.18);
         if t <= 0.0 {
             ctx.data_mut(|d| d.remove::<Rect>(id));
             return;
@@ -1501,6 +1502,9 @@ impl Folio {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if icon::toggle(ui, Icon::Contents, sz, pal.txt, active_bg, pal.card_hov, outline).on_hover_text(tr("Contents")).clicked() {
                                 *toggle_outline = true;
+                            }
+                            if icon::toggle(ui, Icon::Book, sz, pal.txt, active_bg, pal.card_hov, r.book).on_hover_text(tr("Book layout")).clicked() {
+                                *book_set = Some(!r.book);
                             }
                             ui.separator();
                             for (tool, ic, tip) in [
@@ -1541,7 +1545,7 @@ impl Folio {
     fn set_full(&mut self, ctx: &egui::Context, on: bool) {
         self.full = on;
         self.full_since = ctx.input(|i| i.time);
-        self.full_dock = false;
+        self.peek = false;
         // The touch layout has no full-screen bar: it hides its own bars.
         self.m_immersive = on && self.mobile;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
@@ -1889,6 +1893,7 @@ impl Folio {
             sign: None,
         });
         self.m_immersive = false;
+        self.peek = false;
         self.m_menu = None;
         self.view = View::Reader;
     }
@@ -2201,7 +2206,7 @@ impl eframe::App for Folio {
                 // bars; turned back, show where the full-screen bar lives.
                 if self.full {
                     self.m_immersive = compact;
-                    self.full_dock = false;
+                    self.peek = false;
                     self.full_since = ctx.input(|i| i.time);
                 }
                 ctx.request_repaint();
@@ -4008,6 +4013,11 @@ impl Folio {
                             want_find = true;
                         }
                         menu_rule(ui, &pal);
+                        // Scrolling down or turning pages, always at hand
+                        // (the bar's book button goes when space is short).
+                        if menu_check(ui, &pal, Icon::Book, pal.txt_dim, tr("Book layout"), r.book).clicked() {
+                            book_set = Some(!r.book);
+                        }
                         if !show_tones {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
@@ -4166,7 +4176,7 @@ impl Folio {
                 });
         }
         if self.full {
-            self.ui_full_bar(ctx, now, &mut want_full, &mut toggle_outline);
+            self.ui_full_bar(ctx, now, &mut want_full, &mut toggle_outline, &mut book_set);
         }
         if escape && self.full && self.reader.as_ref().is_some_and(|r| !r.find.open && r.pending_delete.is_none() && r.selection.is_none()) {
             want_full = Some(false);
@@ -4595,6 +4605,7 @@ impl Folio {
 
         let mobile = self.mobile;
         let full = self.full;
+        let (touch, peek, self_book) = (self.touch, self.peek, self.data.book);
         let Some(reader) = self.reader.as_mut() else { return };
         reader.viewport = viewport.size();
         reader.book = self.data.book;
@@ -4712,7 +4723,9 @@ impl Folio {
             requests: Vec::new(),
             follow_link: None,
             toggle_bars: false,
-            taps_bars: mobile || full,
+            taps_bars: mobile || full || (touch && self_book),
+            touch,
+            peek,
             turn: 0,
             signature: signature.as_ref(),
             sign_out: sign::SignOut::default(),
@@ -4916,9 +4929,9 @@ impl Folio {
             } else {
                 // A finger on the top edge has opened the bar already.
                 let top = ctx.screen_rect().top() + 48.0;
-                let edge = self.touch && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y < top);
+                let edge = self.full && self.touch && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.y < top);
                 if !edge {
-                    self.full_dock = !self.full_dock;
+                    self.peek = !self.peek;
                 }
             }
         }
@@ -5059,6 +5072,10 @@ struct PageFrame<'a> {
     /// A tap on the page shows or hides the bars: the touch layout's, or
     /// the full-screen bar.
     taps_bars: bool,
+    /// Input by finger: nothing may wait for a hover.
+    touch: bool,
+    /// Tapped open (see `Folio::peek`): the book arrows stay shown.
+    peek: bool,
     /// Book layout: a tap asked for the previous (-1) or next (1) page.
     turn: i32,
     /// The saved signature, drawn in signing mode.
@@ -6352,18 +6369,33 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     }
     // Desktop: an arrow on either side, to turn with the mouse. They float
     // above the pages so a page zoomed under them can't take their clicks.
+    // Like the full-screen bar they keep out of the way: each shows while
+    // the cursor is near its side, for a moment when the book layout opens,
+    // and (touch, where nothing hovers) after a tap on the page until the
+    // next one.
     if !f.mobile {
         let pal = f.pal;
+        let ctx = ui.ctx().clone();
+        let pointer = if f.touch { None } else { ctx.input(|i| i.pointer.hover_pos()) };
+        let fresh = book_arrows_fresh(&ctx, now);
         for (dir, ok) in [(-1, prev_spread(cur, two).is_some()), (1, next_spread(cur, n, two).is_some())] {
-            if !ok {
+            let id = egui::Id::new(("book-arrow", dir));
+            let near = pointer.is_some_and(|p| {
+                let band = (viewport.width() * 0.2).clamp(60.0, 140.0);
+                p.y > viewport.top() && p.y < viewport.bottom() && if dir < 0 { p.x < viewport.left() + band } else { p.x > viewport.right() - band }
+            });
+            let t = ctx.animate_bool_with_time(id.with("t"), ok && (near || fresh || f.peek), 0.18);
+            if t <= 0.0 {
                 continue;
             }
-            let x = if dir < 0 { viewport.left() + 30.0 } else { viewport.right() - 30.0 };
+            // Slides in from its edge as it fades in.
+            let x = if dir < 0 { viewport.left() + 30.0 - (1.0 - t) * 24.0 } else { viewport.right() - 30.0 + (1.0 - t) * 24.0 };
             let at = Pos2::new(x, viewport.center().y) - Vec2::splat(20.0);
-            let clicked = egui::Area::new(egui::Id::new(("book-arrow", dir)))
+            let clicked = egui::Area::new(id)
                 .order(egui::Order::Middle)
                 .fixed_pos(at)
-                .show(ui.ctx(), |ui| {
+                .show(&ctx, |ui| {
+                    ui.set_opacity(t);
                     let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
                     let p = ui.painter();
                     let a = if resp.hovered() { 1.0 } else { 0.6 };
@@ -6375,7 +6407,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
                     resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
                 })
                 .inner;
-            if clicked {
+            if clicked && ok {
                 f.turn = dir;
             }
         }
@@ -6394,6 +6426,22 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         ui.ctx().request_repaint();
     }
     out.inner_rect
+}
+
+/// Whether the book layout opened (or the document did) less than two
+/// seconds ago, so its arrows show for a moment to say where they are.
+fn book_arrows_fresh(ctx: &egui::Context, now: f64) -> bool {
+    let key = egui::Id::new("book-arrows-since");
+    let pass = ctx.cumulative_pass_nr();
+    let (start, last) = ctx.data(|d| d.get_temp::<(f64, u64)>(key)).unwrap_or((now, 0));
+    // Not drawn for a few passes: the book layout was away.
+    let start = if last + 3 < pass { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(key, (start, pass)));
+    let fresh = now - start < 2.0;
+    if fresh {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    fresh
 }
 
 /// Keyboard navigation for the page view: arrows scroll a little, PgUp/PgDn
