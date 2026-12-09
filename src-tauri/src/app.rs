@@ -408,6 +408,10 @@ struct Reader {
     selection: Option<Selection>,
     open_failed: Option<String>,
     scroll_offset: f32, // last vertical scroll offset, for zoom-to-cursor
+    scroll_x: f32,      // last horizontal scroll offset, same purpose
+    /// Horizontal offset to apply next frame (a zoom keeps the spot under the
+    /// pointer or fingers in place sideways too).
+    force_x: Option<f32>,
     /// Highlight awaiting a delete confirmation: (highlight id, screen anchor).
     pending_delete: Option<(String, Pos2)>,
     outline: Vec<OutlineItem>, // table of contents
@@ -1598,6 +1602,8 @@ impl Folio {
             selection: None,
             open_failed: None,
             scroll_offset: 0.0,
+            scroll_x: 0.0,
+            force_x: None,
             pending_delete: None,
             outline: Vec::new(),
             scroll_to: None,
@@ -4231,7 +4237,7 @@ impl Folio {
     /// Ctrl/⌘ + scroll (or trackpad pinch) zoom, anchored under the cursor.
     /// Returns a forced vertical scroll offset for this frame that keeps the
     /// point under the pointer visually fixed, or `None` if nothing zoomed.
-    fn apply_scroll_zoom(&mut self, ctx: &egui::Context, viewport_top: f32, now: f64) -> Option<f32> {
+    fn apply_scroll_zoom(&mut self, ctx: &egui::Context, viewport: Rect, now: f64) -> Option<f32> {
         let (zoom_delta, hover) = ctx.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
         // On Linux, egui's zoom_delta is always 1.0 for a trackpad pinch (winit
         // never delivers the gesture), so fold in the factor our libinput reader
@@ -4250,8 +4256,9 @@ impl Folio {
             return None;
         }
         r.fit = None; // a manual zoom ends fit-to-window
-        let anchor = (hover.y - viewport_top).max(0.0);
-        zoom_to(r, r.zoom * zoom_delta, anchor, now)
+        let anchor = (hover.y - viewport.top()).max(0.0);
+        let anchor_x = (hover.x - viewport.left()).clamp(0.0, viewport.width());
+        zoom_to(r, r.zoom * zoom_delta, anchor, anchor_x, viewport.width(), now)
     }
 
     fn ui_pages(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4269,7 +4276,7 @@ impl Folio {
 
         // Ctrl/⌘ + scroll (or trackpad pinch) zooms, anchored under the cursor —
         // must run before we snapshot `zoom`, and it may force a scroll offset.
-        let mut forced_offset = self.apply_scroll_zoom(ctx, viewport_top, now);
+        let mut forced_offset = self.apply_scroll_zoom(ctx, viewport, now);
 
         let mobile = self.mobile;
         let Some(reader) = self.reader.as_mut() else { return };
@@ -4306,7 +4313,7 @@ impl Folio {
 
         // Explicit zoom (toolbar / keyboard), anchored at the viewport centre.
         if let Some(z) = reader.pending_zoom.take() {
-            if let Some(off) = zoom_to(reader, z, viewport.height() * 0.5, now) {
+            if let Some(off) = zoom_to(reader, z, viewport.height() * 0.5, viewport.width() * 0.5, viewport.width(), now) {
                 forced_offset = Some(off);
             }
         }
@@ -4314,7 +4321,7 @@ impl Folio {
         if let Some(fit) = reader.fit {
             if let Some(z) = fit_zoom(reader, fit, viewport.size()) {
                 if (z - reader.zoom).abs() > 0.002 {
-                    if let Some(off) = zoom_to(reader, z, 0.0, now) {
+                    if let Some(off) = zoom_to(reader, z, 0.0, viewport.width() * 0.5, viewport.width(), now) {
                         forced_offset = Some(off);
                     }
                 }
@@ -4407,6 +4414,7 @@ impl Folio {
         }
 
         let (view_rect, progress, max_off) = if book {
+            reader.force_x = None; // the book layout places spreads itself
             let view = book_view(ui, &mut f, reader, &nav, self.wheel_raw, forced_offset, viewport, now);
             top_visible_page = reader.current_page;
             let progress = if page_count > 1 { (reader.current_page - 1) as f32 / (page_count - 1) as f32 } else { 1.0 };
@@ -4423,6 +4431,13 @@ impl Folio {
             if let Some(off) = forced_offset {
                 area = area.vertical_scroll_offset(off);
             }
+            if let Some(x) = reader.force_x.take() {
+                area = area.horizontal_scroll_offset(x);
+            }
+            // The page column is as wide as the widest page at this zoom, so a
+            // zoomed-in page can be scrolled to both of its edges (centring it
+            // in the view alone pushed its left part out of reach).
+            let widest = largest_page(reader).map_or(0.0, |(w, _)| w * zoom);
             let area_out = area.show(ui, |ui| {
                 if nav.delta != 0.0 {
                     // Animated, like a wheel scroll (positive delta moves content down).
@@ -4435,7 +4450,9 @@ impl Folio {
                 f.clip = clip;
                 f.prefetch_zone = clip.expand2(Vec2::new(0.0, clip.height()));
                 f.keep_zone = clip.expand2(Vec2::new(0.0, clip.height() * 3.0));
-                ui.vertical_centered(|ui| {
+                let col_w = ui.available_width().max(widest);
+                ui.allocate_ui_with_layout(Vec2::new(col_w, ui.available_height()), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.set_min_width(col_w);
                     // Zero egui's automatic item-spacing so the page column's
                     // layout advance is exactly `height*zoom + PAGE_GAP` per page —
                     // matching the jump-to-page and zoom-anchor math.
@@ -4457,6 +4474,7 @@ impl Folio {
             });
 
             reader.scroll_offset = area_out.state.offset.y;
+            reader.scroll_x = area_out.state.offset.x;
             let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
             (area_out.inner_rect, (reader.scroll_offset / max_off).clamp(0.0, 1.0), max_off)
         };
@@ -5530,13 +5548,21 @@ fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
 
 /// Change the zoom keeping the content at `anchor` (px below the viewport
 /// top) fixed on screen. Returns the scroll offset to force this frame.
-fn zoom_to(r: &mut Reader, new: f32, anchor: f32, now: f64) -> Option<f32> {
+fn zoom_to(r: &mut Reader, new: f32, anchor: f32, anchor_x: f32, view_w: f32, now: f64) -> Option<f32> {
     let new = new.clamp(ZOOM_MIN, ZOOM_MAX);
     let old = r.zoom;
     if (new - old).abs() < 1e-4 {
         return None;
     }
     let off = remap_offset(r, old, new, anchor);
+    // Sideways: pages sit centred in a column as wide as the view or the
+    // widest page, whichever is wider. Keep the spot under the anchor fixed.
+    if let Some((w, _)) = largest_page(r) {
+        let left = |z: f32| ((view_w - w * z) / 2.0).max(0.0); // page's left edge in the column
+        let x_pts = (r.scroll_x + anchor_x - left(old)) / old;
+        let max_x = (w * new - view_w).max(0.0);
+        r.force_x = Some((left(new) + x_pts * new - anchor_x).clamp(0.0, max_x));
+    }
     r.zoom = new;
     r.zoom_changed_at = now;
     Some(off)
