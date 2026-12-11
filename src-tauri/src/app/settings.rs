@@ -4,7 +4,7 @@
 use super::*;
 
 /// Interface sizes offered, on top of the platform's own base size.
-const SCALES: [(f32, &str); 5] = [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%"), (1.5, "150%")];
+pub(super) const SCALES: [(f32, &str); 5] = [(0.9, "90%"), (1.0, "100%"), (1.15, "115%"), (1.3, "130%"), (1.5, "150%")];
 
 /// Scroll speeds offered (desktop), as multipliers of the wheel's step.
 const SPEEDS: [(&str, &str); 3] = [("slow", "Slow"), ("", "Normal"), ("fast", "Fast")];
@@ -68,7 +68,7 @@ impl Folio {
         let (mut flip_book, mut flip_perf, mut flip_pan, mut flip_paper) = (false, false, false, false);
         let mut margins: Option<u8> = None;
         let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
-        let (mut export, mut import, mut show_data) = (false, false, false);
+        let (mut export, mut import, mut show_data, mut intro) = (false, false, false, false);
         #[cfg(feature = "drive")]
         let (mut drive_go, mut drive_off, mut copied) = (false, false, false);
 
@@ -218,6 +218,8 @@ impl Folio {
                         section(ui, &pal, tr("About"));
                         ui.label(egui::RichText::new(concat!("Folio ", env!("CARGO_PKG_VERSION"))).color(pal.txt).size(15.0));
                         hint(ui, &pal, tr("Free and open source, under the MIT licence."));
+                        ui.add_space(6.0);
+                        intro = button(ui, &pal, Icon::Info, tr("Getting started"), bh).on_hover_text(tr("Walk through the first choices again")).clicked();
                         ui.add_space(12.0);
                     });
                 });
@@ -300,6 +302,10 @@ impl Folio {
         if import {
             self.settings_open = false;
             self.import_dialog(ctx);
+        }
+        if intro {
+            self.settings_open = false;
+            self.open_intro();
         }
         if show_data {
             platform::open_url(&crate::paths::data_dir().display().to_string());

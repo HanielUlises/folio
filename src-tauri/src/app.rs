@@ -20,6 +20,7 @@ mod graph;
 mod lab;
 mod topics;
 mod updates;
+mod intro;
 use browser::{FileBrowser, PickFor};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -753,6 +754,8 @@ pub struct Folio {
     shelf_at: f64,
     /// How far the shelf transition is (1 = settled).
     shelf_ease: f32,
+    /// The getting-started walk-through, while it's showing.
+    intro: Option<intro::Intro>,
 
     // simple modal state
     show_new_topic: bool,
@@ -887,6 +890,8 @@ impl Folio {
         crate::instance::set_ctx(&cc.egui_ctx);
         textbox::install_fonts(&cc.egui_ctx);
         let mut data = AppData::load();
+        // Getting started, once: not over a document asked to open.
+        let intro = (!data.intro_done && startup_open.is_none()).then(intro::Intro::new);
         // Someone with a library already has a language; only ask newcomers.
         if !data.pdfs.is_empty() {
             data.lang_asked = true;
@@ -995,6 +1000,7 @@ impl Folio {
             shelf_seen: None,
             shelf_at: -10.0,
             shelf_ease: 1.0,
+            intro,
         }
     }
 
@@ -2856,6 +2862,7 @@ impl eframe::App for Folio {
         self.ui_signed_done(ctx);
         self.ui_organize(ctx);
         self.ui_updates(ctx);
+        self.ui_intro(ctx);
         // The frame that closes a dialog still drew it, and on a phone the
         // keyboard then takes a moment to slide away. Keep drawing until it
         // has, so neither the backdrop nor the patch the keyboard covered

@@ -376,6 +376,9 @@ pub struct AppData {
     /// "Organize by topic" was offered and answered (either way).
     #[serde(default)]
     pub organize_asked: bool,
+    /// The getting-started walk-through was finished or skipped.
+    #[serde(default)]
+    pub intro_done: bool,
     /// Topics are listed by name instead of in the order they were arranged.
     #[serde(default)]
     pub topics_az: bool,

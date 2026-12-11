@@ -890,7 +890,7 @@ impl Folio {
         if self.drive.browsing {
             return true;
         }
-        self.settings_open || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+        self.settings_open || self.intro.is_some() || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
     }
 
     /// Library ⋮: open, add, export, import, Drive and settings.
