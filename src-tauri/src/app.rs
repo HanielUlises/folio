@@ -1219,7 +1219,7 @@ impl Folio {
                         ui.label(egui::RichText::new("Google Drive").color(pal.txt).size(15.0).strong());
                         let sub = match &self.drive.status {
                             Status::Connected(email) => trf!("Signed in as {who}", who = email),
-                            _ => tr("Pick a PDF").to_string(),
+                            _ => tr("Pick a document").to_string(),
                         };
                         ui.label(egui::RichText::new(sub).color(pal.txt_dim).size(11.0));
                     });
@@ -1262,7 +1262,7 @@ impl Folio {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new(tr("Loading your PDFs…")).color(pal.txt_dim).size(12.0));
+                        ui.label(egui::RichText::new(tr("Loading your documents…")).color(pal.txt_dim).size(12.0));
                     });
                 } else {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(340.0).show(ui, |ui| {
@@ -1282,7 +1282,7 @@ impl Folio {
                             ui.vertical_centered(|ui| {
                                 // A failure is already explained in red above.
                                 if problem.is_none() {
-                                    ui.label(egui::RichText::new(tr("No PDFs in your Drive.")).color(pal.txt_dim).size(12.0));
+                                    ui.label(egui::RichText::new(tr("No documents in your Drive.")).color(pal.txt_dim).size(12.0));
                                 }
                             });
                         } else {
@@ -1591,8 +1591,8 @@ impl Folio {
         let msg = match (added, dup) {
             (0, 0) => None,
             (0, _) => Some(tr("Already in your library").to_string()),
-            (1, 0) => Some(tr("1 PDF added").to_string()),
-            (a, 0) => Some(trf!("{n} PDFs added", n = a)),
+            (1, 0) => Some(tr("1 document added").to_string()),
+            (a, 0) => Some(trf!("{n} documents added", n = a)),
             (a, d) => Some(trf!("{a} added, {d} already there", a = a, d = d)),
         };
         if let Some(msg) = msg {
@@ -1686,7 +1686,7 @@ impl Folio {
         }
     }
 
-    /// "Add PDFs": choose files to add to the library.
+    /// "Add documents": choose files to add to the library.
     fn add_dialog(&mut self, ctx: &egui::Context) {
         if platform::builtin_picker() {
             self.browser = Some(FileBrowser::new(PickFor::Add));
@@ -2771,6 +2771,12 @@ impl eframe::App for Folio {
                     let room = (ui.available_width() - 200.0).max(0.0);
                     let has_tab = self.reader.as_ref().is_some_and(|r| self.tabs.iter().any(|t| t.id == r.pdf_id));
                     if !self.tabs.is_empty() && (has_tab || !matches!(self.view, View::Reader)) {
+                        // The open documents start here: a rule the height
+                        // of the bar sets them apart from the app's pages.
+                        ui.add_space(10.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 28.0), Sense::hover());
+                        let bar = ui.max_rect();
+                        ui.painter().vline(r.center().x, bar.top() + 6.0..=bar.bottom() - 6.0, Stroke::new(1.5_f32, pal.txt_dim.gamma_multiply(0.45)));
                         ui.add_space(10.0);
                         self.ui_tab_strip(ui, room);
                     } else if let (View::Reader, Some(r)) = (&self.view, &self.reader) {
@@ -2786,7 +2792,7 @@ impl eframe::App for Folio {
                             self.settings_open = !self.settings_open;
                         }
                         ui.add_space(4.0);
-                        if icon::button(ui, Icon::Open, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Open a PDF", "Ctrl+O")).clicked() {
+                        if icon::button(ui, Icon::Open, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Open a document", "Ctrl+O")).clicked() {
                             want_open = true;
                         }
                         ui.add_space(8.0);
@@ -2969,7 +2975,7 @@ impl eframe::App for Folio {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                tr("Drop one PDF to open it, or more to add them"),
+                tr("Drop one document to open it, or more to add them"),
                 egui::FontId::proportional(22.0),
                 pal.accent,
             );
@@ -3079,7 +3085,7 @@ impl Folio {
                         let fill = if add.hovered() { pal.accent } else { pal.accent.gamma_multiply(0.92) };
                         ui.painter().rect_filled(r, CornerRadius::same(8), fill);
                         icon::draw(ui.painter(), Icon::Plus, r.shrink(7.0), pal.on_accent);
-                        if add.on_hover_text(tr("Add PDFs")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if add.on_hover_text(tr("Add documents")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                             self.add_dialog(ctx);
                         }
                         ui.add_space(10.0);
@@ -3135,7 +3141,7 @@ impl Folio {
                         icon::draw(ui.painter(), ic, ir, pal.txt_dim.gamma_multiply(0.6));
                         ui.add_space(10.0);
                         let (title, hint) = if self.search.is_empty() {
-                            (tr("Nothing here yet"), tr("Add PDFs, or file some here from a card's menu"))
+                            (tr("Nothing here yet"), tr("Add documents, or file some here from a card's menu"))
                         } else {
                             (tr("No matches"), tr("Try other words"))
                         };
@@ -3205,15 +3211,15 @@ impl Folio {
                 ui.add(egui::Image::new((tex.id(), Vec2::new(h * tex.aspect_ratio(), h))).tint(pal.accent));
             }
             ui.add_space(14.0);
-            ui.label(egui::RichText::new(tr("A calm place to read and keep your PDFs")).color(pal.txt).size(17.0));
+            ui.label(egui::RichText::new(tr("A calm place to read and keep your documents")).color(pal.txt).size(17.0));
             ui.add_space(4.0);
-            let sub = tr("Open a PDF to read, or build a library, o algo.");
+            let sub = tr("Open a document to read, or build a library, o algo.");
             if self.mobile {
                 ui.add_sized(Vec2::new((ui.available_width() - 40.0).min(320.0), 36.0), egui::Label::new(egui::RichText::new(sub).color(pal.txt_dim).size(13.0)).wrap());
                 ui.add_space(26.0);
                 // Stacked, full-width buttons for thumbs.
                 let w = (ui.available_width() - 40.0).min(300.0);
-                if mobile::wide_button(ui, &pal, Some(Icon::Open), tr("Open a PDF"), pal.accent, pal.on_accent, Vec2::new(w, 52.0), true).clicked() {
+                if mobile::wide_button(ui, &pal, Some(Icon::Open), tr("Open a document"), pal.accent, pal.on_accent, Vec2::new(w, 52.0), true).clicked() {
                     open = true;
                 }
                 ui.add_space(12.0);
@@ -3228,11 +3234,11 @@ impl Folio {
             ui.spacing_mut().button_padding = Vec2::new(20.0, 11.0);
             let label_w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), egui::FontId::proportional(14.0), Color32::WHITE).size().x;
             let btn_w = |t: &str| label_w(t) + 16.0 + ui.spacing().icon_spacing + 40.0;
-            let total = btn_w(tr("Open a PDF")) + btn_w(tr("Add to library")) + 12.0 + 4.0;
+            let total = btn_w(tr("Open a document")) + btn_w(tr("Add to library")) + 12.0 + 4.0;
             ui.allocate_ui_with_layout(Vec2::new(total, 38.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let primary = egui::Button::image_and_text(
                     egui::Image::new(egui::ImageSource::Uri("bytes://folio-icon/folder-open.svg".into())).tint(pal.on_accent).fit_to_exact_size(Vec2::splat(16.0)),
-                    egui::RichText::new(tr("Open a PDF")).color(pal.on_accent).size(14.0).strong(),
+                    egui::RichText::new(tr("Open a document")).color(pal.on_accent).size(14.0).strong(),
                 )
                 .fill(pal.accent)
                 .corner_radius(CornerRadius::same(9));
@@ -3250,7 +3256,7 @@ impl Folio {
                 }
             });
             ui.add_space(16.0);
-            ui.label(egui::RichText::new(tr("or drop PDFs here")).color(pal.txt_dim.gamma_multiply(0.8)).size(11.5));
+            ui.label(egui::RichText::new(tr("or drop documents here")).color(pal.txt_dim.gamma_multiply(0.8)).size(11.5));
         });
         if open {
             self.open_dialog(ctx);
@@ -3325,6 +3331,8 @@ impl Folio {
             ui.label(egui::RichText::new(total.to_string()).color(pal.txt_dim).size(12.0));
             if total > RECENT_SHOWN || !shown {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Clear of the scroll bar along the right edge.
+                    ui.add_space(18.0);
                     let l = ui.add(egui::Label::new(egui::RichText::new(trf!("See all ({n})", n = total)).color(pal.accent).size(12.5)).sense(Sense::click()));
                     see_all = l.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 });
@@ -4089,8 +4097,8 @@ impl Folio {
             let subs = self.data.topics.iter().filter(|t| t.parent.as_deref() == Some(id.as_str())).count();
             let mut detail = match n {
                 0 => tr("It's empty.").to_string(),
-                1 => tr("Your PDF stays in the library.").to_string(),
-                n => trf!("Its {n} PDFs stay in the library.", n = n),
+                1 => tr("Your document stays in the library.").to_string(),
+                n => trf!("Its {n} documents stay in the library.", n = n),
             };
             match subs {
                 0 => {}
@@ -5391,7 +5399,7 @@ impl Folio {
 
         if let Some(err) = &reader.open_failed {
             ui.centered_and_justified(|ui| {
-                ui.colored_label(Color32::from_rgb(0xd9, 0x65, 0x65), format!("{}\n{err}", tr("Can't open this PDF")));
+                ui.colored_label(Color32::from_rgb(0xd9, 0x65, 0x65), format!("{}\n{err}", tr("Can't open this document")));
             });
             return;
         }
@@ -7869,7 +7877,7 @@ fn merge_into(dst: &mut AppData, src: AppData) {
 /// "9 PDFs · 2 topics · 1 tag", with singular and plural right.
 fn library_counts(d: &AppData) -> String {
     let (p, t, g) = (d.pdfs.len(), d.topics.len(), d.tags.len());
-    let p = if p == 1 { trf!("{n} PDF", n = p) } else { trf!("{n} PDFs", n = p) };
+    let p = if p == 1 { trf!("{n} document", n = p) } else { trf!("{n} documents", n = p) };
     let t = if t == 1 { trf!("{n} topic", n = t) } else { trf!("{n} topics", n = t) };
     let g = if g == 1 { trf!("{n} tag", n = g) } else { trf!("{n} tags", n = g) };
     format!("{p} · {t} · {g}")
@@ -8008,41 +8016,28 @@ fn dialog(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut egui::
         });
 }
 
-/// Dialog heading: a tinted icon beside a title and optional explanation,
-/// both wrapping within the dialog width.
-/// Library or Lab, in the title bar: a recessed track with the page on
-/// screen raised in it. Returns the choice when it changes (true: the Lab).
+/// Library or Lab, in the title bar: two words, the page on screen
+/// underlined. Returns the choice when it changes (true: the Lab).
 fn view_switch(ui: &mut egui::Ui, pal: &Pal, lab: bool) -> Option<bool> {
-    let font = egui::FontId::proportional(13.0);
-    let labels = [(Icon::Library, tr("Library")), (Icon::Lab, tr("Lab"))];
-    let widths: Vec<f32> = labels.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), pal.txt).size().x + 42.0).collect();
-    let h = 30.0;
-    let (track, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum::<f32>() + 6.0, h), Sense::hover());
-    let p = ui.painter();
-    // The track sits a little below the bar: darker, with a hairline and a
-    // shade along its top edge.
-    p.rect_filled(track, CornerRadius::same(9), pal.bg);
-    p.rect_stroke(track, CornerRadius::same(9), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    p.hline(track.left() + 6.0..=track.right() - 6.0, track.top() + 1.5, Stroke::new(1.0_f32, Color32::from_black_alpha(40)));
-    // The raised part slides to the page on screen.
-    let t = ui.ctx().animate_bool_with_time(egui::Id::new("view-switch"), lab, motion(0.16));
-    let x = track.left() + 3.0 + t * widths[0];
-    let w = widths[0] + (widths[1] - widths[0]) * t;
-    let knob = Rect::from_min_size(Pos2::new(x, track.top() + 3.0), Vec2::new(w, h - 6.0));
-    p.rect_filled(knob.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(7), Color32::from_black_alpha(60));
-    p.rect_filled(knob, CornerRadius::same(7), pal.card_hov);
-    p.rect_stroke(knob, CornerRadius::same(7), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    p.hline(knob.left() + 5.0..=knob.right() - 5.0, knob.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
+    let font = egui::FontId::proportional(13.5);
+    let bottom = ui.max_rect().bottom();
     let mut out = None;
-    let mut left = track.left() + 3.0;
-    for (i, ((ic, label), w)) in labels.iter().zip(&widths).enumerate() {
-        let r = Rect::from_min_size(Pos2::new(left, track.top() + 3.0), Vec2::new(*w, h - 6.0));
-        left += w;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    for (i, label) in [tr("Library"), tr("Lab")].into_iter().enumerate() {
+        if i == 1 {
+            // A short rule between the two.
+            let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 28.0), Sense::hover());
+            ui.painter().vline(r.center().x, r.center().y - 7.0..=r.center().y + 7.0, Stroke::new(1.0_f32, pal.border));
+        }
         let on = (i == 1) == lab;
-        let resp = ui.interact(r, egui::Id::new(("view-switch", i)), Sense::click());
-        let c = if on { pal.txt } else if resp.hovered() { tabs::lerp_color(pal.txt_dim, pal.txt, 0.5) } else { pal.txt_dim };
-        icon::draw(ui.painter(), *ic, Rect::from_center_size(Pos2::new(r.left() + 17.0, r.center().y), Vec2::splat(15.0)), if on { pal.accent } else { c });
-        ui.painter().text(Pos2::new(r.left() + 30.0, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), c);
+        let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.txt).size().x + 16.0;
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+        let c = if on || resp.hovered() { pal.txt } else { pal.txt_dim };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, font.clone(), c);
+        if on {
+            let y = bottom.max(r.bottom() + 2.0) - 1.0;
+            ui.painter().hline(r.left() + 6.0..=r.right() - 6.0, y, Stroke::new(2.0_f32, pal.accent));
+        }
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
             out = Some(i == 1);
         }
@@ -8050,6 +8045,8 @@ fn view_switch(ui: &mut egui::Ui, pal: &Pal, lab: bool) -> Option<bool> {
     out
 }
 
+/// Dialog heading: a tinted icon beside a title and optional explanation,
+/// both wrapping within the dialog width.
 fn dialog_header(ui: &mut egui::Ui, pal: &Pal, ic: Icon, accent: Color32, title: &str, detail: Option<&str>) {
     ui.horizontal_top(|ui| {
         let (bg, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());

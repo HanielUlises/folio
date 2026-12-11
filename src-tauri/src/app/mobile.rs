@@ -434,7 +434,7 @@ impl Folio {
             if total > RECENT_SHOWN {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(110.0, 44.0), Sense::click());
-                    ui.painter().text(r.right_center() - Vec2::new(4.0, 0.0), egui::Align2::RIGHT_CENTER, trf!("See all ({n})", n = total), egui::FontId::proportional(14.0), pal.accent);
+                    ui.painter().text(r.right_center() - Vec2::new(16.0, 0.0), egui::Align2::RIGHT_CENTER, trf!("See all ({n})", n = total), egui::FontId::proportional(14.0), pal.accent);
                     if resp.clicked() {
                         self.filter = Filter::Reading;
                     }
@@ -898,10 +898,10 @@ impl Folio {
         let pal = self.pal;
         let mut act = None;
         let dismiss = bottom_sheet(ctx, &pal, "m-lib-menu", |ui| {
-            if sheet_row(ui, &pal, Icon::Open, pal.txt, tr("Open a PDF"), true).clicked() {
+            if sheet_row(ui, &pal, Icon::Open, pal.txt, tr("Open a document"), true).clicked() {
                 act = Some(LibAction::Open);
             }
-            if sheet_row(ui, &pal, Icon::Plus, pal.txt, tr("Add PDFs"), true).clicked() {
+            if sheet_row(ui, &pal, Icon::Plus, pal.txt, tr("Add documents"), true).clicked() {
                 act = Some(LibAction::Add);
             }
             if sheet_row(ui, &pal, Icon::Organize, pal.txt, tr("Organize by topic…"), true).clicked() {

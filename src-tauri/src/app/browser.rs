@@ -167,8 +167,8 @@ impl Folio {
                             }
                         }
                         let title = match b.mode {
-                            PickFor::Open => tr("Open a PDF"),
-                            PickFor::Add => tr("Add PDFs"),
+                            PickFor::Open => tr("Open a document"),
+                            PickFor::Add => tr("Add documents"),
                             PickFor::Import => tr("Import library"),
                             PickFor::Lab { many, .. } => if many { tr("Choose files") } else { tr("Choose a file") },
                         };
@@ -217,12 +217,12 @@ impl Folio {
                                         ui.add_space(4.0);
                                         ui.label(egui::RichText::new(err).color(pal.txt_dim).size(12.0));
                                     } else {
-                                        ui.label(egui::RichText::new(tr("Let Folio see your PDFs")).color(pal.txt).size(16.0));
+                                        ui.label(egui::RichText::new(tr("Let Folio see your documents")).color(pal.txt).size(16.0));
                                         ui.add_space(6.0);
                                         ui.add_sized(
                                             Vec2::new((rect.width() - 60.0).min(340.0), 40.0),
                                             egui::Label::new(
-                                                egui::RichText::new(tr("Folio needs file access to open your PDFs."))
+                                                egui::RichText::new(tr("Folio needs file access to open your documents."))
                                                     .color(pal.txt_dim)
                                                     .size(12.5),
                                             )
@@ -310,9 +310,9 @@ impl Folio {
                             let n = b.selected.len();
                             let label = match n {
                                 n if b.mode != PickFor::Add => if n == 0 { tr("Pick the files").to_string() } else { trf!("Use {n} files", n = n) },
-                                0 => tr("Pick PDFs to add").to_string(),
-                                1 => tr("Add 1 PDF").to_string(),
-                                n => trf!("Add {n} PDFs", n = n),
+                                0 => tr("Pick documents to add").to_string(),
+                                1 => tr("Add 1 document").to_string(),
+                                n => trf!("Add {n} documents", n = n),
                             };
                             let btn_rect = foot.shrink2(Vec2::new(16.0, 12.0));
                             let resp = ui.interact(btn_rect, egui::Id::new("fb-add"), if n > 0 { Sense::click() } else { Sense::hover() });
@@ -360,7 +360,7 @@ impl Folio {
                 PickFor::Add => {
                     let n = files.len();
                     self.add_pdfs(ctx, files);
-                    self.notify(ctx, ToastKind::Success, &if n == 1 { tr("1 PDF added").to_string() } else { trf!("{n} PDFs added", n = n) }, None);
+                    self.notify(ctx, ToastKind::Success, &if n == 1 { tr("1 document added").to_string() } else { trf!("{n} documents added", n = n) }, None);
                 }
             },
         }

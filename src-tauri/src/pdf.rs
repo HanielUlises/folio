@@ -213,7 +213,7 @@ impl Engine {
             .load_pdf_from_byte_vec(bytes, None)
             .map_err(|e| match e {
                 PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
-                    crate::i18n::tr("This PDF has a password. Folio can't open those yet.").to_string()
+                    crate::i18n::tr("This document has a password. Folio can't open those yet.").to_string()
                 }
                 other => format!("{other:?}"),
             })?;

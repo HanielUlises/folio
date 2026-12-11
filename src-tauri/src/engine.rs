@@ -751,7 +751,7 @@ fn handle(
                     } else {
                         // pdfium's own errors are opaque codes; say what failed.
                         d.save_with_highlights(&highlights)
-                            .map_err(|e| trf!("Couldn't write the PDF ({e})", e = e))
+                            .map_err(|e| trf!("Couldn't write the document ({e})", e = e))
                     }
                 })
                 .and_then(|bytes| write_atomically(&dest, &bytes));
@@ -763,7 +763,7 @@ fn handle(
             // highlights taken out to draw them as overlays) is untouched,
             // and highlights already saved into the file come along.
             let result = (if crate::doc::writable(&path) { engine.open(&path) } else { Err(tr(ONLY_PDF).to_string()) })
-                .and_then(|d| d.stamp_signature(&sig, &places).map_err(|e| trf!("Couldn't write the PDF ({e})", e = e)))
+                .and_then(|d| d.stamp_signature(&sig, &places).map_err(|e| trf!("Couldn't write the document ({e})", e = e)))
                 .and_then(|bytes| write_atomically(&dest, &bytes));
             let _ = tx.send(Res::Signed { path, dest, result });
             ctx.request_repaint();
