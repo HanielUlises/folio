@@ -74,6 +74,19 @@ pub enum Icon {
     Graph,       // topics as a graph
     Link,        // a topic also shown inside another
     Similar,     // documents like this one
+    Merge, // several files into one
+    Split, // cut a file apart
+    PageMinus, // pages taken out
+    PageOut, // pages taken to a new file
+    Image, // one picture
+    Images, // pictures
+    Hash, // page numbers
+    Stamp, // watermark
+    Crop, // trim pages
+    Unlock, // password off
+    Wrench, // mend
+    Slides, // office documents
+    Lab, // the PDF Lab
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -84,7 +97,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 65] = [
+    const ALL: [Icon; 78] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -95,6 +108,7 @@ impl Icon {
         Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share, Icon::Note, Icon::Text,
         Icon::Sign, Icon::Eraser, Icon::Organize, Icon::Bold, Icon::Italic, Icon::AlignLeft,
         Icon::AlignCenter, Icon::AlignRight, Icon::CollapseAll, Icon::ExpandAll, Icon::SortAz, Icon::Graph, Icon::Link, Icon::Similar,
+        Icon::Merge, Icon::Split, Icon::PageMinus, Icon::PageOut, Icon::Image, Icon::Images, Icon::Hash, Icon::Stamp, Icon::Crop, Icon::Unlock, Icon::Wrench, Icon::Slides, Icon::Lab,
         Icon::RotateLeft, Icon::RotateRight,
     ];
 
@@ -165,6 +179,19 @@ impl Icon {
             Icon::Graph => lucide!("waypoints"),
             Icon::Link => lucide!("link-2"),
             Icon::Similar => lucide!("file-search"),
+            Icon::Merge => lucide!("combine"),
+            Icon::Split => lucide!("scissors"),
+            Icon::PageMinus => lucide!("file-minus"),
+            Icon::PageOut => lucide!("file-output"),
+            Icon::Image => lucide!("image"),
+            Icon::Images => lucide!("images"),
+            Icon::Hash => lucide!("hash"),
+            Icon::Stamp => lucide!("stamp"),
+            Icon::Crop => lucide!("crop"),
+            Icon::Unlock => lucide!("lock-open"),
+            Icon::Wrench => lucide!("wrench"),
+            Icon::Slides => lucide!("presentation"),
+            Icon::Lab => lucide!("flask-conical"),
         }
     }
 }

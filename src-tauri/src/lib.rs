@@ -24,6 +24,7 @@ mod pinch;
 mod platform;
 mod search;
 mod semantic;
+mod lab;
 mod update;
 
 use eframe::egui;

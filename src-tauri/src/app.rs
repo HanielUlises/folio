@@ -17,6 +17,7 @@ mod sign;
 mod tabs;
 mod textbox;
 mod graph;
+mod lab;
 mod topics;
 mod updates;
 use browser::{FileBrowser, PickFor};
@@ -128,6 +129,16 @@ const PAGE_GAP: f32 = 10.0;
 /// Book layout: the gap between the two pages of a spread, and how long a
 /// page turn slides.
 const BOOK_GAP: f32 = 2.0;
+
+/// The gap between the two pages of a spread. A flowing book's spread is one
+/// sheet with two columns of text: no gap, no fold.
+fn book_gap(r: &Reader) -> f32 {
+    if r.flow {
+        0.0
+    } else {
+        BOOK_GAP
+    }
+}
 const TURN_SECS: f64 = 0.3;
 /// How long a just-added PDF's card shines.
 const FRESH_SECS: f64 = 5.0;
@@ -178,6 +189,8 @@ enum Filter {
 enum View {
     Library,
     Reader,
+    /// The PDF Lab: tools for whole files.
+    Lab,
 }
 
 /// The active pointer modality in the reader. Following the ISOTYPE idea, each
@@ -617,6 +630,13 @@ struct Reader {
     set_offset: Option<f32>,
     /// Touch: where on the scroll handle the finger grabbed it.
     lever_grab: Option<f32>,
+    /// Phone, pages kept centred: the axis the current drag scrolls along
+    /// (0 sideways, 1 down), once it has moved far enough to tell.
+    pan_axis: Option<usize>,
+    /// The tone the page bitmaps were drawn in.
+    tone_shown: Tone,
+    /// Phone, pages kept centred: the glide after a drag, in points/second.
+    pan_vel: Vec2,
     /// Touch: the handle was put away by a pinch until the next touch.
     lever_off: bool,
     /// Touch: when a finger last came down on the page (shows the handle).
@@ -696,6 +716,8 @@ impl Reader {
 pub struct Folio {
     worker: Worker,
     engine_err: Option<String>,
+    /// The PDF Lab page.
+    lab: lab::Lab,
     data: AppData,
     pal: Pal,
     view: View,
@@ -708,6 +730,8 @@ pub struct Folio {
     /// The page geometry EPUBs are being laid out for (as last sent to the
     /// engine), and a new one waiting for the window to stop changing size.
     flow_sent: Option<crate::epub::Geom>,
+    /// The view size the last layout was made for.
+    flow_view: Option<Vec2>,
     flow_wait: Option<(crate::epub::Geom, f64)>,
     tabs_restored: bool,
     /// The library view last shown, and when it changed (it fades in).
@@ -873,6 +897,7 @@ impl Folio {
         Self {
             worker,
             engine_err: None,
+            lab: lab::Lab::default(),
             data,
             pal,
             view: View::Library,
@@ -951,6 +976,7 @@ impl Folio {
             corpus_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
             tabs: Vec::new(),
             flow_sent: None,
+            flow_view: None,
             flow_wait: None,
             tabs_restored: false,
             shelf_seen: None,
@@ -1066,6 +1092,18 @@ impl Folio {
             *self.search_cache.borrow_mut() = Some((key, hits));
         }
         std::cell::Ref::map(self.search_cache.borrow(), |c| &c.as_ref().expect("filled above").1)
+    }
+
+    /// The tone the open document's pages are drawn in: the page colour
+    /// chosen, or for a flowing book set to, the app's own colours.
+    fn page_tone(&self) -> Tone {
+        match &self.reader {
+            Some(r) if r.flow && self.data.epub_app_paper => {
+                let c = |c: Color32| [c.r(), c.g(), c.b()];
+                Tone::Paper { ink: c(self.pal.txt), paper: c(self.pal.page_bg), dark: Pal::is_dark(&self.data.theme) }
+            }
+            _ => self.tone,
+        }
     }
 
     /// Change how pages are coloured; every page re-renders in the new tone.
@@ -1657,7 +1695,7 @@ impl Folio {
             if r.page_count > 0 {
                 self.data
                     .positions
-                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms(), anchor: r.anchors.get(r.current_page as usize - 1).copied(), rot: r.rot });
+                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms(), anchor: r.anchors.get(r.current_page as usize - 1).copied(), rot: r.rot, book: Some(r.book) });
                 self.save();
             }
         }
@@ -1741,11 +1779,10 @@ impl Folio {
         ctx.data_mut(|d| d.insert_temp(id, out.response.rect));
     }
 
-    /// Switch between scrolling down and turning pages like a book, keeping
-    /// the page being read.
+    /// Switch the open document between scrolling down and turning pages
+    /// like a book, keeping the page being read. Other documents (and other
+    /// tabs) keep their own layout.
     pub(super) fn set_book(&mut self, on: bool) {
-        self.data.book = on;
-        self.save();
         if let Some(r) = self.reader.as_mut() {
             r.book = on;
             r.fit = Some(if on { Fit::Page } else { Fit::Width });
@@ -1753,6 +1790,7 @@ impl Folio {
             r.book_drag = None;
             r.book_slide0 = 0.0;
         }
+        self.remember_position();
     }
 
     fn set_full(&mut self, ctx: &egui::Context, on: bool) {
@@ -2063,6 +2101,8 @@ impl Folio {
         self.worker.send(Req::Close);
         self.worker.send(Req::Open(path.clone()));
         let pos = self.data.positions.get(&id).copied();
+        // Each document keeps its own layout; a new one takes the default.
+        let book = pos.and_then(|p| p.book).unwrap_or(self.data.book);
         let path_for_kind = path.clone();
         let marks_at_open = (!self.data.unsaved.contains(&id)).then(|| self.data.highlights.get(&id).cloned().unwrap_or_default());
         self.reader = Some(Reader {
@@ -2094,7 +2134,7 @@ impl Folio {
             collapsed: HashSet::new(),
             // A book opens showing whole pages; on a phone, scrolled pages
             // always open filling the width.
-            fit: if self.data.book {
+            fit: if book {
                 Some(Fit::Page)
             } else if self.mobile {
                 Some(Fit::Width)
@@ -2122,12 +2162,15 @@ impl Folio {
             last_offset: 0.0,
             set_offset: None,
             lever_grab: None,
+            pan_axis: None,
+            tone_shown: self.tone,
+            pan_vel: Vec2::ZERO,
             lever_off: false,
             lever_seen: -10.0,
             view_top: None,
             link_back: None,
             link_back_at: 0.0,
-            book: self.data.book,
+            book,
             book_drag: None,
             book_drag_from: 0.0,
             book_vel: 0.0,
@@ -2167,7 +2210,7 @@ impl Folio {
                         r.default_size = first_size;
                         r.pages = (0..page_count).map(|_| PageSlot::default()).collect();
                         // Mark it as just opened, for "Continue reading".
-                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None, rot: r.rot });
+                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None, rot: r.rot, book: Some(r.book) });
                         pos.pages = page_count;
                         pos.opened = now_ms();
                         self.data.save();
@@ -2224,8 +2267,9 @@ impl Folio {
                 }
             }
             Res::Page { path, page, scale, tone, size_pts, img } => {
+                let want = self.page_tone();
                 if let Some(r) = &mut self.reader {
-                    if r.path == path && tone == self.tone {
+                    if r.path == path && tone == want {
                         // Not a bitmap that's already been replaced by a newer
                         // request (the old one stays on screen until it lands),
                         // nor one for a page released meanwhile: each would
@@ -2260,8 +2304,9 @@ impl Folio {
             }
             Res::Imported { path, highlights } => self.merge_file_highlights(&path, highlights),
             Res::Thumb { path, page, tone, img } => {
+                let want = self.page_tone();
                 if let Some(r) = &mut self.reader {
-                    if r.path == path && tone == self.tone && r.thumbs_requested.contains(&page) {
+                    if r.path == path && tone == want && r.thumbs_requested.contains(&page) {
                         let tex = ctx.load_texture(format!("th-{}-{page}", r.pdf_id), img, egui::TextureOptions::LINEAR);
                         r.thumbs.insert(page, tex);
                     }
@@ -2281,6 +2326,7 @@ impl Folio {
                     }
                 }
             }
+            r @ (Res::LabProgress { .. } | Res::LabDone { .. } | Res::LabInfo { .. } | Res::LabThumb { .. }) => self.lab_res(ctx, r),
             Res::SearchDone { gen } => {
                 if let Some(r) = &mut self.reader {
                     if r.find.gen == gen {
@@ -2638,9 +2684,16 @@ impl eframe::App for Folio {
                 .filter(|p| crate::doc::supported(p))
                 .collect()
         });
+        // In the Lab, dropped files go to the tool that's open.
+        if matches!(self.view, View::Lab) {
+            let all: Vec<std::path::PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+            if !all.is_empty() {
+                self.lab_add_files(ctx, all);
+            }
+        }
         // Dropped PDFs join the library and shine there; opening one is a
         // click away.
-        if !dropped.is_empty() {
+        else if !dropped.is_empty() {
             if matches!(self.view, View::Reader) {
                 self.close_reader_view();
             }
@@ -2668,6 +2721,7 @@ impl eframe::App for Folio {
             match self.view {
                 View::Library => self.ui_mobile_library(ctx),
                 View::Reader => self.ui_reader(ctx),
+                View::Lab => self.ui_lab(ctx),
             }
         } else {
         // top bar
@@ -2693,8 +2747,10 @@ impl eframe::App for Folio {
                     }
                     ui.add_space(8.0);
                     match &self.view {
-                        View::Library => {
-                            ui.label(egui::RichText::new(format!("· {}", tr("Library"))).color(pal.txt_dim).size(13.0));
+                        View::Library | View::Lab => {
+                            if let Some(lab) = view_switch(ui, &pal, matches!(self.view, View::Lab)) {
+                                self.view = if lab { View::Lab } else { View::Library };
+                            }
                         }
                         View::Reader => {
                             if ui.button(format!("‹  {}", tr("Library"))).clicked() {
@@ -2766,6 +2822,7 @@ impl eframe::App for Folio {
         match self.view {
             View::Library => self.ui_library(ctx),
             View::Reader => self.ui_reader(ctx),
+            View::Lab => self.ui_lab(ctx),
         }
         } // desktop layout
 
@@ -2896,7 +2953,8 @@ impl eframe::App for Folio {
         }
 
         // drop hint while dragging files over the window
-        if hovering_files {
+        // (The Lab shows its own drop place.)
+        if hovering_files && !matches!(self.view, View::Lab) {
             let screen = ctx.screen_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-hint")));
             painter.rect_filled(screen, CornerRadius::ZERO, pal.accent.gamma_multiply(0.10));
@@ -4930,6 +4988,7 @@ impl Folio {
 
     fn ui_outline(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
+        let tone = self.page_tone();
         let Some(r) = self.reader.as_mut() else { return };
 
         // Jump-to-page box.
@@ -4987,7 +5046,7 @@ impl Folio {
         match self.side_tab {
             SideTab::Contents => {}
             SideTab::Pages => {
-                let reqs = side_pages(ui, &pal, r, self.tone);
+                let reqs = side_pages(ui, &pal, r, tone);
                 for q in reqs {
                     self.worker.send(q);
                 }
@@ -5180,18 +5239,22 @@ impl Folio {
         let Some(r) = self.reader.as_ref().filter(|r| r.flow) else { return };
         let v = viewport.size();
         // Two pages side by side in the book layout, when there's room.
-        let two = self.data.book && v.x >= v.y * 1.2 && v.x >= 900.0;
-        let want = crate::epub::Geom::flowing((v.x, v.y), self.type_size(), two, self.mobile);
+        let two = r.book && v.x >= v.y * 1.2 && v.x >= 900.0;
+        let margins = [1.0, 0.55, 1.5][self.data.epub_margins.min(2) as usize];
+        let want = crate::epub::Geom::flowing((v.x, v.y), self.type_size(), two, self.mobile, margins);
         if self.flow_sent == Some(want) {
             self.flow_wait = None;
             return;
         }
-        let settled = matches!(self.flow_wait, Some((g, t)) if g == want && now - t >= 0.25);
+        // A window being resized is waited for; a new type size or margin
+        // (the view is the same) is laid out almost at once.
+        let wait = if self.flow_view == Some(v) { 0.06 } else { 0.25 };
+        let settled = matches!(self.flow_wait, Some((g, t)) if g == want && now - t >= wait);
         if !(settled || self.flow_sent.is_none() || r.page_count == 0) {
             if self.flow_wait.map(|(g, _)| g) != Some(want) {
                 self.flow_wait = Some((want, now));
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(260));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait + 0.01));
             return;
         }
         // The words now at the top, or those a jump is about to show.
@@ -5199,6 +5262,7 @@ impl Folio {
         let anchor = r.anchors.get(page as usize - 1).copied();
         self.worker.send(Req::Flow(Some(want)));
         self.flow_sent = Some(want);
+        self.flow_view = Some(v);
         self.flow_wait = None;
         if let (Some(r), Some(a)) = (self.reader.as_mut(), anchor) {
             r.flow_anchor = Some(a);
@@ -5276,12 +5340,26 @@ impl Folio {
 
         let mobile = self.mobile;
         let full = self.full;
-        let (touch, peek, self_book) = (self.touch, self.peek, self.data.book);
+        let (touch, peek) = (self.touch, self.peek);
+        let page_tone = self.page_tone();
+        // Phone: a drag scrolls along one axis only (see `free_pan`).
+        let lock_pan = mobile && !self.data.free_pan;
         let Some(reader) = self.reader.as_mut() else { return };
+        // Pages drawn in another tone (the app's colours changed, or a book
+        // took or left them) are drawn again.
+        if reader.tone_shown != page_tone {
+            reader.tone_shown = page_tone;
+            for slot in &mut reader.pages {
+                slot.texture = None;
+                slot.rendered_scale = -1.0;
+                slot.requested_scale = -1.0;
+            }
+            reader.thumbs.clear();
+            reader.thumbs_requested.clear();
+        }
         // The window (or a panel beside the pages) changed size this frame.
         let resized = (reader.viewport - viewport.size()).length() > 0.5;
         reader.viewport = viewport.size();
-        reader.book = self.data.book;
         // A flowing book's pages are made the size of the view.
         if reader.flow {
             reader.fit = Some(Fit::Page);
@@ -5373,7 +5451,8 @@ impl Folio {
             }
         }
         let signature = self.data.signature.clone();
-        let tone = self.tone;
+        let tone = page_tone;
+        let flat = reader.flow && self.data.epub_app_paper;
         let [pr, pg, pb] = tone.paper();
         let paper = Color32::from_rgb(pr, pg, pb);
         // Hold re-renders until the zoom has stopped changing.
@@ -5391,6 +5470,8 @@ impl Folio {
             highlights: &highlights,
             tone,
             paper,
+            page_shadow: !flat && !(reader.flow && reader.book),
+            sheet_shadow: !flat,
             default_size,
             zoom_settled,
             since_zoom,
@@ -5407,7 +5488,7 @@ impl Folio {
             requests: Vec::new(),
             follow_link: None,
             toggle_bars: false,
-            taps_bars: mobile || full || (touch && self_book),
+            taps_bars: mobile || full || (touch && reader.book),
             touch,
             peek,
             turn: 0,
@@ -5449,10 +5530,19 @@ impl Folio {
             let progress = if page_count > 1 { (reader.current_page - 1) as f32 / (page_count - 1) as f32 } else { 1.0 };
             (view, progress, 0.0)
         } else {
+            // Phone, pages kept centred: the drag is followed here, along
+            // one axis only, instead of by the scroll area.
+            let lock = lock_pan && tool == ReaderTool::Pan;
+            if lock {
+                lock_drag(ctx, ui.layer_id(), viewport, reader, &mut forced_offset);
+            } else {
+                reader.pan_axis = None;
+                reader.pan_vel = Vec2::ZERO;
+            }
             let mut area = egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 // In Pan mode a drag moves the page; otherwise drags select text.
-                .drag_to_scroll(tool == ReaderTool::Pan);
+                .drag_to_scroll(tool == ReaderTool::Pan && !lock);
             if mobile || !self.data.no_lever {
                 // A grabbable handle stands in for the scroll bar (below).
                 area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
@@ -5740,6 +5830,11 @@ struct PageFrame<'a> {
     highlights: &'a [PdfHighlight],
     tone: Tone,
     paper: Color32,
+    /// Each page casts its own shadow (not in a flowing book's spread, nor
+    /// on pages in the app's own colours, which sit flat on the background).
+    page_shadow: bool,
+    /// A flowing book's spread casts one shadow (not in the app's colours).
+    sheet_shadow: bool,
     default_size: (f32, f32),
     zoom_settled: bool,
     since_zoom: f64,
@@ -5777,6 +5872,62 @@ struct PageFrame<'a> {
 
 /// How a page responds to the pointer. In Pan mode it only takes clicks
 /// (links, taps), so drags fall through to the scroll area and move the page.
+/// A drag on the page view that scrolls along the axis it started on only
+/// (the phone reader with pages kept centred), then glides on when let go.
+/// Vertical moves go through `forced_offset`, sideways ones through
+/// `force_x`; a jump already under way wins.
+fn lock_drag(ctx: &egui::Context, layer: egui::LayerId, viewport: Rect, reader: &mut Reader, forced_offset: &mut Option<f32>) {
+    let (down, delta, vel, origin, at, pinch, dt) = ctx.input(|i| {
+        (i.pointer.primary_down(), i.pointer.delta(), i.pointer.velocity(), i.pointer.press_origin(), i.pointer.interact_pos(), i.multi_touch().is_some(), i.stable_dt.min(0.1))
+    });
+    // A drag that began on the pages themselves: not on a bar, sheet or
+    // menu over them, not on the scroll handle, not a pinch.
+    let ours = origin.is_some_and(|o| viewport.contains(o) && ctx.layer_id_at(o) == Some(layer)) && reader.lever_grab.is_none() && !pinch;
+    let mut step = Vec2::ZERO;
+    if down && ours {
+        reader.pan_vel = Vec2::ZERO;
+        if reader.pan_axis.is_none() {
+            let moved = at.zip(origin).map_or(Vec2::ZERO, |(a, o)| a - o);
+            if moved.length() > 8.0 {
+                // Mostly sideways goes sideways; anything else reads down.
+                reader.pan_axis = Some(if moved.x.abs() > moved.y.abs() * 1.5 { 0 } else { 1 });
+                step = moved; // the movement it took to tell, not lost
+            }
+        } else {
+            step = delta;
+        }
+    } else {
+        if let Some(a) = reader.pan_axis.take() {
+            reader.pan_vel[a] = vel[a];
+        }
+        // Glide, slowing as the scroll area itself would.
+        for d in 0..2 {
+            let v = reader.pan_vel[d];
+            let friction = 1000.0 * dt;
+            if v.abs() < 20.0 || friction > v.abs() {
+                reader.pan_vel[d] = 0.0;
+            } else {
+                reader.pan_vel[d] -= friction * v.signum();
+                step[d] = reader.pan_vel[d] * dt;
+            }
+        }
+        if reader.pan_vel != Vec2::ZERO {
+            ctx.request_repaint();
+        }
+    }
+    let Some(a) = reader.pan_axis.or_else(|| (reader.pan_vel != Vec2::ZERO).then(|| if reader.pan_vel.x != 0.0 { 0 } else { 1 })) else { return };
+    if step[a] == 0.0 {
+        return;
+    }
+    if a == 1 {
+        if forced_offset.is_none() {
+            *forced_offset = Some((reader.scroll_offset - step.y).max(0.0));
+        }
+    } else if reader.force_x.is_none() {
+        reader.force_x = Some((reader.scroll_x - step.x).max(0.0));
+    }
+}
+
 fn page_sense(tool: ReaderTool) -> Sense {
     match tool {
         ReaderTool::Pan | ReaderTool::Note => Sense::click(),
@@ -5940,7 +6091,9 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
 
     let p = ui.painter().clone();
     // Soft drop shadow lifts the sheet off the background.
-    p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
+    if f.page_shadow {
+        p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
+    }
     p.rect_filled(page_rect, CornerRadius::ZERO, f.paper);
     if let Some(tex) = &slot.texture {
         rotate::paint_image(&p, tex.id(), page_rect, q);
@@ -6751,7 +6904,7 @@ fn fit_zoom(r: &Reader, fit: Fit, view: Vec2) -> Option<f32> {
     // shrink every spread to make room for its size.
     let (w, h) = if r.book { typical_page(r)? } else { largest_page(r)? };
     // In the book layout, a two-page spread fits as one.
-    let w = if r.book && book_two(r, view) { 2.0 * w + BOOK_GAP } else { w };
+    let w = if r.book && book_two(r, view) { 2.0 * w + book_gap(r) } else { w };
     Some(fit_size(w, h, fit, view))
 }
 
@@ -6856,7 +7009,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         let (a, b) = spread_pages(first, n, two);
         let (aw, ah) = pts(r, a);
         let (bw, bh) = b.map_or((0.0, 0.0), |b| pts(r, b));
-        let gap = if b.is_some() { BOOK_GAP } else { 0.0 };
+        let gap = if b.is_some() { book_gap(r) } else { 0.0 };
         Vec2::new((aw + bw) * zoom + gap, ah.max(bh) * zoom)
     };
 
@@ -7085,10 +7238,16 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
             let top = crect.top() + ((crect.height() - s.y) / 2.0).max(TOP_PAD);
             let mut x = crect.center().x - s.x / 2.0 + dx;
             let (a, b) = spread_pages(first, n, two);
+            // A flowing book's spread is one sheet: one shadow under both
+            // pages (each page's own would mark a fold between them).
+            if !f.page_shadow && f.sheet_shadow {
+                let sheet = Rect::from_min_size(Pos2::new(x, top), s);
+                ui.painter().rect_filled(sheet.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
+            }
             for page in std::iter::once(a).chain(b) {
                 let (w, h) = pts(reader, page);
                 let rect = Rect::from_min_size(Pos2::new(x, top + (s.y - h * zoom) / 2.0), Vec2::new(w * zoom, h * zoom));
-                x += w * zoom + BOOK_GAP;
+                x += w * zoom + book_gap(reader);
                 let resp = ui.interact(rect, egui::Id::new(("book-page", page)), page_sense(f.tool));
                 draw_page(ui, f, reader, page - 1, rect, resp);
             }
@@ -7791,6 +7950,46 @@ fn dialog(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut egui::
 
 /// Dialog heading: a tinted icon beside a title and optional explanation,
 /// both wrapping within the dialog width.
+/// Library or Lab, in the title bar: a recessed track with the page on
+/// screen raised in it. Returns the choice when it changes (true: the Lab).
+fn view_switch(ui: &mut egui::Ui, pal: &Pal, lab: bool) -> Option<bool> {
+    let font = egui::FontId::proportional(13.0);
+    let labels = [(Icon::Library, tr("Library")), (Icon::Lab, tr("Lab"))];
+    let widths: Vec<f32> = labels.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), pal.txt).size().x + 42.0).collect();
+    let h = 30.0;
+    let (track, _) = ui.allocate_exact_size(Vec2::new(widths.iter().sum::<f32>() + 6.0, h), Sense::hover());
+    let p = ui.painter();
+    // The track sits a little below the bar: darker, with a hairline and a
+    // shade along its top edge.
+    p.rect_filled(track, CornerRadius::same(9), pal.bg);
+    p.rect_stroke(track, CornerRadius::same(9), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    p.hline(track.left() + 6.0..=track.right() - 6.0, track.top() + 1.5, Stroke::new(1.0_f32, Color32::from_black_alpha(40)));
+    // The raised part slides to the page on screen.
+    let t = ui.ctx().animate_bool_with_time(egui::Id::new("view-switch"), lab, motion(0.16));
+    let x = track.left() + 3.0 + t * widths[0];
+    let w = widths[0] + (widths[1] - widths[0]) * t;
+    let knob = Rect::from_min_size(Pos2::new(x, track.top() + 3.0), Vec2::new(w, h - 6.0));
+    p.rect_filled(knob.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(7), Color32::from_black_alpha(60));
+    p.rect_filled(knob, CornerRadius::same(7), pal.card_hov);
+    p.rect_stroke(knob, CornerRadius::same(7), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    p.hline(knob.left() + 5.0..=knob.right() - 5.0, knob.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
+    let mut out = None;
+    let mut left = track.left() + 3.0;
+    for (i, ((ic, label), w)) in labels.iter().zip(&widths).enumerate() {
+        let r = Rect::from_min_size(Pos2::new(left, track.top() + 3.0), Vec2::new(*w, h - 6.0));
+        left += w;
+        let on = (i == 1) == lab;
+        let resp = ui.interact(r, egui::Id::new(("view-switch", i)), Sense::click());
+        let c = if on { pal.txt } else if resp.hovered() { tabs::lerp_color(pal.txt_dim, pal.txt, 0.5) } else { pal.txt_dim };
+        icon::draw(ui.painter(), *ic, Rect::from_center_size(Pos2::new(r.left() + 17.0, r.center().y), Vec2::splat(15.0)), if on { pal.accent } else { c });
+        ui.painter().text(Pos2::new(r.left() + 30.0, r.center().y), egui::Align2::LEFT_CENTER, *label, font.clone(), c);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+            out = Some(i == 1);
+        }
+    }
+    out
+}
+
 fn dialog_header(ui: &mut egui::Ui, pal: &Pal, ic: Icon, accent: Color32, title: &str, detail: Option<&str>) {
     ui.horizontal_top(|ui| {
         let (bg, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());

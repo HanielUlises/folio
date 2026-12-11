@@ -13,6 +13,15 @@ pub(super) enum PickFor {
     Add,
     /// Pick a library file (.json) to merge in.
     Import,
+    /// Files for a PDF Lab tool: these extensions, one or several.
+    Lab { exts: &'static [&'static str], many: bool },
+}
+
+impl PickFor {
+    /// Several files are picked, then confirmed at the foot.
+    fn multi(self) -> bool {
+        matches!(self, PickFor::Add | PickFor::Lab { many: true, .. })
+    }
 }
 
 struct Entry {
@@ -61,10 +70,11 @@ impl FileBrowser {
                     let path = e.path();
                     let meta = std::fs::metadata(&path).ok();
                     let dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                    let pdf = if self.mode == PickFor::Import {
-                        path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("json"))
-                    } else {
-                        crate::doc::supported(&path)
+                    let ext = path.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+                    let pdf = match self.mode {
+                        PickFor::Import => ext == "json",
+                        PickFor::Lab { exts, .. } => exts.contains(&ext.as_str()),
+                        _ => crate::doc::supported(&path),
                     };
                     if dir || pdf {
                         self.entries.push(Entry { name, path, dir, size: meta.map_or(0, |m| m.len()) });
@@ -160,6 +170,7 @@ impl Folio {
                             PickFor::Open => tr("Open a PDF"),
                             PickFor::Add => tr("Add PDFs"),
                             PickFor::Import => tr("Import library"),
+                            PickFor::Lab { many, .. } => if many { tr("Choose files") } else { tr("Choose a file") },
                         };
                         ui.painter().text(Pos2::new(up_rect.right() + 8.0, bar.top() + 18.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(16.0), pal.txt);
                         let place = display_dir(&b.dir);
@@ -190,7 +201,7 @@ impl Folio {
                         });
                         ui.add_space(10.0);
 
-                        let footer_h = if b.mode == PickFor::Add { 68.0 } else { 0.0 };
+                        let footer_h = if b.mode.multi() { 68.0 } else { 0.0 };
                         let list_h = (ui.available_height() - footer_h).max(60.0);
 
                         // ── No access yet ───────────────────────────────────
@@ -247,7 +258,7 @@ impl Folio {
                                     let ic_rect = Rect::from_center_size(Pos2::new(row.left() + 34.0, row.center().y), Vec2::splat(24.0));
                                     icon::draw(p, if e.dir { Icon::Folder } else { Icon::File }, ic_rect, if e.dir { pal.accent } else { pal.txt_dim });
                                     let x = row.left() + 62.0;
-                                    let right_pad = if b.mode == PickFor::Add && !e.dir { 56.0 } else { 20.0 };
+                                    let right_pad = if b.mode.multi() && !e.dir { 56.0 } else { 20.0 };
                                     let font = egui::FontId::proportional(14.5);
                                     let name = fit_text(p, &e.name, &font, row.right() - x - right_pad);
                                     if e.dir {
@@ -256,7 +267,7 @@ impl Folio {
                                         p.text(Pos2::new(x, row.center().y - 9.0), egui::Align2::LEFT_CENTER, name, font, pal.txt);
                                         p.text(Pos2::new(x, row.center().y + 11.0), egui::Align2::LEFT_CENTER, human_size(e.size), egui::FontId::proportional(11.5), pal.txt_dim);
                                     }
-                                    if b.mode == PickFor::Add && !e.dir {
+                                    if b.mode.multi() && !e.dir {
                                         let c = Pos2::new(row.right() - 32.0, row.center().y);
                                         if selected {
                                             p.circle_filled(c, 11.0, pal.accent);
@@ -279,8 +290,8 @@ impl Folio {
                                 }
                                 if let Some(f) = pick {
                                     match b.mode {
-                                        PickFor::Open | PickFor::Import => outcome = Outcome::Done(vec![f]),
-                                        PickFor::Add => {
+                                        PickFor::Open | PickFor::Import | PickFor::Lab { many: false, .. } => outcome = Outcome::Done(vec![f]),
+                                        PickFor::Add | PickFor::Lab { many: true, .. } => {
                                             if let Some(i) = b.selected.iter().position(|x| x == &f) {
                                                 b.selected.remove(i);
                                             } else {
@@ -293,11 +304,12 @@ impl Folio {
                         }
 
                         // ── Footer (Add): confirm the selection ─────────────
-                        if b.mode == PickFor::Add {
+                        if b.mode.multi() {
                             let (foot, _) = ui.allocate_exact_size(Vec2::new(rect.width(), footer_h), Sense::hover());
                             ui.painter().rect_filled(foot, CornerRadius::ZERO, pal.panel);
                             let n = b.selected.len();
                             let label = match n {
+                                n if b.mode != PickFor::Add => if n == 0 { tr("Pick the files").to_string() } else { trf!("Use {n} files", n = n) },
                                 0 => tr("Pick PDFs to add").to_string(),
                                 1 => tr("Add 1 PDF").to_string(),
                                 n => trf!("Add {n} PDFs", n = n),
@@ -344,6 +356,7 @@ impl Folio {
                         self.import_library(ctx, &f);
                     }
                 }
+                PickFor::Lab { .. } => self.lab_add_files(ctx, files),
                 PickFor::Add => {
                     let n = files.len();
                     self.add_pdfs(ctx, files);

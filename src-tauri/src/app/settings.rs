@@ -65,7 +65,8 @@ impl Folio {
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
         let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
-        let (mut flip_book, mut flip_perf) = (false, false);
+        let (mut flip_book, mut flip_perf, mut flip_pan, mut flip_paper) = (false, false, false, false);
+        let mut margins: Option<u8> = None;
         let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
@@ -125,7 +126,11 @@ impl Folio {
                         if let Some(i) = choice(ui, &pal, tr("Page colour"), None, &[tr("Normal"), tr("Sepia"), tr("Night")], tones.iter().position(|t| *t == self.tone)) {
                             tone = Some(tones[i]);
                         }
-                        flip_book = toggle(ui, &pal, tr("Book layout"), Some(tr("Turn pages sideways, like a book")), self.data.book);
+                        flip_book = toggle(ui, &pal, tr("Book layout"), Some(tr("New documents turn pages sideways, like a book")), self.data.book);
+                        if let Some(i) = choice(ui, &pal, tr("Book margins"), Some(tr("Space around the text of EPUB books")), &[tr("Normal"), tr("Narrow"), tr("Wide")], Some(self.data.epub_margins.min(2) as usize)) {
+                            margins = Some(i as u8);
+                        }
+                        flip_paper = toggle(ui, &pal, tr("Books in the app's colours"), Some(tr("EPUB pages take the app's background and text instead of a paper page")), self.data.epub_app_paper);
                         if let Some(i) = choice(ui, &pal, tr("Contents"), Some(tr("How a document's table of contents opens")), &[tr("Fully expanded"), tr("Top level only")], Some(self.data.contents_folded as usize)) {
                             contents_folded = Some(i == 1);
                         }
@@ -135,6 +140,9 @@ impl Folio {
                                 speed = Some(SPEEDS[i].0);
                             }
                             flip_inertia = toggle(ui, &pal, tr("Smooth scrolling"), None, !self.data.no_inertia);
+                        }
+                        if mobile {
+                            flip_pan = toggle(ui, &pal, tr("Keep pages centred"), Some(tr("Scrolling down never moves a zoomed-in page sideways; swipe sideways to see its edges")), !self.data.free_pan);
                         }
                         flip_lever = toggle(ui, &pal, tr("Scroll handle"), None, !self.data.no_lever);
                         if !self.data.no_lever {
@@ -236,8 +244,23 @@ impl Folio {
             self.data.scroll_speed = s.to_string();
             self.save();
         }
+        // Only the default for documents not opened yet: each document
+        // keeps its own layout, switched from the reader.
         if flip_book {
-            self.set_book(!self.data.book);
+            self.data.book = !self.data.book;
+            self.save();
+        }
+        if let Some(m) = margins {
+            self.data.epub_margins = m;
+            self.save();
+        }
+        if flip_paper {
+            self.data.epub_app_paper = !self.data.epub_app_paper;
+            self.save();
+        }
+        if flip_pan {
+            self.data.free_pan = !self.data.free_pan;
+            self.save();
         }
         if let Some(f) = contents_folded {
             self.data.contents_folded = f;

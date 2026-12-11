@@ -198,12 +198,15 @@ fn own_exe() -> Result<(PathBuf, PathBuf), String> {
     use crate::i18n::tr;
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("no folder")?.to_path_buf();
-    // Anything under a Cargo project's target folder (builds, tests).
-    let dev = exe.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target") && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file()));
-    if dev {
+    if is_dev_build(&exe) {
         return Err(tr("This is a development build, so it isn't replaced.").to_string());
     }
     Ok((exe, dir))
+}
+
+/// Anything under a Cargo project's target folder (builds, tests).
+pub fn is_dev_build(exe: &Path) -> bool {
+    exe.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target") && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
 }
 
 /// Put release `r` in place of the running executable.

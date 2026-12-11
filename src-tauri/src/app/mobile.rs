@@ -237,6 +237,7 @@ impl Folio {
                     Some(LibAction::Import) => self.import_dialog(ctx),
                     Some(LibAction::Settings) => self.settings_open = true,
                     Some(LibAction::Organize) => self.start_organize(),
+                    Some(LibAction::Lab) => self.view = View::Lab,
                     Some(LibAction::Graph) => {
                         self.filter = Filter::All;
                         self.lib_layout = LibLayout::Graph;
@@ -706,6 +707,7 @@ pub(super) enum LibAction {
     Import,
     Organize,
     Graph,
+    Lab,
     Settings,
     #[cfg_attr(not(feature = "drive"), allow(dead_code))]
     Drive,
@@ -908,6 +910,9 @@ impl Folio {
             if sheet_row(ui, &pal, Icon::Graph, pal.txt, tr("Topic graph"), true).clicked() {
                 act = Some(LibAction::Graph);
             }
+            if sheet_row(ui, &pal, Icon::Lab, pal.txt, tr("PDF Lab"), true).clicked() {
+                act = Some(LibAction::Lab);
+            }
             if sheet_row(ui, &pal, Icon::Export, pal.txt, tr("Export library"), true).clicked() {
                 act = Some(LibAction::Export);
             }
@@ -1033,7 +1038,7 @@ impl Folio {
         let turnable = r.turnable() && r.sign.is_none();
         let writable = crate::doc::writable(&r.path);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
-        let book = self.data.book;
+        let book = r.book;
         // A phone is always full screen; a narrow desktop window is not.
         let full = (!platform::is_phone()).then_some(self.full);
         let mut close = false;

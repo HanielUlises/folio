@@ -194,6 +194,11 @@ impl Engine {
     /// to pdfium by path: pdfium would otherwise keep reading the file lazily,
     /// so saving over it (or, on Windows, even renaming it) while it is open
     /// would corrupt the document or fail outright.
+    /// The library itself, for the PDF Lab's whole-file tools.
+    pub(crate) fn pdfium(&self) -> &'static Pdfium {
+        self.pdfium
+    }
+
     pub fn open(&self, path: &str) -> Result<Doc, String> {
         self.open_checked(path).map(|(d, _)| d)
     }

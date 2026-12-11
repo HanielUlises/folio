@@ -265,6 +265,10 @@ pub struct ReadPos {
     /// How the pages are turned, in quarter turns clockwise (0–3).
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub rot: u8,
+    /// This document's layout: pages turned like a book, or scrolled down.
+    /// None: as set in Settings for new documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<bool>,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -332,6 +336,13 @@ pub struct AppData {
     /// EPUB type size (1 is normal; 0 means not set).
     #[serde(default)]
     pub epub_size: f32,
+    /// EPUB margins: 0 normal, 1 narrow, 2 wide.
+    #[serde(default)]
+    pub epub_margins: u8,
+    /// EPUB pages in the app's own background and text colours, instead of
+    /// paper.
+    #[serde(default)]
+    pub epub_app_paper: bool,
     /// "Continue reading" folded away in the library.
     #[serde(default)]
     pub hide_recent: bool,
@@ -344,7 +355,13 @@ pub struct AppData {
     /// Phone reader: no "Page N of M" bubble while dragging the handle.
     #[serde(default)]
     pub no_lever_page: bool,
-    /// Reader: turn pages sideways like a book instead of scrolling down.
+    /// Phone reader: a drag may move the page in any direction. Off (the
+    /// default), a drag scrolls only along the axis it started on, so a
+    /// zoomed-in page stays where it is sideways while reading down.
+    #[serde(default)]
+    pub free_pan: bool,
+    /// Reader: documents open turning pages sideways like a book instead of
+    /// scrolling down (each document then keeps its own choice).
     #[serde(default)]
     pub book: bool,
     /// The user's handwritten signature, drawn once and reused.

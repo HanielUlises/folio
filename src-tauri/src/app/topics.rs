@@ -100,7 +100,7 @@ enum TopicAction {
 }
 
 /// A rectangle outlined in dashes (a place something would go).
-fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
+pub(super) fn dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke) {
     let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     p.extend(egui::Shape::dashed_line(&pts, stroke, 4.0, 3.0));
 }

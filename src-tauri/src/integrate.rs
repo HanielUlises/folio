@@ -16,11 +16,14 @@ use std::path::Path;
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn ensure_registered() {
     let Ok(exe) = std::env::current_exe() else { return };
+    // A development build registers only where Folio isn't installed, so
+    // running it doesn't take over the launcher of the installed copy.
+    let dev = crate::update::is_dev_build(&exe.canonicalize().unwrap_or_else(|_| exe.clone()));
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-    linux_register(&exe);
+    linux_register(&exe, dev);
     #[cfg(target_os = "windows")]
     windows_register(&exe);
-    let _ = exe;
+    let _ = (exe, dev);
 }
 
 /// Write `bytes` to `path` when absent or different (icon upgrades, another
@@ -66,7 +69,7 @@ pub fn launcher_icons(paint: &dyn Fn(&'static [u8]) -> std::borrow::Cow<'static,
 
 /// Install a `.desktop` entry and hicolor icons under `~/.local/share`.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-fn linux_register(exe: &Path) {
+fn linux_register(exe: &Path, dev: bool) {
     let Some(data) = dirs::data_dir() else { return };
     let exec = exe.display().to_string();
     let entry = format!(
@@ -85,6 +88,9 @@ fn linux_register(exe: &Path) {
          Keywords=PDF;EPUB;DjVu;ebook;reader;library;documents;\n"
     );
     let desktop = data.join("applications").join("folio.desktop");
+    if dev && desktop.exists() {
+        return;
+    }
     // Rewrite when missing, when the executable moved to a new path, or
     // when it predates EPUB and DjVu.
     let up_to_date = std::fs::read_to_string(&desktop)

@@ -54,16 +54,17 @@ impl Geom {
     /// to fill the screen like an e-reader. `size` scales the type (1 is
     /// normal); `two` lays out for two pages side by side. Lines are kept to
     /// a readable length: on a wide screen the page is narrower than the
-    /// view.
-    pub fn flowing(view: (f32, f32), size: f32, two: bool, phone: bool) -> Self {
+    /// view. `margins` scales the space around the text (1 is normal).
+    pub fn flowing(view: (f32, f32), size: f32, two: bool, phone: bool, margins: f32) -> Self {
         let base = (if phone { 15.0 } else { 17.0 }) * size.clamp(0.5, 3.0);
+        let k = margins.clamp(0.4, 2.0);
         let (vw, vh) = (view.0.max(200.0), view.1.max(200.0));
-        let room = if two { (vw - BOOK_SIDES - BOOK_GAP_PT) / 2.0 } else { vw - BOOK_SIDES };
-        let margin_x = (base * 1.5).max(room * 0.06).min(room * 0.2);
+        let room = if two { (vw - BOOK_SIDES) / 2.0 } else { vw - BOOK_SIDES };
+        let margin_x = (base * 2.2 * k).max(room * 0.08 * k).min(room * 0.25);
         let measure = base * 34.0;
         let page_w = room.min(measure + 2.0 * margin_x).max(base * 8.0).round();
         let page_h = (vh - 2.0 * BOOK_TOP_PAD).max(base * 10.0).round();
-        Geom { page_w, page_h, margin_x, margin_top: (base * 2.2).round(), margin_bottom: (base * 3.0).round(), base }
+        Geom { page_w, page_h, margin_x, margin_top: (base * 2.6 * k).round(), margin_bottom: (base * 3.2 * k).round(), base }
     }
 }
 
@@ -71,7 +72,6 @@ impl Geom {
 /// app.rs), so a flowing page fills the view at zoom 1.
 const BOOK_SIDES: f32 = 40.0;
 const BOOK_TOP_PAD: f32 = 12.0;
-const BOOK_GAP_PT: f32 = 2.0;
 
 thread_local! {
     /// The geometry of the book being laid out or drawn on this thread.
@@ -413,6 +413,43 @@ impl Book {
         with_geom(self.geom, || self.render_now(page, scale))
     }
 
+    /// Render a page with its text and paper recoloured by `tone`, leaving
+    /// its photographs as they are (a picture with see-through parts, often
+    /// a formula or a drawing in black ink, is recoloured with the text so
+    /// it shows on a dark page).
+    pub fn render_toned(&self, page: u32, scale: f32, tone: crate::engine::Tone) -> Result<PageImage, String> {
+        let mut img = self.render(page, scale)?;
+        let p = self.pages.get(page as usize).ok_or("no such page")?;
+        // Copy the photographs out, recolour the page, put them back.
+        let (w, h) = (img.width, img.height);
+        let mut keep: Vec<(usize, usize, usize, usize, Vec<u8>)> = Vec::new();
+        for im in &p.images {
+            if !self.picture(im.img).is_some_and(|src| opaque(&src)) {
+                continue;
+            }
+            let x0 = ((im.rect[0] * scale).floor().max(0.0) as usize).min(w);
+            let y0 = ((im.rect[1] * scale).floor().max(0.0) as usize).min(h);
+            let x1 = (((im.rect[0] + im.rect[2]) * scale).ceil() as usize).min(w);
+            let y1 = (((im.rect[1] + im.rect[3]) * scale).ceil() as usize).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let mut px = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+            for y in y0..y1 {
+                px.extend_from_slice(&img.rgba[(y * w + x0) * 4..(y * w + x1) * 4]);
+            }
+            keep.push((x0, y0, x1, y1, px));
+        }
+        tone.apply(&mut img.rgba);
+        for (x0, y0, x1, y1, px) in keep {
+            let row = (x1 - x0) * 4;
+            for (k, y) in (y0..y1).enumerate() {
+                img.rgba[(y * w + x0) * 4..(y * w + x1) * 4].copy_from_slice(&px[k * row..(k + 1) * row]);
+            }
+        }
+        Ok(img)
+    }
+
     fn render_now(&self, page: u32, scale: f32) -> Result<PageImage, String> {
         let p = self.pages.get(page as usize).ok_or("no such page")?;
         let width = ((page_w() * scale).round() as usize).max(1);
@@ -650,15 +687,33 @@ struct Package {
 }
 
 fn read_entry(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<Vec<u8>> {
-    let idx = zip.index_for_name(name).or_else(|| {
+    read_entry_head(zip, name, u64::MAX)
+}
+
+/// The first `limit` bytes of a file in the book.
+fn read_entry_head(zip: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str, limit: u64) -> Option<Vec<u8>> {
+    let idx = entry_index(zip, name)?;
+    let f = zip.by_index(idx).ok()?;
+    let mut out = Vec::with_capacity(f.size().min(limit).min(64 << 20) as usize);
+    f.take(limit).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Whether a picture has no see-through parts (checked on a sample).
+fn opaque(img: &image::RgbaImage) -> bool {
+    let px = img.as_raw();
+    let n = px.len() / 4;
+    let step = (n / 4096).max(1);
+    (0..n).step_by(step).all(|i| px[i * 4 + 3] >= 250)
+}
+
+/// Where a file is in the book.
+fn entry_index(zip: &zip::ZipArchive<Cursor<Vec<u8>>>, name: &str) -> Option<usize> {
+    zip.index_for_name(name).or_else(|| {
         // Some books get the case of their own file names wrong.
         let lower = name.to_ascii_lowercase();
         zip.file_names().position(|n| n.is_ok_and(|n| n.to_ascii_lowercase() == lower))
-    })?;
-    let mut f = zip.by_index(idx).ok()?;
-    let mut out = Vec::with_capacity(f.size().min(64 << 20) as usize);
-    f.read_to_end(&mut out).ok()?;
-    Some(out)
+    })
 }
 
 /// Text from bytes: UTF-8 (with or without a BOM), UTF-16, or Latin-1.
@@ -802,8 +857,31 @@ impl Package {
 
     /// A picture's size in pixels, read from its header.
     fn image_size(&mut self, path: &str) -> Option<(u32, u32)> {
-        let bytes = read_entry(&mut self.zip, path)?;
-        image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+        // A book is laid out again at every type size: the sizes found are
+        // kept, by the picture's checksum and length.
+        static SEEN: OnceLock<std::sync::Mutex<HashMap<(u32, u64), Option<(u32, u32)>>>> = OnceLock::new();
+        let key = {
+            let idx = entry_index(&self.zip, path)?;
+            let f = self.zip.by_index_raw(idx).ok()?;
+            (f.crc32(), f.size())
+        };
+        let seen = SEEN.get_or_init(Default::default);
+        if let Some(&got) = seen.lock().ok()?.get(&key) {
+            return got;
+        }
+        let size = |b: &[u8]| image::ImageReader::new(Cursor::new(b)).with_guessed_format().ok()?.into_dimensions().ok();
+        // The size is in the file's first bytes: no need to unpack the whole
+        // picture.
+        const HEAD: u64 = 64 << 10;
+        let head = read_entry_head(&mut self.zip, path, HEAD)?;
+        let got = size(&head).or_else(|| if head.len() as u64 >= HEAD { size(&read_entry(&mut self.zip, path)?) } else { None });
+        if let Ok(mut m) = seen.lock() {
+            if m.len() > 100_000 {
+                m.clear();
+            }
+            m.insert(key, got);
+        }
+        got
     }
 }
 
@@ -1046,6 +1124,53 @@ struct El {
 impl Compound {
     fn matches(&self, e: &El) -> bool {
         self.tag.as_ref().is_none_or(|t| *t == e.tag) && self.id.as_ref().is_none_or(|i| *i == e.id) && self.classes.iter().all(|c| e.classes.iter().any(|x| x == c))
+    }
+}
+
+/// A chapter's rules sorted by what their last compound needs of the element
+/// (an id, else a class, else a tag), as browsers do: an element is checked
+/// only against the rules that could apply to it, not every rule in a book's
+/// style sheets (over a thousand in some), and books are laid out again at
+/// every type size.
+struct RuleIndex<'a> {
+    by_id: HashMap<&'a str, Vec<u32>>,
+    by_class: HashMap<&'a str, Vec<u32>>,
+    by_tag: HashMap<&'a str, Vec<u32>>,
+    any: Vec<u32>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(rules: &'a [Rule]) -> Self {
+        let mut ix = RuleIndex { by_id: HashMap::new(), by_class: HashMap::new(), by_tag: HashMap::new(), any: Vec::new() };
+        for (i, r) in rules.iter().enumerate() {
+            let i = i as u32;
+            let Some(last) = r.sel.last() else { continue };
+            if let Some(id) = &last.id {
+                ix.by_id.entry(id.as_str()).or_default().push(i);
+            } else if let Some(c) = last.classes.first() {
+                ix.by_class.entry(c.as_str()).or_default().push(i);
+            } else if let Some(t) = &last.tag {
+                ix.by_tag.entry(t.as_str()).or_default().push(i);
+            } else {
+                ix.any.push(i);
+            }
+        }
+        ix
+    }
+
+    /// The rules that may apply to `e`, in the order given (by priority).
+    fn candidates(&self, e: &El) -> Vec<u32> {
+        let mut out = self.any.clone();
+        out.extend(self.by_tag.get(e.tag.as_str()).into_iter().flatten());
+        if !e.id.is_empty() {
+            out.extend(self.by_id.get(e.id.as_str()).into_iter().flatten());
+        }
+        for c in &e.classes {
+            out.extend(self.by_class.get(c.as_str()).into_iter().flatten());
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -1737,6 +1862,7 @@ struct Builder<'a> {
     pkg: &'a mut Package,
     file: &'a str,
     rules: &'a [Rule],
+    index: RuleIndex<'a>,
     fonts: &'static Faces,
     /// Open elements: selector view, style, and what they set up.
     path: Vec<El>,
@@ -1768,7 +1894,7 @@ struct Frame {
 
 impl<'a> Builder<'a> {
     fn new(lay: &'a mut Layout, pkg: &'a mut Package, file: &'a str, rules: &'a [Rule], fonts: &'static Faces) -> Self {
-        Builder { lay, pkg, file, rules, fonts, path: Vec::new(), stack: Vec::new(), para: None, gap: 0.0, anchors: Vec::new(), text_seen: false, marker: None }
+        Builder { lay, pkg, file, rules, index: RuleIndex::new(rules), fonts, path: Vec::new(), stack: Vec::new(), para: None, gap: 0.0, anchors: Vec::new(), text_seen: false, marker: None }
     }
 
     fn style(&self) -> Style {
@@ -1843,7 +1969,9 @@ impl<'a> Builder<'a> {
         let parent_frame = self.stack.last();
         // Declarations by priority: the browser's, the book's, the element's own.
         let mut decls: Vec<(&str, &str)> = ua_decls(tag).to_vec();
-        for r in self.rules {
+        let rules = self.rules;
+        for i in self.index.candidates(self.path.last().expect("just pushed")) {
+            let r = &rules[i as usize];
             if rule_matches(r, &self.path) {
                 decls.extend(r.decls.iter().map(|(k, v)| (k.as_str(), v.as_str())));
             }
@@ -2737,8 +2865,8 @@ pub(crate) mod tests {
         let ch1 = xhtml(&format!("<h1>One</h1><p>{long}</p>"));
         let bytes = book(&[("ch1.xhtml", &ch1)], &[], None);
         let open = |g: Geom| with_geom(g, || Book::from_bytes(bytes.clone()).expect("opens"));
-        let small = open(Geom::flowing((900.0, 700.0), 1.0, false, false));
-        let big = open(Geom::flowing((900.0, 700.0), 1.6, false, false));
+        let small = open(Geom::flowing((900.0, 700.0), 1.0, false, false, 1.0));
+        let big = open(Geom::flowing((900.0, 700.0), 1.6, false, false, 1.0));
         assert_eq!(small.page_size(0), (small.geom().page_w, small.geom().page_h));
         // Bigger type, more pages.
         assert!(big.page_count() > small.page_count(), "{} vs {}", big.page_count(), small.page_count());

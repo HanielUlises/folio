@@ -42,6 +42,9 @@ pub enum Tone {
     /// Light text on a dark page; hues are preserved, so figures and
     /// highlights keep their colours.
     Night,
+    /// The app's own colours (an EPUB set to look like the app): text in
+    /// `ink` on `paper`; `dark` when the paper is the darker of the two.
+    Paper { ink: [u8; 3], paper: [u8; 3], dark: bool },
 }
 
 impl Tone {
@@ -58,6 +61,7 @@ impl Tone {
             Tone::Normal => "normal",
             Tone::Sepia => "sepia",
             Tone::Night => "night",
+            Tone::Paper { .. } => "normal",
         }
     }
 
@@ -67,17 +71,19 @@ impl Tone {
             Tone::Normal => [255, 255, 255],
             Tone::Sepia => [0xf4, 0xec, 0xd8],
             Tone::Night => [0x1e, 0x1e, 0x21],
+            Tone::Paper { paper, .. } => paper,
         }
     }
 
     /// Recolour an RGBA bitmap in place.
-    fn apply(self, rgba: &mut [u8]) {
-        let (ink, paper): ([f32; 3], [f32; 3]) = match self {
+    pub(crate) fn apply(self, rgba: &mut [u8]) {
+        let f = |c: [u8; 3]| c.map(f32::from);
+        let (ink, paper, night): ([f32; 3], [f32; 3], bool) = match self {
             Tone::Normal => return,
-            Tone::Sepia => ([0x3b as f32, 0x2f as f32, 0x22 as f32], [0xf4 as f32, 0xec as f32, 0xd8 as f32]),
-            Tone::Night => ([0xe2 as f32, 0xde as f32, 0xd6 as f32], [0x1e as f32, 0x1e as f32, 0x21 as f32]),
+            Tone::Sepia => ([0x3b as f32, 0x2f as f32, 0x22 as f32], [0xf4 as f32, 0xec as f32, 0xd8 as f32], false),
+            Tone::Night => ([0xe2 as f32, 0xde as f32, 0xd6 as f32], [0x1e as f32, 0x1e as f32, 0x21 as f32], true),
+            Tone::Paper { ink, paper, dark } => (f(ink), f(paper), dark),
         };
-        let night = self == Tone::Night;
         for px in rgba.chunks_exact_mut(4) {
             let mut c = [px[0] as f32, px[1] as f32, px[2] as f32];
             if night {
@@ -158,11 +164,21 @@ pub enum Req {
     /// page), the open one included: it is laid out again and reported
     /// like a newly opened document.
     Flow(Option<crate::epub::Geom>),
+    /// A PDF Lab tool, run on whole files (see `lab.rs`).
+    Lab { id: u64, job: crate::lab::Job },
+    /// How many pages a file has (for the Lab's file list).
+    LabInfo { path: String },
+    /// A page of a file in the Lab, `width_px` wide.
+    LabThumb { path: String, page: u32, width_px: u32 },
 }
 
 pub enum Res {
     /// pdfium could not be initialised; the whole engine is unavailable.
     EngineError(String),
+    LabProgress { id: u64, done: f32 },
+    LabDone { id: u64, result: Result<crate::lab::Done, String> },
+    LabInfo { path: String, pages: Option<u32> },
+    LabThumb { path: String, page: u32, img: ColorImage },
     Opened {
         path: String,
         page_count: u32,
@@ -564,6 +580,38 @@ fn finish_import(import: &mut Option<Import>, open: &Option<(String, AnyDoc)>, t
     let _ = tx.send(Res::Imported { path, highlights: job.found() });
 }
 
+thread_local! {
+    /// The file the Lab last looked into (page counts, page pictures), kept
+    /// open while its pages are shown.
+    static LAB_DOC: std::cell::RefCell<Option<(String, std::rc::Rc<crate::pdf::Doc>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The file at `path`, read for the Lab (on the PDF thread).
+fn lab_doc(engine: &Engine, path: &str) -> Option<std::rc::Rc<crate::pdf::Doc>> {
+    LAB_DOC.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some((p, d)) = c.as_ref() {
+            if p == path {
+                return Some(d.clone());
+            }
+        }
+        let d = std::rc::Rc::new(engine.open_to_read(path).ok()?);
+        *c = Some((path.to_string(), d.clone()));
+        Some(d)
+    })
+}
+
+/// A page drawn in `tone`. A book in the app's own colours keeps its
+/// photographs as they are.
+fn toned(d: &AnyDoc, page: u32, scale: f32, tone: Tone) -> Result<crate::pdf::PageImage, String> {
+    if let (AnyDoc::Epub(b), Tone::Paper { .. }) = (d, tone) {
+        return b.render_toned(page, scale, tone);
+    }
+    let mut img = d.render(page, scale)?;
+    tone.apply(&mut img.rgba);
+    Ok(img)
+}
+
 /// Queue a request, superseding an older render of the same page.
 fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
     match &req {
@@ -573,6 +621,9 @@ fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
         Req::Thumb { path, page, .. } => {
             queue.retain(|q| !matches!(q, Req::Thumb { path: p, page: n, .. } if p == path && n == page));
         }
+        // Only the newest layout of a flowing book is worth making (type
+        // size stepped several times, a window being resized).
+        Req::Flow(_) => queue.retain(|q| !matches!(q, Req::Flow(_))),
         _ => {}
     }
     queue.push_back(req);
@@ -595,6 +646,8 @@ fn priority(req: &Req) -> u8 {
         Req::Chars { .. } => 2,
         Req::Render { prefetch: true, .. } => 3,
         Req::Thumb { .. } => 4,
+        Req::Lab { .. } | Req::LabInfo { .. } => 2,
+        Req::LabThumb { .. } => 4,
         Req::Cover { .. } | Req::Profile { .. } => 5,
     }
 }
@@ -609,6 +662,34 @@ fn handle(
 ) {
     match req {
         Req::Close | Req::Search { .. } => {} // handled by the loop
+        Req::Lab { id, job } => {
+            let mut last = 0.0f32;
+            let result = crate::lab::run(engine, &job, &mut |done| {
+                // A step at a time, not at every page.
+                if done - last >= 0.01 || done >= 1.0 {
+                    last = done;
+                    let _ = tx.send(Res::LabProgress { id, done });
+                    ctx.request_repaint();
+                }
+            });
+            let _ = tx.send(Res::LabDone { id, result });
+            ctx.request_repaint();
+        }
+        Req::LabInfo { path } => {
+            let pages = lab_doc(engine, &path).map(|d| d.page_count);
+            let _ = tx.send(Res::LabInfo { path, pages });
+            ctx.request_repaint();
+        }
+        Req::LabThumb { path, page, width_px } => {
+            if let Some(d) = lab_doc(engine, &path) {
+                let (w, _) = d.page_size(page).unwrap_or((595.0, 842.0));
+                if let Ok(img) = d.render(page, width_px as f32 / w.max(1.0)) {
+                    let img = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                    let _ = tx.send(Res::LabThumb { path, page, img });
+                    ctx.request_repaint();
+                }
+            }
+        }
         Req::Flow(geom) => {
             crate::epub::set_flow(geom);
             // The open book follows: laid out again for the new pages.
@@ -692,8 +773,7 @@ fn handle(
             // was just closed must not evict the one now open.
             if let Some(d) = current(open, &path) {
                 let size_pts = d.page_size(page).unwrap_or((595.0, 842.0));
-                if let Ok(mut img) = d.render(page, scale) {
-                    tone.apply(&mut img.rgba);
+                if let Ok(img) = toned(d, page, scale, tone) {
                     let color = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
                     let _ = tx.send(Res::Page { path, page, scale, tone, size_pts, img: color });
                     ctx.request_repaint();
@@ -703,8 +783,7 @@ fn handle(
         Req::Thumb { path, page, width_px, tone } => {
             if let Some(d) = current(open, &path) {
                 let (w, _) = d.page_size(page).unwrap_or((595.0, 842.0));
-                if let Ok(mut img) = d.render(page, width_px as f32 / w.max(1.0)) {
-                    tone.apply(&mut img.rgba);
+                if let Ok(img) = toned(d, page, width_px as f32 / w.max(1.0), tone) {
                     let color = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
                     let _ = tx.send(Res::Thumb { path, page, tone, img: color });
                     ctx.request_repaint();
