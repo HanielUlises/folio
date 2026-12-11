@@ -670,6 +670,12 @@ struct Reader {
     book_wheel_used: bool,
     /// Book layout: where the finger (or mouse) went down on the page.
     book_press: Option<Pos2>,
+    /// Book layout: a zoom to keep anchored — the zoom before it and the
+    /// spot (in the view, px from its top-left) that stays put.
+    book_zoom: Option<(f32, Vec2)>,
+    /// Book layout: this touch became a pinch; until every finger is
+    /// lifted, the one left down neither drags nor turns the page.
+    book_pinched: bool,
     /// Book layout: a page just turned; stop the wheel's glide.
     book_stop_glide: bool,
     /// Signing mode (see `sign.rs`).
@@ -2181,6 +2187,8 @@ impl Folio {
             book_wheel_at: -10.0,
             book_wheel_used: false,
             book_press: None,
+            book_zoom: None,
+            book_pinched: false,
             book_stop_glide: false,
             sign: None,
             marks_at_open,
@@ -5289,7 +5297,9 @@ impl Folio {
     /// Returns a forced vertical scroll offset for this frame that keeps the
     /// point under the pointer visually fixed, or `None` if nothing zoomed.
     fn apply_scroll_zoom(&mut self, ctx: &egui::Context, viewport: Rect, now: f64) -> Option<f32> {
-        let (zoom_delta, hover) = ctx.input(|i| (i.zoom_delta(), i.pointer.hover_pos()));
+        // A pinch zooms about the point between the fingers (the pointer
+        // follows only the first of them).
+        let (zoom_delta, hover) = ctx.input(|i| (i.zoom_delta(), i.multi_touch().map(|m| m.center_pos).or(i.pointer.hover_pos())));
         // On Linux, egui's zoom_delta is always 1.0 for a trackpad pinch (winit
         // never delivers the gesture), so fold in the factor our libinput reader
         // captured. On other platforms this is a no-op (field absent).
@@ -5398,6 +5408,14 @@ impl Folio {
         if let Some(z) = reader.pending_zoom.take() {
             if let Some(off) = zoom_to(reader, z, viewport.height() * 0.5, viewport.width() * 0.5, viewport.width(), now) {
                 forced_offset = Some(off);
+            }
+        }
+        // A phone's book layout fits the whole page to the screen and holds
+        // it there: it zooms in, never out past the fit, and a pinch back
+        // to the fit (or past it) settles on the fit again.
+        if mobile && reader.book && reader.fit != Some(Fit::Page) {
+            if fit_zoom(reader, Fit::Page, viewport.size()).is_some_and(|z| reader.zoom <= z * 1.02) {
+                reader.fit = Some(Fit::Page);
             }
         }
         // Fit modes follow the window: re-fit whenever the viewport changes.
@@ -6030,8 +6048,8 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         // page; anywhere else it hides or shows the bars.
         let x = resp.interact_pointer_pos().map(|p| p.x);
         match (f.turn_zones, x) {
-            (Some(z), Some(x)) if x < z.left() + z.width() * 0.28 => f.turn = -1,
-            (Some(z), Some(x)) if x > z.right() - z.width() * 0.28 => f.turn = 1,
+            (Some(z), Some(x)) if x < z.left() + turn_edge(z) => f.turn = -1,
+            (Some(z), Some(x)) if x > z.right() - turn_edge(z) => f.turn = 1,
             _ => f.toggle_bars = true,
         }
     }
@@ -6872,6 +6890,15 @@ fn zoom_to(r: &mut Reader, new: f32, anchor: f32, anchor_x: f32, view_w: f32, no
         return None;
     }
     let off = remap_offset(r, old, new, anchor);
+    if r.book {
+        // The book layout places its spread itself; it keeps this spot put.
+        if r.book_zoom.is_none() {
+            r.book_zoom = Some((old, Vec2::new(anchor_x, anchor)));
+        }
+        r.zoom = new;
+        r.zoom_changed_at = now;
+        return Some(off);
+    }
     // Sideways: pages sit centred in a column as wide as the view or the
     // widest page, whichever is wider. Keep the spot under the anchor fixed.
     if let Some((w, _)) = largest_page(r) {
@@ -6981,6 +7008,13 @@ fn prev_spread(first: u32, two: bool) -> Option<u32> {
     }
 }
 
+/// Book layout on a phone: how far in from either edge of the view a tap
+/// turns the page. A strip under a thumb's width: a tap meant for the
+/// page (to bring back the bars) rarely lands there.
+fn turn_edge(view: Rect) -> f32 {
+    (view.width() * 0.16).min(72.0)
+}
+
 /// Book layout: how far the spread is shifted sideways right now, by a
 /// finger or by a page turn still sliding into place.
 fn book_shift(r: &Reader, now: f64) -> f32 {
@@ -7005,13 +7039,14 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     let two = book_two(reader, viewport.size());
     let pts = |r: &Reader, p: u32| r.shown_size((p - 1) as usize);
     // The size of the spread starting at `first`, on screen.
-    let spread_size = |r: &Reader, first: u32| {
+    let spread_at = |r: &Reader, first: u32, zoom: f32| {
         let (a, b) = spread_pages(first, n, two);
         let (aw, ah) = pts(r, a);
         let (bw, bh) = b.map_or((0.0, 0.0), |b| pts(r, b));
         let gap = if b.is_some() { book_gap(r) } else { 0.0 };
         Vec2::new((aw + bw) * zoom + gap, ah.max(bh) * zoom)
     };
+    let spread_size = |r: &Reader, first: u32| spread_at(r, first, zoom);
 
     let mut cur = spread_start(reader.current_page.clamp(1, n), two);
     let size = spread_size(reader, cur);
@@ -7021,6 +7056,21 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     let pitch = viewport.width().max(size.x + 40.0) + 24.0;
     let mut forced = forced_offset;
     let mut turn = 0i32;
+
+    // A zoom keeps the spot under the fingers (or the pointer) where it is.
+    // The spread sits centred in the view, or a margin in from the edge of
+    // a scrolled area once it's bigger than the view.
+    let mut force_x = None;
+    if let Some((old, at)) = reader.book_zoom.take() {
+        let before = spread_at(reader, cur, old);
+        let edge = |view: f32, len: f32, pad: f32| ((view - len) / 2.0).max(pad);
+        let (vw, vh) = (viewport.width(), viewport.height());
+        let k = zoom / old;
+        let x = edge(vw, size.x, 20.0) + (reader.scroll_x + at.x - edge(vw, before.x, 20.0)) * k - at.x;
+        let y = edge(vh, size.y, TOP_PAD) + (reader.scroll_offset + at.y - edge(vh, before.y, TOP_PAD)) * k - at.y;
+        force_x = Some(x.clamp(0.0, (size.x + 40.0 - vw).max(0.0)));
+        forced = Some(y.clamp(0.0, (size.y + 2.0 * TOP_PAD - vh).max(0.0)));
+    }
 
     // A jump (contents, page box, Home/End, find, a link) shows that page's
     // spread; one spread over slides there like a turn.
@@ -7123,8 +7173,14 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     });
     let has_prev = prev_spread(cur, two).is_some();
     let has_next = next_spread(cur, n, two).is_some();
-    if multi {
-        // A second finger means a pinch: put the spread back, never turn.
+    if !down && released_at.is_none() {
+        reader.book_pinched = false;
+    }
+    if multi || reader.book_pinched {
+        // A second finger means a pinch: put the spread back, never turn,
+        // not even by the finger still down once the other one lifts.
+        reader.book_pinched = down || released_at.is_none();
+        reader.book_press = None;
         if reader.book_drag.take().is_some() {
             reader.book_slide0 = 0.0;
         }
@@ -7210,13 +7266,15 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     let content = Vec2::new(viewport.width().max(size.x + 40.0), viewport.height().max(size.y + 2.0 * TOP_PAD));
     let mut area = egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .drag_to_scroll(f.tool == ReaderTool::Pan && reader.book_drag.is_none())
+        .drag_to_scroll(f.tool == ReaderTool::Pan && reader.book_drag.is_none() && !multi && !reader.book_pinched)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if let Some(off) = forced {
         area = area.vertical_scroll_offset(off);
     }
     if turned {
         area = area.horizontal_scroll_offset(((content.x - viewport.width()) / 2.0).max(0.0));
+    } else if let Some(x) = force_x {
+        area = area.horizontal_scroll_offset(x);
     }
     let shift = book_shift(reader, now);
     let out = area.show(ui, |ui| {
@@ -7228,7 +7286,8 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         // The spreads either side are rendered ahead of time.
         f.prefetch_zone = f.clip.expand2(Vec2::new(pitch, 0.0));
         f.keep_zone = Rect::EVERYTHING;
-        f.turn_zones = f.mobile.then_some(viewport);
+        // Zoomed in, a tap near the edge is reading there: it doesn't turn.
+        f.turn_zones = (f.mobile && fits_x).then_some(viewport);
         // The neighbours wait just off screen. Zoomed in past the view's
         // width they would show at its edges, so then they are left out.
         let (prev, next) = if fits_x { (prev_spread(cur, two), next_spread(cur, n, two)) } else { (None, None) };
@@ -7254,6 +7313,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         }
     });
     reader.scroll_offset = out.state.offset.y;
+    reader.scroll_x = out.state.offset.x;
 
     // Release bitmaps of pages well away from the open spread.
     for (i, slot) in reader.pages.iter_mut().enumerate() {
