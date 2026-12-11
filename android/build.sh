@@ -43,15 +43,21 @@ PROVIDER='<provider android:name="com.folio.pdf.ShareProvider" android:authoriti
 # itself; one alias of it per accent is, each with its icon, and Folio
 # turns on the one matching the accent (FolioActivity.setLauncherIcon).
 LAUNCH='<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>'
+# NativeActivity reads which library to load from the entry it was started
+# through, so each alias names it too (without, it looks for "libmain.so"
+# and Folio closes as it opens).
+LIB='<meta-data android:name="android.app.lib_name" android:value="folio_android"/>'
+grep -q "$LIB" "$APKDIR/AndroidManifest.xml"
 ALIASES=''
 for a in Gold:ic_launcher:true Teal:ic_launcher_teal:false Slate:ic_launcher_slate:false; do
     n="${a%%:*}"; rest="${a#*:}"; icon="${rest%%:*}"; on="${rest#*:}"
-    ALIASES="$ALIASES<activity-alias android:name=\"com.folio.pdf.Launcher$n\" android:targetActivity=\"com.folio.pdf.FolioActivity\" android:icon=\"@mipmap/$icon\" android:roundIcon=\"@mipmap/$icon\" android:enabled=\"$on\" android:exported=\"true\">$LAUNCH</activity-alias>"
+    ALIASES="$ALIASES<activity-alias android:name=\"com.folio.pdf.Launcher$n\" android:targetActivity=\"com.folio.pdf.FolioActivity\" android:icon=\"@mipmap/$icon\" android:roundIcon=\"@mipmap/$icon\" android:enabled=\"$on\" android:exported=\"true\">$LIB$LAUNCH</activity-alias>"
 done
 sed -e "s#$LAUNCH##" -e "s#</application>#$PROVIDER$ALIASES</application>#" "$APKDIR/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 grep -q ShareProvider "$OUT/AndroidManifest.xml"
-# Exactly the three aliases reach the launcher.
+# Exactly the three aliases reach the launcher, and each knows its library.
 [ "$(grep -o 'category.LAUNCHER' "$OUT/AndroidManifest.xml" | wc -l)" = 3 ]
+[ "$(grep -o 'android.app.lib_name' "$OUT/AndroidManifest.xml" | wc -l)" = 4 ]
 "$BT/aapt" package -f -M "$OUT/AndroidManifest.xml" -S res -I "$JAR" -F "$OUT/unsigned.apk"
 ROOT="$PWD"
 (cd "$APKDIR" && zip -q -r "$ROOT/$OUT/unsigned.apk" lib)
