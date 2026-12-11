@@ -59,12 +59,14 @@ impl Folio {
 
         // What was chosen this frame, applied after drawing.
         let mut theme: Option<&str> = None;
+        let mut accent_key: Option<&str> = None;
         let mut lang: Option<&str> = None;
         let mut scale: Option<f32> = None;
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
         let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
         let mut flip_book = false;
+        let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
         let (mut drive_go, mut drive_off, mut copied) = (false, false, false);
@@ -105,6 +107,7 @@ impl Folio {
                         if let Some(i) = choice(ui, &pal, tr("Theme"), None, &[tr("Dark"), tr("Light"), tr("Sepia")], ["dark", "light", "sepia"].iter().position(|n| *n == cur)) {
                             theme = Some(["dark", "light", "sepia"][i]);
                         }
+                        accent_key = accent::choice(ui, &pal, Pal::is_dark(cur), &self.data.accent);
                         let cur_scale = if self.data.ui_scale > 0.0 { self.data.ui_scale } else { 1.0 };
                         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
                         if let Some(i) = choice(ui, &pal, tr("Interface size"), None, &labels, SCALES.iter().position(|(s, _)| (s - cur_scale).abs() < 0.01)) {
@@ -122,6 +125,9 @@ impl Folio {
                             tone = Some(tones[i]);
                         }
                         flip_book = toggle(ui, &pal, tr("Book layout"), Some(tr("Turn pages sideways, like a book")), self.data.book);
+                        if let Some(i) = choice(ui, &pal, tr("Contents"), Some(tr("How a document's table of contents opens")), &[tr("Fully expanded"), tr("Top level only")], Some(self.data.contents_folded as usize)) {
+                            contents_folded = Some(i == 1);
+                        }
                         if !mobile {
                             let labels: Vec<&str> = SPEEDS.iter().map(|(_, l)| tr(l)).collect();
                             if let Some(i) = choice(ui, &pal, tr("Scroll speed"), None, &labels, SPEEDS.iter().position(|(k, _)| *k == self.data.scroll_speed)) {
@@ -135,6 +141,9 @@ impl Folio {
                         }
 
                         section(ui, &pal, tr("Library"));
+                        if let Some(i) = choice(ui, &pal, tr("Topic order"), None, &[tr("As arranged"), tr("A to Z")], Some(self.data.topics_az as usize)) {
+                            topics_az = Some(i == 1);
+                        }
                         flip_confirm = toggle(ui, &pal, tr("Ask before deleting"), None, !self.data.no_confirm);
                         ui.add_space(4.0);
                         let bh = if mobile { 46.0 } else { 34.0 };
@@ -208,6 +217,9 @@ impl Folio {
         if let Some(name) = theme {
             self.set_theme(ctx, name);
         }
+        if let Some(key) = accent_key {
+            self.set_accent(ctx, key);
+        }
         if let Some(code) = lang {
             self.set_lang(code);
         }
@@ -225,6 +237,18 @@ impl Folio {
         }
         if flip_book {
             self.set_book(!self.data.book);
+        }
+        if let Some(f) = contents_folded {
+            self.data.contents_folded = f;
+            // The open document follows at once.
+            if let Some(r) = &mut self.reader {
+                r.collapsed = if f { super::outline_branches(&r.outline) } else { HashSet::new() };
+            }
+            self.save();
+        }
+        if let Some(az) = topics_az {
+            self.data.topics_az = az;
+            self.save();
         }
         if flip_lever {
             self.data.no_lever = !self.data.no_lever;
@@ -300,7 +324,7 @@ fn hint(ui: &mut egui::Ui, pal: &Pal, text: &str) {
 }
 
 /// A setting with a few options shown as tabs. Returns the one picked.
-fn choice(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, options: &[&str], current: Option<usize>) -> Option<usize> {
+pub(super) fn choice(ui: &mut egui::Ui, pal: &Pal, label: &str, help: Option<&str>, options: &[&str], current: Option<usize>) -> Option<usize> {
     ui.label(egui::RichText::new(label).color(pal.txt).size(15.0));
     if let Some(h) = help {
         hint(ui, pal, h);

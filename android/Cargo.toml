@@ -4,7 +4,7 @@
 
 [package]
 name = "folio-android"
-version = "0.16.4"
+version = "0.17.0"
 edition = "2021"
 publish = false
 
@@ -64,11 +64,18 @@ name = "com.folio.pdf.FolioActivity"
 config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|touchscreen|uiMode|density|locale|layoutDirection|fontScale|fontWeightAdjustment|colorMode|mcc|mnc|grammaticalGender"
 launch_mode = "singleTask"
 
-# "Open with Folio" for PDFs from file managers, mail, browsers…
+# "Open with Folio" for PDFs, EPUB and DjVu books from file managers, mail,
+# browsers…
 [[package.metadata.android.application.activity.intent_filter]]
 actions = ["android.intent.action.VIEW"]
 categories = ["android.intent.category.DEFAULT"]
 data = [
     { scheme = "content", mime_type = "application/pdf" },
     { scheme = "file", mime_type = "application/pdf" },
+    { scheme = "content", mime_type = "application/epub+zip" },
+    { scheme = "file", mime_type = "application/epub+zip" },
+    { scheme = "content", mime_type = "image/vnd.djvu" },
+    { scheme = "file", mime_type = "image/vnd.djvu" },
+    { scheme = "content", mime_type = "image/x-djvu" },
+    { scheme = "file", mime_type = "image/x-djvu" },
 ]

@@ -1,6 +1,8 @@
-//! Updates on screen: the check at startup, "Folio X is available" (unless
-//! updates install by themselves), "ready, restart" once installed, and the
-//! Updates part of Settings. The work itself is in `crate::update`.
+//! Updates on screen: the check at startup, which happens before the library
+//! shows (a newer Folio is offered first, and "Update and close" installs it
+//! and closes), "Folio X is available" for a check that finishes later,
+//! "ready, restart" once installed, and the Updates part of Settings. The
+//! work itself is in `crate::update`.
 
 use super::*;
 use crate::update::{Release, State, Updater};
@@ -18,7 +20,34 @@ pub(super) struct UpdateUi {
     pub auto_started: Option<String>,
     /// A failure already reported.
     pub reported: bool,
+    /// Where the startup screen is.
+    pub gate: Gate,
 }
+
+/// The update screen shown before the app, at startup.
+#[derive(Default, Clone, PartialEq)]
+pub(super) enum Gate {
+    /// Not started yet.
+    #[default]
+    Start,
+    /// Asking GitHub, since this time. Gives up quickly when offline.
+    Checking(f64),
+    /// A newer Folio: update, or go on.
+    Offer,
+    /// Downloading and putting it in place.
+    Installing,
+    /// Installed: Folio closes at this time.
+    Closing(f64),
+    /// The update failed.
+    Failed(String),
+    /// Gone: the app runs.
+    Open,
+}
+
+/// Longest wait for the startup check before going on without it.
+const GATE_WAIT_S: f64 = 2.5;
+/// How long "installed, closing" shows before Folio closes.
+const CLOSE_AFTER_S: f64 = 2.0;
 
 impl Folio {
     /// Each frame: start the startup check, install by itself when asked
@@ -195,6 +224,160 @@ impl Folio {
     }
 }
 
+impl Folio {
+    /// The startup update screen. Returns true while it is showing (the app
+    /// isn't drawn behind it).
+    pub(super) fn ui_update_gate(&mut self, ctx: &egui::Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        if self.upd.gate == Gate::Start {
+            // Screenshot runs stay offline, unless FOLIO_CHECK_UPDATES asks.
+            let screenshot = std::env::var_os("FOLIO_SCREENSHOT").is_some() && std::env::var_os("FOLIO_CHECK_UPDATES").is_none();
+            if screenshot || self.data.no_update_check {
+                self.upd.gate = Gate::Open;
+            } else {
+                self.upd.checked = true;
+                self.updater.check(ctx);
+                self.upd.gate = Gate::Checking(now);
+            }
+        }
+        let state = self.updater.state();
+        // Move along.
+        match (&self.upd.gate, &state) {
+            (Gate::Checking(_), State::Available(r)) => {
+                if self.data.auto_update && Updater::can_install(r) {
+                    self.updater.install(ctx, r.clone());
+                    self.upd.auto_started = Some(r.version.clone());
+                    self.upd.gate = Gate::Installing;
+                } else {
+                    self.upd.gate = Gate::Offer;
+                }
+            }
+            // Still asking: wait a little, then go on (a late answer shows
+            // as a dialog in the app instead).
+            (Gate::Checking(since), State::Checking | State::Idle) if now - since < GATE_WAIT_S => {}
+            (Gate::Checking(_), _) => self.upd.gate = Gate::Open,
+            (Gate::Installing, State::Installed(_)) => {
+                self.remember_position();
+                self.save();
+                self.upd.gate = Gate::Closing(now + CLOSE_AFTER_S);
+            }
+            (Gate::Installing, State::Failed(e)) => self.upd.gate = Gate::Failed(e.clone()),
+            (Gate::Closing(at), _) if now >= *at => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+        if self.upd.gate == Gate::Open {
+            return false;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+
+        let pal = self.pal;
+        let mobile = self.mobile;
+        let bh = if mobile { 48.0 } else { 34.0 };
+        let mut next: Option<Gate> = None;
+        let mut update = false;
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.bg)).show(ctx, |ui| {
+            let w = (ui.available_width() - 40.0).clamp(200.0, 420.0);
+            ui.add_space((ui.available_height() * 0.28).max(40.0));
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(w);
+                if let Some(tex) = &self.logo {
+                    let h = 64.0;
+                    ui.add(egui::Image::new((tex.id(), Vec2::new(h * tex.aspect_ratio(), h))).tint(pal.accent));
+                    ui.add_space(22.0);
+                }
+                let title = |ui: &mut egui::Ui, t: &str| {
+                    ui.add(egui::Label::new(egui::RichText::new(t).color(pal.txt).size(18.0).strong()).wrap());
+                };
+                let line = |ui: &mut egui::Ui, t: &str| {
+                    ui.add(egui::Label::new(egui::RichText::new(t).color(pal.txt_dim).size(13.0)).wrap());
+                };
+                match (&self.upd.gate, &state) {
+                    (Gate::Checking(_), _) => {
+                        ui.spinner();
+                        ui.add_space(8.0);
+                        line(ui, tr("Checking for updates…"));
+                    }
+                    (Gate::Offer, State::Available(r)) => {
+                        let installs = Updater::can_install(r);
+                        title(ui, &trf!("Folio {v} is available", v = r.version));
+                        ui.add_space(4.0);
+                        line(ui, &trf!("You have {v}.", v = env!("CARGO_PKG_VERSION")));
+                        line(ui, if installs { tr("Folio updates now and closes when it's done. Open it again to use the new version.") } else { tr("The download opens in your browser.") });
+                        ui.add_space(20.0);
+                        let primary = if installs { tr("Update and close") } else { tr("Download") };
+                        let bw = ((w - 10.0) / 2.0).floor();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.add_space(((ui.available_width() - 2.0 * bw - 10.0) / 2.0).max(0.0));
+                            let b = egui::Button::new(egui::RichText::new(tr("Not now")).color(pal.txt).size(14.0)).fill(pal.card).corner_radius(CornerRadius::same(8));
+                            if ui.add_sized(Vec2::new(bw, bh), b).clicked() {
+                                self.upd.dismissed = Some(r.version.clone());
+                                next = Some(Gate::Open);
+                            }
+                            let b = egui::Button::new(egui::RichText::new(primary).color(Color32::BLACK).size(14.0).strong()).fill(pal.accent).corner_radius(CornerRadius::same(8));
+                            if ui.add_sized(Vec2::new(bw, bh), b).clicked() {
+                                update = true;
+                            }
+                        });
+                    }
+                    (Gate::Installing, _) => {
+                        let v = match &state {
+                            State::Installing(r) | State::Available(r) => r.version.clone(),
+                            _ => String::new(),
+                        };
+                        ui.spinner();
+                        ui.add_space(8.0);
+                        title(ui, &trf!("Installing Folio {v}…", v = v));
+                        line(ui, tr("Downloading and putting it in place. Folio closes when it's done."));
+                    }
+                    (Gate::Closing(_), State::Installed(r)) => {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                        icon::draw(ui.painter(), Icon::Success, ir, Color32::from_rgb(0x4c, 0xb7, 0x82));
+                        ui.add_space(8.0);
+                        title(ui, &trf!("Folio {v} is installed", v = r.version));
+                        line(ui, tr("Folio is closing. Open it again to use the new version."));
+                    }
+                    (Gate::Failed(e), _) => {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                        icon::draw(ui.painter(), Icon::Error, ir, DANGER);
+                        ui.add_space(8.0);
+                        title(ui, tr("Couldn't update Folio"));
+                        line(ui, e);
+                        ui.add_space(16.0);
+                        let b = egui::Button::new(egui::RichText::new(tr("Continue to Folio")).color(pal.txt).size(14.0)).fill(pal.card).corner_radius(CornerRadius::same(8));
+                        if ui.add_sized(Vec2::new(w.min(240.0), bh), b).clicked() {
+                            next = Some(Gate::Open);
+                        }
+                    }
+                    // The state moved on under us (another check): go on.
+                    _ => next = Some(Gate::Open),
+                }
+            });
+        });
+        if update {
+            if let State::Available(r) = state {
+                if Updater::can_install(&r) {
+                    self.upd.asked = true;
+                    self.upd.reported = true; // shown here, not as a toast
+                    self.updater.install(ctx, r);
+                    next = Some(Gate::Installing);
+                } else {
+                    let url = r.asset.as_ref().map_or(r.page.clone(), |(_, u)| u.clone());
+                    platform::open_url(&url);
+                    self.upd.dismissed = Some(r.version);
+                    next = Some(Gate::Open);
+                }
+            }
+        }
+        if let Some(g) = next {
+            self.upd.gate = g;
+        }
+        true
+    }
+}
+
 /// The version a state is about ("" when none).
 fn version_of(s: &State) -> &str {
     match s {
@@ -214,13 +397,13 @@ fn dialog_buttons_labeled(ui: &mut egui::Ui, pal: &Pal, primary: &str, other: &s
             ui.spacing_mut().item_spacing.x = 10.0;
             let b = egui::Button::new(egui::RichText::new(other).color(pal.txt).size(16.0)).fill(pal.card).corner_radius(CornerRadius::same(12));
             no |= ui.add_sized(Vec2::new(w, 48.0), b).clicked();
-            let b = egui::Button::new(egui::RichText::new(primary).color(Color32::BLACK).size(16.0).strong()).fill(pal.accent).corner_radius(CornerRadius::same(12));
+            let b = egui::Button::new(egui::RichText::new(primary).color(pal.on_accent).size(16.0).strong()).fill(pal.accent).corner_radius(CornerRadius::same(12));
             ok |= ui.add_sized(Vec2::new(w, 48.0), b).clicked();
         });
         return (ok, no);
     }
     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let b = egui::Button::new(egui::RichText::new(primary).color(Color32::BLACK).strong()).fill(pal.accent).min_size(Vec2::new(96.0, 30.0)).corner_radius(CornerRadius::same(7));
+        let b = egui::Button::new(egui::RichText::new(primary).color(pal.on_accent).strong()).fill(pal.accent).min_size(Vec2::new(96.0, 30.0)).corner_radius(CornerRadius::same(7));
         ok |= ui.add(b).clicked();
         let b = egui::Button::new(egui::RichText::new(other).color(pal.txt)).min_size(Vec2::new(84.0, 30.0)).corner_radius(CornerRadius::same(7));
         no |= ui.add(b).clicked();

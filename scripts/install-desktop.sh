@@ -47,9 +47,9 @@ Exec="$BIN" %f
 Icon=folio
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/pdf;
+MimeType=application/pdf;application/epub+zip;image/vnd.djvu;image/x-djvu;
 StartupWMClass=folio
-Keywords=PDF;reader;library;documents;
+Keywords=PDF;EPUB;DjVu;ebook;reader;library;documents;
 EOF
 
 # Refresh the desktop/icon caches (best-effort; harmless if the tools are absent).

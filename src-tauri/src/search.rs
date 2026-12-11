@@ -23,9 +23,23 @@ pub struct DocMeta {
     pub subject: String,
     #[serde(default)]
     pub keywords: String,
+    /// The language it's written in, by name ("English"), as found in the
+    /// file (EPUB books say; PDFs mostly don't).
+    #[serde(default)]
+    pub language: String,
     /// Text from the first pages.
     #[serde(default)]
     pub text: String,
+    /// Chapter titles, one a line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outline: String,
+    /// Page count (0: read by an older Folio, before it was kept).
+    #[serde(default)]
+    pub pages: u32,
+    #[serde(default)]
+    pub aspect: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created: String,
     /// `text` folded (see [`fold`]), kept so a search doesn't redo it.
     #[serde(skip)]
     folded: String,
@@ -34,7 +48,8 @@ pub struct DocMeta {
 impl DocMeta {
     pub fn from_profile(size: u64, p: crate::organize::DocProfile) -> Self {
         let folded = fold(&p.text);
-        Self { size, title: one_line(&p.title), author: one_line(&p.author), subject: one_line(&p.subject), keywords: one_line(&p.keywords), text: p.text, folded }
+        let language = if p.language.trim().is_empty() { String::new() } else { crate::doc::language_name(&p.language) };
+        Self { size, title: one_line(&p.title), author: one_line(&p.author), subject: one_line(&p.subject), keywords: one_line(&p.keywords), language, text: p.text, outline: p.outline, pages: p.pages, aspect: p.aspect, created: p.created, folded }
     }
 
     /// A file that couldn't be read (so it isn't tried again until it changes).
@@ -48,7 +63,12 @@ impl DocMeta {
             author: self.author.clone(),
             subject: self.subject.clone(),
             keywords: self.keywords.clone(),
+            language: self.language.clone(),
             text: self.text.clone(),
+            outline: self.outline.clone(),
+            pages: self.pages,
+            aspect: self.aspect,
+            created: self.created.clone(),
         }
     }
 }
@@ -131,7 +151,12 @@ pub enum Field {
     Subject,
     Topic,
     Tag,
+    Language,
     Text,
+    /// Not in the words: what the document is about ("Mathematics").
+    About,
+    /// A type, year or language Folio worked out.
+    Facts,
 }
 
 impl Field {
@@ -142,6 +167,8 @@ impl Field {
             Field::File => 7,
             Field::Author | Field::Keywords => 7,
             Field::Subject | Field::Topic | Field::Tag => 5,
+            Field::Language => 3,
+            Field::About | Field::Facts => 4,
             Field::Text => 1,
         }
     }
@@ -158,6 +185,9 @@ impl Field {
             Field::Subject => tr("Subject"),
             Field::Topic => tr("Topic"),
             Field::Tag => tr("Tag"),
+            Field::Language => tr("Language"),
+            Field::About => tr("About"),
+            Field::Facts => tr("Found"),
             Field::Text => tr("Text"),
         }
     }
@@ -202,22 +232,33 @@ fn fold_char(c: char) -> char {
 /// A search, ready to try against many documents.
 pub struct Query {
     words: Vec<String>,
+    /// What each word may also mean (see [`crate::semantic`]).
+    meanings: Vec<Vec<crate::semantic::Meaning>>,
     whole: String,
 }
 
 impl Query {
     pub fn new(q: &str) -> Self {
         let whole = fold(&one_line(q));
-        let words = whole.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
-        Self { words, whole }
+        let all: Vec<String> = whole.split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+        let (words, meanings) = crate::semantic::read_query(&all).into_iter().unzip();
+        Self { words, meanings, whole }
     }
 
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
 
-    /// Does this document match? Every word has to be found somewhere.
-    pub fn find(&self, name: &str, file: &str, meta: Option<&DocMeta>, topics: &[&str], tags: &[&str]) -> Option<Hit> {
+    /// Whether some word means more than its letters, so documents' facts
+    /// are needed.
+    pub fn wants_facts(&self) -> bool {
+        self.meanings.iter().any(|m| !m.is_empty())
+    }
+
+    /// Does this document match? Every word has to be found somewhere: in
+    /// its words, in what it is about (`facts`), or, for a longer word,
+    /// as a near spelling in its name, title or author.
+    pub fn find(&self, name: &str, file: &str, meta: Option<&DocMeta>, topics: &[&str], tags: &[&str], facts: Option<&crate::semantic::Facts>) -> Option<Hit> {
         if self.is_empty() {
             return Some(Hit { score: 0, why: None });
         }
@@ -225,7 +266,7 @@ impl Query {
         use std::borrow::Cow;
         let mut fields: Vec<(Field, &str, Cow<str>)> = vec![(Field::Name, name, fold(name).into()), (Field::File, file, fold(file).into())];
         if let Some(m) = meta {
-            for (f, v) in [(Field::Title, &m.title), (Field::Author, &m.author), (Field::Keywords, &m.keywords), (Field::Subject, &m.subject)] {
+            for (f, v) in [(Field::Title, &m.title), (Field::Author, &m.author), (Field::Keywords, &m.keywords), (Field::Subject, &m.subject), (Field::Language, &m.language)] {
                 if !v.is_empty() {
                     fields.push((f, v, fold(v).into()));
                 }
@@ -249,9 +290,37 @@ impl Query {
         let mut in_name = true;
         // The best field (other than the name) where some word was found.
         let mut best: Option<(Field, usize, usize)> = None;
-        for w in &self.words {
+        // Shown for a match on meaning or spelling (the field, the value).
+        let mut found: Option<(Field, String)> = None;
+        for (k, w) in self.words.iter().enumerate() {
+            let meanings = &self.meanings[k];
+            // A type, language or year ("libros", "2019") is a filter: the
+            // body text saying "2019" doesn't make it so.
+            let filter = meanings.iter().any(|m| !matches!(m, crate::semantic::Meaning::Fields(_)));
             // The best field holding this word scores it.
-            let (i, at) = fields.iter().enumerate().find_map(|(i, (_, _, folded))| folded.find(w.as_str()).map(|at| (i, at)))?;
+            let literal = fields.iter().enumerate().filter(|(_, (f, ..))| !(filter && *f == Field::Text)).find_map(|(i, (_, _, folded))| folded.find(w.as_str()).map(|at| (i, at)));
+            let Some((i, at)) = literal else {
+                // What the document is about.
+                if let Some(shown) = facts.and_then(|f| meanings.iter().find_map(|m| crate::semantic::holds(m, f))) {
+                    let field = if filter { Field::Facts } else { Field::About };
+                    score += field.weight() * 2;
+                    in_name = false;
+                    if found.is_none() {
+                        found = Some((field, shown));
+                    }
+                    continue;
+                }
+                // A typo, in the labels only.
+                let near = fields.iter().find(|(f, _, folded)| matches!(f, Field::Name | Field::Title | Field::Author | Field::File) && crate::semantic::near_word(w, folded))?;
+                score += 2;
+                if near.0 != Field::Name {
+                    in_name = false;
+                    if found.is_none() {
+                        found = Some((near.0, one_line(near.1)));
+                    }
+                }
+                continue;
+            };
             let f = fields[i].0;
             score += f.weight() * if starts_word(&fields[i].2, at) { 2 } else { 1 };
             if f == Field::Name {
@@ -269,6 +338,8 @@ impl Query {
         }
         let why = if in_name {
             None
+        } else if best.is_none() {
+            found
         } else {
             best.map(|(f, i, at)| {
                 let original = fields[i].1;
@@ -328,39 +399,60 @@ mod tests {
     #[test]
     fn name_matches_need_no_reason() {
         let q = Query::new("notes");
-        let h = q.find("Notes on the engine", "notes.pdf", Some(&meta()), &[], &[]).unwrap();
+        let h = q.find("Notes on the engine", "notes.pdf", Some(&meta()), &[], &[], None).unwrap();
         assert!(h.why.is_none());
     }
 
     #[test]
     fn metadata_matches_say_where() {
-        let h = Query::new("lovelace").find("scan 0042", "scan0042.pdf", Some(&meta()), &[], &[]).unwrap();
+        let h = Query::new("lovelace").find("scan 0042", "scan0042.pdf", Some(&meta()), &[], &[], None).unwrap();
         assert_eq!(h.why.as_ref().map(|w| w.0), Some(Field::Author));
         assert_eq!(h.why.unwrap().1, "Ada Lovelace");
         // Words in any order, from different places.
-        assert!(Query::new("bernoulli ada").find("scan", "scan.pdf", Some(&meta()), &[], &[]).is_some());
+        assert!(Query::new("bernoulli ada").find("scan", "scan.pdf", Some(&meta()), &[], &[], None).is_some());
         // Every word must be somewhere.
-        assert!(Query::new("ada turing").find("scan", "scan.pdf", Some(&meta()), &[], &[]).is_none());
+        assert!(Query::new("ada turing").find("scan", "scan.pdf", Some(&meta()), &[], &[], None).is_none());
         // Topics and tags count.
-        let h = Query::new("history").find("scan", "scan.pdf", None, &["History of computing"], &[]).unwrap();
+        let h = Query::new("history").find("scan", "scan.pdf", None, &["History of computing"], &[], None).unwrap();
         assert_eq!(h.why.map(|w| w.0), Some(Field::Topic));
     }
 
     #[test]
     fn text_and_accents() {
-        let h = Query::new("jacquard").find("scan", "scan.pdf", Some(&meta()), &[], &[]).unwrap();
+        let h = Query::new("jacquard").find("scan", "scan.pdf", Some(&meta()), &[], &[], None).unwrap();
         let (f, s) = h.why.unwrap();
         assert_eq!(f, Field::Text);
         assert!(s.contains("Jacquard loom"), "{s}");
-        assert!(Query::new("logica MAQUINAS").find("scan", "scan.pdf", Some(&meta()), &[], &[]).is_some());
-        assert!(Query::new("ló").find("Lógica", "x.pdf", None, &[], &[]).is_some());
+        assert!(Query::new("logica MAQUINAS").find("scan", "scan.pdf", Some(&meta()), &[], &[], None).is_some());
+        assert!(Query::new("ló").find("Lógica", "x.pdf", None, &[], &[], None).is_some());
     }
 
     #[test]
     fn better_matches_score_higher() {
         let q = Query::new("engine");
-        let by_name = q.find("Engine manual", "a.pdf", None, &[], &[]).unwrap();
-        let by_text = q.find("scan", "b.pdf", Some(&DocMeta { text: "the engine".into(), ..Default::default() }), &[], &[]).unwrap();
+        let by_name = q.find("Engine manual", "a.pdf", None, &[], &[], None).unwrap();
+        let by_text = q.find("scan", "b.pdf", Some(&DocMeta { text: "the engine".into(), ..Default::default() }), &[], &[], None).unwrap();
         assert!(by_name.score > by_text.score);
+    }
+
+    #[test]
+    fn meaning_and_typos() {
+        let facts = crate::semantic::Facts { fields: vec![0], kind: Some(0), lang: Some(1), year: Some(1994), ..Default::default() };
+        let field = crate::semantic::field_name(0).to_string();
+        // A field's own word finds it, though the word isn't in the document.
+        let word = crate::organize::fields()[0].words.iter().find(|w| w.len() >= 5 && !w.contains(' ')).cloned().unwrap();
+        let h = Query::new(&word).find("scan 7", "scan7.pdf", None, &[], &[], Some(&facts)).unwrap();
+        assert_eq!(h.why, Some((Field::About, field)));
+        // Filters: type, decade, language.
+        assert!(Query::new("libros de los años 90").find("scan 7", "scan7.pdf", None, &[], &[], Some(&facts)).is_some());
+        assert!(Query::new("papers").find("scan 7", "scan7.pdf", None, &[], &[], Some(&facts)).is_none());
+        assert!(Query::new("english").find("scan 7", "scan7.pdf", None, &[], &[], Some(&facts)).is_none());
+        // A year in the body text alone isn't the document's year.
+        let mut m = meta();
+        m.text.push_str(" in 2019 ");
+        m.folded = fold(&m.text);
+        assert!(Query::new("2019").find("scan", "scan.pdf", Some(&m), &[], &[], Some(&facts)).is_none());
+        // A typo in a title.
+        assert!(Query::new("algoritms").find("Introduction to Algorithms", "x.pdf", None, &[], &[], None).is_some());
     }
 }

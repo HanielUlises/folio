@@ -4,13 +4,17 @@
 pub mod app;
 #[cfg(feature = "drive")]
 mod drive;
+mod djvu;
+mod doc;
 mod engine;
+mod epub;
 mod icon;
 mod i18n;
 #[cfg(not(target_os = "android"))]
 mod instance;
 mod integrate;
 mod kinetic;
+mod markup;
 mod model;
 mod organize;
 pub mod paths;
@@ -19,6 +23,7 @@ mod pdf;
 mod pinch;
 mod platform;
 mod search;
+mod semantic;
 mod update;
 
 use eframe::egui;

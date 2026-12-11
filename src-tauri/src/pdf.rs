@@ -195,7 +195,14 @@ impl Engine {
     /// so saving over it (or, on Windows, even renaming it) while it is open
     /// would corrupt the document or fail outright.
     pub fn open(&self, path: &str) -> Result<Doc, String> {
+        self.open_checked(path).map(|(d, _)| d)
+    }
+
+    /// `open`, also telling whether the file may hold highlights Folio saved
+    /// into it (see `may_hold_folio_marks`).
+    pub fn open_checked(&self, path: &str) -> Result<(Doc, bool), String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let marks = may_hold_folio_marks(&bytes);
         let inner = self
             .pdfium
             .load_pdf_from_byte_vec(bytes, None)
@@ -205,6 +212,15 @@ impl Engine {
                 }
                 other => format!("{other:?}"),
             })?;
+        let page_count = inner.pages().len() as u32;
+        Ok((Doc { inner, page_count }, marks))
+    }
+
+    /// Open a document only to read from it, briefly (a library profile):
+    /// pdfium reads just the parts it needs from disk instead of the whole
+    /// file, so a big book costs no more than a small one.
+    pub fn open_to_read(&self, path: &str) -> Result<Doc, String> {
+        let inner = self.pdfium.load_pdf_from_file(path, None).map_err(|e| format!("{e:?}"))?;
         let page_count = inner.pages().len() as u32;
         Ok(Doc { inner, page_count })
     }
@@ -226,6 +242,16 @@ impl Doc {
     /// whole file, which would invalidate them.
     pub fn is_signed(&self) -> bool {
         !self.inner.signatures().is_empty()
+    }
+
+    /// The displayed page size without loading the page (which parses all of
+    /// its content): pdfium reads it from the page's boxes and rotation alone.
+    /// Sizing every page of a long book this way takes milliseconds instead of
+    /// seconds.
+    pub fn quick_page_size(&self, page_index: u32) -> Option<(f32, f32)> {
+        let r = self.inner.pages().page_size(page_index as u16).ok()?;
+        let (w, h) = (r.width().value, r.height().value);
+        (w > 0.0 && h > 0.0).then_some((w, h))
     }
 
     /// Page size in points (unscaled), as displayed — crop box, rotated.
@@ -421,12 +447,19 @@ impl Doc {
     /// highlight would show twice (and could no longer be removed). The file on
     /// disk is untouched; `save_with_highlights` writes them back.
     pub fn take_folio_highlights(&self) -> Vec<Mark> {
+        (0..self.page_count).flat_map(|index| self.take_folio_highlights_on(index)).collect()
+    }
+
+    /// `take_folio_highlights` for one page (0-based). Loading a page parses
+    /// its whole content, so a long book is done a page at a time (see the
+    /// engine's import), never all at once before the first page shows.
+    pub fn take_folio_highlights_on(&self, index: u32) -> Vec<Mark> {
         let mut out = Vec::new();
         let pages = self.inner.pages();
-        for index in 0..self.page_count {
-            let Ok(mut page) = pages.get(index as u16) else { continue };
+        {
+            let Ok(mut page) = pages.get(index as u16) else { return out };
             if page.annotations().is_empty() {
-                continue;
+                return out;
             }
             // Annotation edits must not trigger a rewrite of the page's content
             // stream (pdfium-render's default), which can bloat or alter it.
@@ -624,18 +657,18 @@ impl Doc {
         let tag = |t: PdfDocumentMetadataTagType| meta.get(t).map(|m| m.value().to_string()).unwrap_or_default();
         let mut text = String::new();
         let pages = self.inner.pages();
-        for i in 0..self.page_count.min(3) {
+        for i in 0..self.page_count.min(5) {
             if let Ok(page) = pages.get(i as u16) {
                 if let Ok(t) = page.text() {
                     text.push_str(&t.all());
                     text.push('\n');
                 }
             }
-            if text.len() > 12_000 {
+            if text.len() > 16_000 {
                 break;
             }
         }
-        let mut end = text.len().min(12_000);
+        let mut end = text.len().min(16_000);
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -645,7 +678,13 @@ impl Doc {
             author: tag(PdfDocumentMetadataTagType::Author),
             subject: tag(PdfDocumentMetadataTagType::Subject),
             keywords: tag(PdfDocumentMetadataTagType::Keywords),
+            language: String::new(),
             text,
+            // Chapter titles say a lot about a book: the first two levels.
+            outline: self.outline().into_iter().filter(|o| o.level <= 1).take(300).map(|o| o.title).collect::<Vec<_>>().join("\n"),
+            pages: self.page_count,
+            aspect: pages.get(0).map(|p| p.width().value / p.height().value.max(1.0)).unwrap_or(0.0),
+            created: tag(PdfDocumentMetadataTagType::CreationDate),
         }
     }
 
@@ -716,7 +755,17 @@ impl Doc {
         if needle.is_empty() {
             return Vec::new();
         }
-        let chars = self.char_boxes(page_index);
+        find_in_chars(&self.char_boxes(page_index), needle)
+    }
+}
+
+/// Every match of `needle` (normalised with [`normalize_query`]) among a
+/// page's glyphs, as in [`Doc::find_in_page`]. Shared by every format.
+pub fn find_in_chars(chars: &[CharBox], needle: &[char]) -> Vec<Vec<(f32, f32, f32, f32)>> {
+    {
+        if needle.is_empty() {
+            return Vec::new();
+        }
         // Normalised haystack: lower-cased, whitespace runs collapsed to one
         // space, each normalised char remembering the glyph it came from.
         let mut hay: Vec<(char, usize)> = Vec::with_capacity(chars.len());
@@ -745,13 +794,21 @@ impl Doc {
         }
         out
     }
+}
 
+impl Doc {
     /// The visible page box (crop box, falling back to media box) as
     /// `(left, bottom, right, top)` in user-space points.
+    ///
+    /// That is the box pdfium itself draws: the crop box clipped to the media
+    /// box, either inherited from the page tree. (The page's own crop box
+    /// alone can be larger than the media box, which drew the page stretched,
+    /// and disagreed with `quick_page_size`.)
     fn effective_box(&self, page: &PdfPage) -> (f32, f32, f32, f32) {
         let b = page
             .boundaries()
-            .crop()
+            .bounding()
+            .or_else(|_| page.boundaries().crop())
             .or_else(|_| page.boundaries().media())
             .map(|bb| bb.bounds);
         match b {
@@ -764,6 +821,28 @@ impl Doc {
 /// Author ("T") recorded on highlight annotations Folio writes, so it can tell
 /// its own annotations apart from ones made in other applications.
 const FOLIO_AUTHOR: &str = "Folio";
+
+/// Whether a PDF file may hold annotations Folio wrote (see `FOLIO_AUTHOR`),
+/// from its raw bytes. Finding them means loading every page, which for a
+/// long book is seconds of work, so a file that can't hold any is spared it.
+/// It can't when its objects are all in the clear (no object streams, no
+/// encryption) and Folio's name appears nowhere in them in any of the ways a
+/// PDF writes text: plainly, in hex, or as UTF-16 (raw or hex). Otherwise it
+/// may, and the pages are looked at.
+pub fn may_hold_folio_marks(bytes: &[u8]) -> bool {
+    use memchr::memmem::find;
+    let name = FOLIO_AUTHOR.as_bytes();
+    let hex = |b: &[u8], upper: bool| -> Vec<u8> {
+        b.iter().flat_map(|c| if upper { format!("{c:02X}") } else { format!("{c:02x}") }.into_bytes()).collect()
+    };
+    let utf16: Vec<u8> = name.iter().flat_map(|&c| [0, c]).collect();
+    let mut needles = vec![b"/ObjStm".to_vec(), b"/Encrypt".to_vec(), name.to_vec(), utf16.clone()];
+    for upper in [false, true] {
+        needles.push(hex(name, upper));
+        needles.push(hex(&utf16, upper));
+    }
+    needles.iter().any(|n| find(bytes, n).is_some())
+}
 
 /// An annotation's colour as `#rrggbb`. pdfium-render's `stroke_color()`
 /// crashes on an annotation that carries its own appearance (a text box

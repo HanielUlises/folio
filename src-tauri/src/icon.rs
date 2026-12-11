@@ -66,6 +66,12 @@ pub enum Icon {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    CollapseAll, // fold every entry
+    ExpandAll,   // unfold every entry
+    SortAz,      // sort by name
+    Graph,       // topics as a graph
+    Link,        // a topic also shown inside another
+    Similar,     // documents like this one
 }
 
 /// The embedded Lucide SVG for an icon: `(name, bytes)`.
@@ -76,7 +82,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 57] = [
+    const ALL: [Icon; 63] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -86,7 +92,7 @@ impl Icon {
         Icon::Language, Icon::Palette, Icon::SaveCopy, Icon::Settings,
         Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share, Icon::Note, Icon::Text,
         Icon::Sign, Icon::Eraser, Icon::Organize, Icon::Bold, Icon::Italic, Icon::AlignLeft,
-        Icon::AlignCenter, Icon::AlignRight,
+        Icon::AlignCenter, Icon::AlignRight, Icon::CollapseAll, Icon::ExpandAll, Icon::SortAz, Icon::Graph, Icon::Link, Icon::Similar,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -148,6 +154,12 @@ impl Icon {
             Icon::AlignLeft => lucide!("align-left"),
             Icon::AlignCenter => lucide!("align-center"),
             Icon::AlignRight => lucide!("align-right"),
+            Icon::CollapseAll => lucide!("chevrons-down-up"),
+            Icon::ExpandAll => lucide!("chevrons-up-down"),
+            Icon::SortAz => lucide!("arrow-down-a-z"),
+            Icon::Graph => lucide!("waypoints"),
+            Icon::Link => lucide!("link-2"),
+            Icon::Similar => lucide!("file-search"),
         }
     }
 }
@@ -191,6 +203,12 @@ pub fn install(ctx: &egui::Context) {
 /// centred square that fits. The square is snapped to whole physical pixels
 /// and the SVG rasterised at exactly that size, so strokes stay sharp.
 pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
+    draw_turned(p, icon, rect, color, 0.0);
+}
+
+/// `draw`, turned clockwise by `angle` radians about its centre (a fold
+/// chevron turning as a list opens).
+pub fn draw_turned(p: &Painter, icon: Icon, rect: Rect, color: Color32, angle: f32) {
     let ctx = p.ctx();
     let ppp = ctx.pixels_per_point();
     let side = rect.width().min(rect.height()) * 0.9;
@@ -211,8 +229,14 @@ pub fn draw(p: &Painter, icon: Icon, rect: Rect, color: Color32) {
         }
     }
     match ctx.try_load_texture(&u, egui::TextureOptions::LINEAR, SizeHint::Size(px, px)) {
-        Ok(TexturePoll::Ready { texture }) => {
+        Ok(TexturePoll::Ready { texture }) if angle.abs() < 1e-3 => {
             p.image(texture.id, target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), color);
+        }
+        Ok(TexturePoll::Ready { texture }) => {
+            let mut mesh = egui::Mesh::with_texture(texture.id);
+            mesh.add_rect_with_uv(target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), color);
+            mesh.rotate(egui::emath::Rot2::from_angle(angle), target.center());
+            p.add(mesh);
         }
         Ok(TexturePoll::Pending { .. }) => ctx.request_repaint(),
         Err(_) => {}
@@ -249,11 +273,15 @@ pub fn draw_drive(p: &Painter, rect: Rect, colored: bool) {
 /// Allocate a clickable, icon-only button of `size` px. Returns the response.
 pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32, hover_bg: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg);
+    // Hover fades in over a few frames; a press sinks the icon a little.
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.1);
+    if h > 0.01 {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg.gamma_multiply(h));
     }
-    let tint = if resp.hovered() { color } else { color.gamma_multiply(0.85) };
-    draw(ui.painter(), icon, rect.shrink(size * 0.2), tint);
+    let tint = if resp.hovered() { color } else { color.gamma_multiply(0.85 + 0.15 * h) };
+    let press = if resp.is_pointer_button_down_on() { 0.92 } else { 1.0 };
+    let inner = Rect::from_center_size(rect.center(), rect.shrink(size * 0.2).size() * press);
+    draw(ui.painter(), icon, inner, tint);
     resp
 }
 
@@ -270,10 +298,15 @@ pub fn toggle(
     active: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
-    if active {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), active_bg);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg);
+    // Switching on and off eases; so does hover.
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, 0.14);
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.1);
+    if h > 0.01 && on < 0.99 {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg.gamma_multiply(h * (1.0 - on)));
+    }
+    if on > 0.01 {
+        let r = Rect::from_center_size(rect.center(), rect.size() * (0.8 + 0.2 * on));
+        ui.painter().rect_filled(r, egui::CornerRadius::same(6), active_bg.gamma_multiply(on));
     }
     let tint = if active || resp.hovered() { color } else { color.gamma_multiply(0.85) };
     draw(ui.painter(), icon, rect.shrink(size * 0.2), tint);

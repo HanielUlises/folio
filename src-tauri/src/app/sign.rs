@@ -52,6 +52,10 @@ impl Folio {
         if r.page_count == 0 {
             return;
         }
+        if !crate::doc::writable(&r.path) {
+            self.toast(ctx, tr(engine::ONLY_PDF));
+            return;
+        }
         r.sign = Some(Signing::default());
         r.tool = ReaderTool::Sign;
         r.selection = None;
@@ -176,7 +180,7 @@ impl Folio {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let c = egui::Button::new(egui::RichText::new(tr("Cancel")).color(pal.txt).size(16.0)).fill(pal.card).corner_radius(CornerRadius::same(12));
                         cancel = ui.add_sized(Vec2::new(w, 50.0), c).clicked();
-                        let b = egui::Button::new(egui::RichText::new(save_label).color(Color32::BLACK).size(16.0).strong()).fill(pal.accent).corner_radius(CornerRadius::same(12));
+                        let b = egui::Button::new(egui::RichText::new(save_label).color(pal.on_accent).size(16.0).strong()).fill(pal.accent).corner_radius(CornerRadius::same(12));
                         save = ui.add_enabled_ui(n > 0 && !saving, |ui| ui.add_sized(Vec2::new(w, 50.0), b)).inner.clicked();
                     });
                 } else {
@@ -185,7 +189,7 @@ impl Folio {
                         ui.separator();
                         // Buttons on the right first, so the hint gets what's left.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let b = egui::Button::new(egui::RichText::new(save_label).color(Color32::BLACK).strong())
+                            let b = egui::Button::new(egui::RichText::new(save_label).color(pal.on_accent).strong())
                                 .fill(pal.accent)
                                 .min_size(Vec2::new(120.0, 32.0))
                                 .corner_radius(CornerRadius::same(7));
@@ -280,7 +284,7 @@ impl Folio {
                 let fill = if !can_done { pal.accent.gamma_multiply(0.35) } else if done_resp.hovered() { pal.accent.gamma_multiply(0.85) } else { pal.accent };
                 p.rect_filled(done_r, CornerRadius::same(10), fill);
                 let font = egui::FontId::proportional(15.0);
-                p.text(done_r.center(), egui::Align2::CENTER_CENTER, fit_text(&p, tr("Done"), &font, done_w - 12.0), font, Color32::BLACK);
+                p.text(done_r.center(), egui::Align2::CENTER_CENTER, fit_text(&p, tr("Done"), &font, done_w - 12.0), font, pal.on_accent);
                 done |= can_done && done_resp.clicked();
                 let clear_r = Rect::from_min_max(Pos2::new(rx - 44.0, head.center().y - 22.0), Pos2::new(rx, head.center().y + 22.0));
                 rx = clear_r.left() - 6.0;
@@ -501,7 +505,7 @@ impl Folio {
                 open = menu_item(ui, &pal, Icon::File, tr("Open the signed copy"), None).clicked();
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let b = egui::Button::new(egui::RichText::new(tr("Done")).color(Color32::BLACK).strong())
+                    let b = egui::Button::new(egui::RichText::new(tr("Done")).color(pal.on_accent).strong())
                         .fill(pal.accent)
                         .min_size(Vec2::new(84.0, 30.0))
                         .corner_radius(CornerRadius::same(7));

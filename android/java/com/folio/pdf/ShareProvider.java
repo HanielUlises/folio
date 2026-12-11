@@ -12,12 +12,12 @@ import java.io.File;
 import java.io.FileNotFoundException;
 
 /**
- * Hands a PDF to the app it is shared with.
+ * Hands a document (PDF, EPUB or DjVu) to the app it is shared with.
  *
  * Other apps can't read Folio's files directly, so a shared document goes
  * out as a content:// address served from here. The provider isn't exported:
  * an app can read only the one address Folio's share granted it, and only
- * PDFs, read-only.
+ * documents, read-only.
  */
 public class ShareProvider extends ContentProvider {
     static final String AUTHORITY = "com.folio.pdf.share";
@@ -32,10 +32,23 @@ public class ShareProvider extends ContentProvider {
                 .build();
     }
 
+    /** The MIME type of a document Folio reads, from its name; null for others. */
+    static String typeOf(String name) {
+        String n = name == null ? "" : name.toLowerCase();
+        if (n.endsWith(".pdf")) {
+            return "application/pdf";
+        } else if (n.endsWith(".epub")) {
+            return "application/epub+zip";
+        } else if (n.endsWith(".djvu") || n.endsWith(".djv")) {
+            return "image/vnd.djvu";
+        }
+        return null;
+    }
+
     private static File fileOf(Uri uri) throws FileNotFoundException {
         String path = uri.getPath();
-        if (path == null || !path.toLowerCase().endsWith(".pdf")) {
-            throw new FileNotFoundException("not a PDF");
+        if (path == null || typeOf(path) == null) {
+            throw new FileNotFoundException("not a document");
         }
         return new File(path);
     }
@@ -47,7 +60,8 @@ public class ShareProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
-        return "application/pdf";
+        String t = typeOf(uri.getPath());
+        return t != null ? t : "application/pdf";
     }
 
     @Override

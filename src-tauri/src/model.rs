@@ -13,6 +13,32 @@ pub struct Topic {
     pub id: String,
     pub name: String,
     pub color: String,
+    /// The topic this one sits inside, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Its subtopics are folded away in the sidebar.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub folded: bool,
+    /// Other topics it also shows inside, besides its parent: the same
+    /// topic, not a copy ("Planning" in both "AI" and "Robotics").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
+}
+
+impl Topic {
+    pub fn new(id: String, name: String, color: String, parent: Option<String>) -> Self {
+        Self { id, name, color, parent, folded: false, also: Vec::new() }
+    }
+}
+
+/// One topic in tree order: how deep it sits, and whether it has subtopics.
+#[derive(Debug, Clone)]
+pub struct TreeRow {
+    pub id: String,
+    pub depth: usize,
+    pub has_children: bool,
+    /// Shown here as well as at home: the topic it is shown inside.
+    pub link_in: Option<String>,
 }
 
 /// A cross-cutting label. A PDF may carry many tags (unlike a single Topic).
@@ -253,6 +279,9 @@ pub struct AppData {
     /// UI theme: "dark" (default) or "light".
     #[serde(default)]
     pub theme: String,
+    /// Accent colour: "" for gold (the default), "teal" or "slate".
+    #[serde(default)]
+    pub accent: String,
     /// Last reading position per document id.
     #[serde(default)]
     pub positions: HashMap<String, ReadPos>,
@@ -308,6 +337,18 @@ pub struct AppData {
     /// "Organize by topic" was offered and answered (either way).
     #[serde(default)]
     pub organize_asked: bool,
+    /// Topics are listed by name instead of in the order they were arranged.
+    #[serde(default)]
+    pub topics_az: bool,
+    /// Documents open as tabs, in order (by id), to bring back next time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_tabs: Vec<String>,
+    /// A document's contents open with only the top level showing.
+    #[serde(default)]
+    pub contents_folded: bool,
+    /// The last answers to "how should Folio organize?".
+    #[serde(default)]
+    pub organize_opts: crate::organize::Options,
 }
 
 /// A handwritten signature: the pen strokes, trimmed to the ink.
@@ -389,7 +430,150 @@ impl AppData {
                 }
             }
         }
+        data.mend_topic_tree();
         data
+    }
+
+    /// Clear parent links that point nowhere or loop back on themselves
+    /// (an edited or imported file could hold either).
+    pub fn mend_topic_tree(&mut self) {
+        let ids: HashSet<String> = self.topics.iter().map(|t| t.id.clone()).collect();
+        // Documents filed in topics that no longer exist are unsorted.
+        for p in &mut self.pdfs {
+            p.topic_ids.retain(|t| ids.contains(t));
+        }
+        for t in &mut self.topics {
+            if t.parent.as_ref().is_some_and(|p| !ids.contains(p) || p == &t.id) {
+                t.parent = None;
+            }
+        }
+        loop {
+            let looped = self.topics.iter().position(|t| {
+                let mut seen = HashSet::new();
+                let mut cur = t.parent.clone();
+                while let Some(p) = cur {
+                    if p == t.id || !seen.insert(p.clone()) {
+                        return true;
+                    }
+                    cur = self.topic(&p).and_then(|x| x.parent.clone());
+                }
+                false
+            });
+            match looped {
+                Some(i) => self.topics[i].parent = None,
+                None => break,
+            }
+        }
+        // Cross references: only to topics that exist, not to its own
+        // parent or itself, nor to anything inside it, each once.
+        for i in 0..self.topics.len() {
+            if self.topics[i].also.is_empty() {
+                continue;
+            }
+            let id = self.topics[i].id.clone();
+            let inside = self.topic_home_subtree(&id);
+            let parent = self.topics[i].parent.clone();
+            let mut seen = HashSet::new();
+            self.topics[i].also.retain(|a| ids.contains(a) && Some(a) != parent.as_ref() && !inside.contains(a) && seen.insert(a.clone()));
+        }
+    }
+
+    /// Show `id` inside `other` too (or stop). Refused (false) when that
+    /// is its own parent, itself or inside it.
+    pub fn set_also(&mut self, id: &str, other: &str, on: bool) -> bool {
+        if on && (self.topic(id).is_none_or(|t| t.parent.as_deref() == Some(other)) || self.topic_home_subtree(id).contains(other)) {
+            return false;
+        }
+        let Some(t) = self.topics.iter_mut().find(|t| t.id == id) else { return false };
+        t.also.retain(|a| a != other);
+        if on {
+            t.also.push(other.to_string());
+        }
+        true
+    }
+
+
+    /// Every topic in tree order: each followed by its subtopics, siblings
+    /// either as arranged or by name. With `skip_folded`, the subtopics of a
+    /// folded topic are left out.
+    pub fn topic_tree(&self, skip_folded: bool) -> Vec<TreeRow> {
+        let mut out = Vec::with_capacity(self.topics.len());
+        self.tree_level(None, 0, skip_folded, &mut out);
+        out
+    }
+
+    /// Like `topic_tree`, with each cross reference as a row of its own
+    /// (`link_in` set) after the topic's own subtopics. A reference row has
+    /// no rows inside: its subtopics show at its home.
+    pub fn topic_tree_links(&self, skip_folded: bool) -> Vec<TreeRow> {
+        let mut out = Vec::with_capacity(self.topics.len());
+        self.tree_level_with(None, 0, skip_folded, true, &mut out);
+        out
+    }
+
+    fn tree_level(&self, parent: Option<&str>, depth: usize, skip_folded: bool, out: &mut Vec<TreeRow>) {
+        self.tree_level_with(parent, depth, skip_folded, false, out);
+    }
+
+    fn tree_level_with(&self, parent: Option<&str>, depth: usize, skip_folded: bool, links: bool, out: &mut Vec<TreeRow>) {
+        let mut kids: Vec<&Topic> = self.topics.iter().filter(|t| t.parent.as_deref() == parent).collect();
+        if self.topics_az {
+            kids.sort_by_cached_key(|t| t.name.to_lowercase());
+        }
+        for t in kids {
+            let has_children = self.topics.iter().any(|c| c.parent.as_deref() == Some(&t.id) || (links && c.also.contains(&t.id)));
+            out.push(TreeRow { id: t.id.clone(), depth, has_children, link_in: None });
+            // Depth is capped as a guard; `mend_topic_tree` keeps loops out.
+            if has_children && depth < 32 && !(skip_folded && t.folded) {
+                self.tree_level_with(Some(&t.id), depth + 1, skip_folded, links, out);
+                if links {
+                    let mut refs: Vec<&Topic> = self.topics.iter().filter(|c| c.also.contains(&t.id)).collect();
+                    refs.sort_by_cached_key(|c| c.name.to_lowercase());
+                    for c in refs {
+                        out.push(TreeRow { id: c.id.clone(), depth: depth + 1, has_children: false, link_in: Some(t.id.clone()) });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The topic and everything inside it, cross references included
+    /// (what showing the topic shows).
+    pub fn topic_subtree(&self, id: &str) -> HashSet<String> {
+        self.subtree(id, true)
+    }
+
+    /// The topic and what sits inside it at home (no cross references):
+    /// where it can't be moved or linked into.
+    pub fn topic_home_subtree(&self, id: &str) -> HashSet<String> {
+        self.subtree(id, false)
+    }
+
+    fn subtree(&self, id: &str, links: bool) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut todo = vec![id.to_string()];
+        while let Some(cur) = todo.pop() {
+            if out.insert(cur.clone()) {
+                todo.extend(self.topics.iter().filter(|t| t.parent.as_deref() == Some(&cur) || (links && t.also.contains(&cur))).map(|t| t.id.clone()));
+            }
+        }
+        out
+    }
+
+    /// "Parent / Child" for a topic, from the top down.
+    pub fn topic_path(&self, id: &str) -> String {
+        let mut names = Vec::new();
+        let mut cur = Some(id.to_string());
+        while let Some(c) = cur {
+            let Some(t) = self.topic(&c) else { break };
+            names.push(t.name.clone());
+            if names.len() > 32 {
+                break;
+            }
+            cur = t.parent.clone();
+        }
+        names.reverse();
+        names.join(" / ")
     }
 
     pub fn save(&self) {
@@ -455,6 +639,57 @@ pub const HL_COLORS: &[&str] = &["#f9e04b", "#7de87d", "#7dc3f9", "#f97d7d", "#d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn topic(id: &str, name: &str, parent: Option<&str>) -> Topic {
+        Topic::new(id.into(), name.into(), "#ffffff".into(), parent.map(Into::into))
+    }
+
+    #[test]
+    fn topics_form_a_tree() {
+        let mut d = AppData { topics: vec![topic("b", "Zoology", None), topic("a", "Algebra", None), topic("c", "Rings", Some("a")), topic("e", "Fields", Some("a")), topic("d", "Ideals", Some("c"))], ..Default::default() };
+        let order = |d: &AppData, skip| d.topic_tree(skip).iter().map(|r| (r.id.clone(), r.depth)).collect::<Vec<_>>();
+        let s = |v: &[(&str, usize)]| v.iter().map(|(a, b)| (a.to_string(), *b)).collect::<Vec<_>>();
+        assert_eq!(order(&d, false), s(&[("b", 0), ("a", 0), ("c", 1), ("d", 2), ("e", 1)]));
+        d.topics_az = true;
+        assert_eq!(order(&d, false), s(&[("a", 0), ("e", 1), ("c", 1), ("d", 2), ("b", 0)]));
+        d.topics.iter_mut().find(|t| t.id == "c").unwrap().folded = true;
+        assert_eq!(order(&d, true), s(&[("a", 0), ("e", 1), ("c", 1), ("b", 0)]));
+        assert_eq!(d.topic_subtree("a"), ["a", "c", "d", "e"].iter().map(|x| x.to_string()).collect());
+        assert_eq!(d.topic_path("d"), "Algebra / Rings / Ideals");
+    }
+
+    #[test]
+    fn a_topic_can_show_in_two_places() {
+        // AI > Planning; Robotics. Planning shows in Robotics too.
+        let mut d = AppData { topics: vec![topic("ai", "AI", None), topic("pl", "Planning", Some("ai")), topic("sub", "Search", Some("pl")), topic("ro", "Robotics", None)], ..Default::default() };
+        assert!(d.set_also("pl", "ro", true));
+        // Not into its own parent, itself or what is inside it.
+        assert!(!d.set_also("pl", "ai", true));
+        assert!(!d.set_also("pl", "pl", true));
+        assert!(!d.set_also("pl", "sub", true));
+        // Robotics shows Planning and what is inside it; no copy is made.
+        assert_eq!(d.topics.len(), 4);
+        assert!(d.topic_subtree("ro").contains("pl") && d.topic_subtree("ro").contains("sub"));
+        assert!(!d.topic_home_subtree("ro").contains("pl"));
+        let rows = d.topic_tree_links(false);
+        let refs: Vec<_> = rows.iter().filter(|r| r.link_in.is_some()).map(|r| (r.id.as_str(), r.link_in.as_deref().unwrap(), r.depth)).collect();
+        assert_eq!(refs, vec![("pl", "ro", 1)]);
+        assert_eq!(d.topic_tree(false).len(), 4);
+        // Deleting the host drops the reference.
+        d.topics.retain(|t| t.id != "ro");
+        d.mend_topic_tree();
+        assert!(d.topic("pl").unwrap().also.is_empty());
+    }
+
+    #[test]
+    fn broken_topic_links_are_mended() {
+        let mut d = AppData { topics: vec![topic("a", "A", Some("b")), topic("b", "B", Some("a")), topic("c", "C", Some("gone")), topic("x", "X", Some("x"))], ..Default::default() };
+        d.mend_topic_tree();
+        assert!(d.topics.iter().find(|t| t.id == "c").unwrap().parent.is_none());
+        assert!(d.topics.iter().find(|t| t.id == "x").unwrap().parent.is_none());
+        // The loop is broken somewhere, and every topic shows once.
+        assert_eq!(d.topic_tree(false).len(), 4);
+    }
 
     #[test]
     fn text_boxes_wrap() {

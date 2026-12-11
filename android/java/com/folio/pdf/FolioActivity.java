@@ -25,11 +25,12 @@ public class FolioActivity extends NativeActivity {
         setIntent(intent);
     }
 
-    /** Share the PDF at `path`, named `name` ("Notes.pdf") for the other app. */
+    /** Share the document at `path`, named `name` ("Notes.pdf") for the other app. */
     public void share(String path, String name) {
         Uri uri = ShareProvider.uriFor(new File(path), name);
         Intent send = new Intent(Intent.ACTION_SEND);
-        send.setType("application/pdf");
+        String type = ShareProvider.typeOf(path);
+        send.setType(type != null ? type : "application/pdf");
         send.putExtra(Intent.EXTRA_STREAM, uri);
         send.putExtra(Intent.EXTRA_TITLE, name);
         // The clip carries the read permission through the share sheet.

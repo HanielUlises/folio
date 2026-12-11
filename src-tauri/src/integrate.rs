@@ -23,15 +23,44 @@ pub fn ensure_registered() {
     let _ = exe;
 }
 
-/// Write `bytes` to `path` when absent or a different size (icon upgrades).
-#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "android"))), target_os = "windows"))]
-fn write_if_changed(path: &Path, bytes: &[u8]) {
-    let current = std::fs::metadata(path).map(|m| m.len() == bytes.len() as u64).unwrap_or(false);
-    if !current {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+/// Write `bytes` to `path` when absent or different (icon upgrades, another
+/// accent). Returns whether it wrote.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
+    if std::fs::read(path).is_ok_and(|b| b == bytes) {
+        return false;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, bytes).is_ok()
+}
+
+/// Install the launcher icons (Linux: hicolor PNGs under `~/.local/share`),
+/// each passed through `paint` first: the app gives them its accent colour
+/// (`app/accent.rs`). Called by the app at start-up and when the accent
+/// changes, so it only writes what differs. Windows and macOS take the
+/// launcher icon from the executable or the bundle: a no-op there.
+#[cfg_attr(not(all(unix, not(any(target_os = "macos", target_os = "android")))), allow(unused_variables))]
+pub fn launcher_icons(paint: &dyn Fn(&'static [u8]) -> std::borrow::Cow<'static, [u8]>) {
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        let Some(data) = dirs::data_dir() else { return };
+        let hicolor = data.join("icons").join("hicolor");
+        let icons: [(&str, &'static [u8]); 3] = [
+            ("128x128/apps/folio.png", include_bytes!("../icons/128x128.png")),
+            ("256x256/apps/folio.png", include_bytes!("../icons/128x128@2x.png")),
+            ("32x32/apps/folio.png", include_bytes!("../icons/32x32.png")),
+        ];
+        let mut wrote = false;
+        for (rel, png) in icons {
+            wrote |= write_if_changed(&hicolor.join(rel), &paint(png));
         }
-        let _ = std::fs::write(path, bytes);
+        // GTK ignores a cache older than the icons, but refresh one if it is
+        // there, so menus and docks pick the new icon up sooner.
+        if wrote && hicolor.join("icon-theme.cache").exists() {
+            let _ = std::process::Command::new("gtk-update-icon-cache").args(["-f", "-t", "-q"]).arg(&hicolor).spawn();
+        }
     }
 }
 
@@ -51,14 +80,15 @@ fn linux_register(exe: &Path) {
          Icon=folio\n\
          Terminal=false\n\
          Categories=Office;Viewer;\n\
-         MimeType=application/pdf;\n\
+         MimeType=application/pdf;application/epub+zip;image/vnd.djvu;image/x-djvu;\n\
          StartupWMClass=folio\n\
-         Keywords=PDF;reader;library;documents;\n"
+         Keywords=PDF;EPUB;DjVu;ebook;reader;library;documents;\n"
     );
     let desktop = data.join("applications").join("folio.desktop");
-    // Rewrite when missing or when the executable moved to a new path.
+    // Rewrite when missing, when the executable moved to a new path, or
+    // when it predates EPUB and DjVu.
     let up_to_date = std::fs::read_to_string(&desktop)
-        .map(|s| s.contains(&format!("Exec=\"{exec}\" %f\n")))
+        .map(|s| s.contains(&format!("Exec=\"{exec}\" %f\n")) && s.contains("application/epub+zip"))
         .unwrap_or(false);
     if !up_to_date {
         if let Some(parent) = desktop.parent() {
@@ -74,11 +104,7 @@ fn linux_register(exe: &Path) {
             let _ = std::process::Command::new("update-desktop-database").arg(dir).spawn();
         }
     }
-
-    let hicolor = data.join("icons").join("hicolor");
-    write_if_changed(&hicolor.join("128x128/apps/folio.png"), include_bytes!("../icons/128x128.png"));
-    write_if_changed(&hicolor.join("256x256/apps/folio.png"), include_bytes!("../icons/128x128@2x.png"));
-    write_if_changed(&hicolor.join("32x32/apps/folio.png"), include_bytes!("../icons/32x32.png"));
+    // The icons are installed by the app, in its accent: `launcher_icons`.
 }
 
 /// Create a Start Menu shortcut so Folio appears in Windows search.

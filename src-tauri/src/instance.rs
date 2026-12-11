@@ -108,13 +108,10 @@ pub fn file_arg() -> Option<PathBuf> {
     .find(|p| is_pdf(p))
 }
 
-/// A .pdf name, or a file that starts like a PDF (downloads without one).
+/// A PDF, EPUB or DjVu file: by its name, or by how it starts (downloads
+/// without one).
 fn is_pdf(p: &std::path::Path) -> bool {
-    if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
-        return true;
-    }
-    let mut head = [0u8; 5];
-    std::fs::File::open(p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && &head == b"%PDF-"
+    crate::doc::Kind::of(p).is_some()
 }
 
 fn percent_decode(s: &str) -> String {

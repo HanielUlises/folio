@@ -60,14 +60,25 @@ pub fn quick_places() -> Vec<(&'static str, PathBuf)> {
 
 // ── Native dialogs (desktop) ─────────────────────────────────────────────────
 
+/// A file dialog that shows the documents Folio reads (PDF, EPUB, DjVu),
+/// all together first, then each kind on its own.
+#[cfg(not(target_os = "android"))]
+fn documents_dialog() -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .add_filter(tr("Documents"), &["pdf", "epub", "djvu", "djv", "PDF", "EPUB", "DJVU", "DJV"])
+        .add_filter("PDF", &["pdf"])
+        .add_filter("EPUB", &["epub"])
+        .add_filter("DjVu", &["djvu", "djv"])
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn pick_pdf() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file()
+    documents_dialog().pick_file()
 }
 
 #[cfg(not(target_os = "android"))]
 pub fn pick_pdfs() -> Option<Vec<PathBuf>> {
-    rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files()
+    documents_dialog().pick_files()
 }
 
 /// Ask where to save a file. `ext` is the extension without a dot.
@@ -207,9 +218,7 @@ mod android {
             if name.is_empty() {
                 name = "document".into();
             }
-            if !name.to_ascii_lowercase().ends_with(".pdf") {
-                name.push_str(".pdf");
-            }
+            let named = crate::doc::Kind::by_name(std::path::Path::new(&name));
             let input = env
                 .call_method(&resolver, "openInputStream", "(Landroid/net/Uri;)Ljava/io/InputStream;", &[JValue::Object(&uri)])?
                 .l()?;
@@ -226,6 +235,13 @@ mod android {
                 bytes.extend(chunk[..n].iter().map(|&b| b as u8));
             }
             env.call_method(&input, "close", "()V", &[])?;
+            // The name must say what the file is (PDF, EPUB or DjVu): by
+            // its contents when the name doesn't.
+            if named.is_none() {
+                let kind = crate::doc::Kind::sniff(&bytes[..bytes.len().min(64)]).unwrap_or(crate::doc::Kind::Pdf);
+                name.push('.');
+                name.push_str(kind.ext());
+            }
             let dir = crate::paths::cache_dir().join("incoming");
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(name);

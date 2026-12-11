@@ -61,8 +61,11 @@ impl FileBrowser {
                     let path = e.path();
                     let meta = std::fs::metadata(&path).ok();
                     let dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                    let want = if self.mode == PickFor::Import { "json" } else { "pdf" };
-                    let pdf = path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case(want));
+                    let pdf = if self.mode == PickFor::Import {
+                        path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                    } else {
+                        crate::doc::supported(&path)
+                    };
                     if dir || pdf {
                         self.entries.push(Entry { name, path, dir, size: meta.map_or(0, |m| m.len()) });
                     }
@@ -215,7 +218,7 @@ impl Folio {
                                             .wrap(),
                                         );
                                         ui.add_space(16.0);
-                                        if mobile::wide_button(ui, &pal, None, tr("Allow access"), pal.accent, Color32::BLACK, Vec2::new(220.0, 48.0), true).clicked() {
+                                        if mobile::wide_button(ui, &pal, None, tr("Allow access"), pal.accent, pal.on_accent, Vec2::new(220.0, 48.0), true).clicked() {
                                             platform::request_file_access();
                                         }
                                     }
@@ -257,7 +260,7 @@ impl Folio {
                                         let c = Pos2::new(row.right() - 32.0, row.center().y);
                                         if selected {
                                             p.circle_filled(c, 11.0, pal.accent);
-                                            icon::draw(p, Icon::Success, Rect::from_center_size(c, Vec2::splat(22.0)), Color32::BLACK);
+                                            icon::draw(p, Icon::Success, Rect::from_center_size(c, Vec2::splat(22.0)), pal.on_accent);
                                         } else {
                                             p.circle_stroke(c, 11.0, Stroke::new(1.5_f32, pal.txt_dim));
                                         }
@@ -308,7 +311,7 @@ impl Folio {
                                 egui::Align2::CENTER_CENTER,
                                 label,
                                 egui::FontId::proportional(15.0),
-                                if n > 0 { Color32::BLACK } else { pal.txt_dim },
+                                if n > 0 { pal.on_accent } else { pal.txt_dim },
                             );
                             if resp.clicked() {
                                 outcome = Outcome::Done(std::mem::take(&mut b.selected));

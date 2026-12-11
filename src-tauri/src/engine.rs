@@ -15,11 +15,15 @@ use crate::trf;
 
 /// Why saving into a signed PDF is refused (the app checks for this one).
 pub const SIGNED: &str = "This PDF is signed. Saving into it would break the signature, so save a copy.";
-use crate::pdf::{normalize_query, CharBox, Doc, Engine, OutlineItem};
+/// Why highlights can't be written into an EPUB or DjVu book.
+pub const ONLY_PDF: &str = "Only PDFs can hold highlights and signatures. Folio keeps this book's highlights itself.";
+use crate::doc::AnyDoc;
+use crate::pdf::{normalize_query, CharBox, Engine, OutlineItem};
 use eframe::egui::{self, ColorImage};
 use std::path::PathBuf;
 use std::collections::VecDeque;
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// A highlight to write into a saved PDF: `(0-based page, normalised display
 /// rects [x, y, w, h], #rrggbb colour)`.
@@ -239,9 +243,93 @@ struct SearchJob {
     next_page: u32,
 }
 
+/// Folio's own highlights in the open document, taken out of it a page at a
+/// time. Loading a page parses all of its content, so doing every page of a
+/// long book before showing anything took seconds (far longer on a slowed-down
+/// laptop). Instead, a page is done just before it is first drawn, and the
+/// rest in the background while the reader is quiet (one heavy page can take
+/// a second to load, and a page being turned to must not wait for it); the UI
+/// gets the full list once every page is done.
+struct Import {
+    path: String,
+    /// What each page held; `None`: not looked at yet.
+    pages: Vec<Option<Vec<SaveHighlight>>>,
+    /// Where the background pass has got to.
+    next: usize,
+    opened: Instant,
+    /// The reader has asked for a page of this document.
+    drawn: bool,
+}
+
+/// The background import waits until the reader has asked for its first
+/// page (or this long after opening, if it doesn't)…
+const IMPORT_FIRST: Duration = Duration::from_secs(2);
+/// …and for this long without reader requests (a scroll, a zoom).
+const IMPORT_QUIET: Duration = Duration::from_millis(300);
+
+impl Import {
+    fn new(path: String, page_count: u32) -> Self {
+        Self { path, pages: vec![None; page_count as usize], next: 0, opened: Instant::now(), drawn: false }
+    }
+
+    /// How long before the background pass may go on, the reader's last
+    /// request having come at `reader_at` (zero: now).
+    fn wait(&self, reader_at: Instant) -> Duration {
+        let first = if self.drawn { Duration::ZERO } else { IMPORT_FIRST.saturating_sub(self.opened.elapsed()) };
+        first.max(IMPORT_QUIET.saturating_sub(reader_at.elapsed()))
+    }
+
+    /// Take Folio's highlights out of `page` (0-based), if not done yet.
+    fn strip(&mut self, d: &AnyDoc, page: u32) {
+        if let Some(slot @ None) = self.pages.get_mut(page as usize) {
+            *slot = Some(match d {
+                AnyDoc::Pdf(d) => d.take_folio_highlights_on(page),
+                _ => Vec::new(),
+            });
+        }
+    }
+
+    /// Do pages in order for up to `budget` (at least one page). True once
+    /// every page is done.
+    fn advance(&mut self, d: &AnyDoc, budget: Duration) -> bool {
+        let start = Instant::now();
+        while self.next < self.pages.len() {
+            let did = self.pages[self.next].is_none();
+            self.strip(d, self.next as u32);
+            self.next += 1;
+            if did && start.elapsed() >= budget {
+                break;
+            }
+        }
+        self.next >= self.pages.len()
+    }
+
+    /// Everything found, in page order.
+    fn found(self) -> Vec<SaveHighlight> {
+        self.pages.into_iter().flatten().flatten().collect()
+    }
+}
+
+/// How long one background import step may hold the worker before it looks
+/// for more urgent requests again.
+const IMPORT_STEP: Duration = Duration::from_millis(12);
+
+/// Requests at least this urgent run before the background import; the rest
+/// (library covers and profiles) wait for it.
+const IMPORT_PRIORITY: u8 = 5;
+
+/// At most this many page pixels are handed to the UI per frame (beyond the
+/// first page): each becomes a texture upload, and a burst of large pages
+/// arriving together (after a zoom, or a window resize) would otherwise
+/// stall that frame.
+const FRAME_PIXELS: usize = 8_000_000;
+
 pub struct Worker {
     tx: Sender<Req>,
     rx: Receiver<Res>,
+    /// Results held back for the next frame (see `drain`).
+    held: std::cell::RefCell<VecDeque<Res>>,
+    ctx: egui::Context,
 }
 
 impl Worker {
@@ -254,12 +342,17 @@ impl Worker {
         // asynchronously as `Res::EngineError`.
         std::thread::Builder::new()
             .name("folio-pdf".into())
-            .spawn(move || worker_loop(req_rx, res_tx, ctx))
+            .spawn({
+                let ctx = ctx.clone();
+                move || worker_loop(req_rx, res_tx, ctx)
+            })
             .expect("spawn pdf worker");
 
         Self {
             tx: req_tx,
             rx: res_rx,
+            held: Default::default(),
+            ctx,
         }
     }
 
@@ -269,10 +362,51 @@ impl Worker {
         let _ = self.tx.send(req);
     }
 
-    /// Drain everything the worker has produced since last frame.
+    /// What the worker has produced since last frame, as much as one frame
+    /// should take on: a page superseded by a newer bitmap of itself is
+    /// dropped, and pages beyond `FRAME_PIXELS` wait for the next frame.
     pub fn drain(&self) -> Vec<Res> {
-        self.rx.try_iter().collect()
+        let mut held = self.held.borrow_mut();
+        held.extend(self.rx.try_iter());
+        let out = take_frame(&mut held, FRAME_PIXELS);
+        if !held.is_empty() {
+            self.ctx.request_repaint();
+        }
+        out
     }
+}
+
+/// Take this frame's share of `held` (see `Worker::drain`), keeping order.
+fn take_frame(held: &mut VecDeque<Res>, budget: usize) -> Vec<Res> {
+    // Only the newest bitmap of a page is worth uploading.
+    let mut seen = std::collections::HashSet::new();
+    let mut newest: Vec<Res> = Vec::with_capacity(held.len());
+    for res in held.drain(..).rev() {
+        if let Res::Page { path, page, .. } = &res {
+            if !seen.insert((path.clone(), *page)) {
+                continue;
+            }
+        }
+        newest.push(res);
+    }
+    newest.reverse();
+    let (mut out, mut pixels) = (Vec::new(), 0usize);
+    for res in newest {
+        if let Res::Page { img, .. } = &res {
+            if pixels > 0 && pixels + img.pixels.len() > budget {
+                held.push_back(res);
+                continue;
+            }
+            pixels += img.pixels.len();
+        }
+        if held.is_empty() {
+            out.push(res);
+        } else {
+            // Keep everything after a held-back page in order behind it.
+            held.push_back(res);
+        }
+    }
+    out
 }
 
 fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
@@ -286,9 +420,12 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
     };
     // The single reader document is kept open so page/char requests for the
     // book currently on screen never re-parse the file.
-    let mut open: Option<(String, Doc)> = None;
+    let mut open: Option<(String, AnyDoc)> = None;
     let mut search: Option<SearchJob> = None;
+    let mut import: Option<Import> = None;
     let mut queue: VecDeque<Req> = VecDeque::new();
+    // When the reader last asked for something (a page, its text).
+    let mut reader_at = Instant::now();
 
     // Reader interactions must never wait behind a backlog of background
     // work. Requests are queued, and before each step everything newly arrived
@@ -297,19 +434,33 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
     // burst of zoom steps or a fast scroll only renders what is still wanted.
     loop {
         if queue.is_empty() && search.is_none() {
-            match rx.recv() {
-                Ok(r) => enqueue(&mut queue, r),
-                Err(_) => return,
+            // Idle: wait for a request, or until the import may go on.
+            let got = match import.as_ref().map(|job| job.wait(reader_at)) {
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(w) if !w.is_zero() => rx.recv_timeout(w),
+                Some(_) => Err(RecvTimeoutError::Timeout),
+            };
+            match got {
+                Ok(r) => {
+                    arrived(&r, &mut reader_at, &mut import);
+                    enqueue(&mut queue, r)
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         loop {
             match rx.try_recv() {
-                Ok(r) => enqueue(&mut queue, r),
+                Ok(r) => {
+                    arrived(&r, &mut reader_at, &mut import);
+                    enqueue(&mut queue, r)
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
-        if let Some(i) = (0..queue.len()).min_by_key(|&i| priority(&queue[i])) {
+        let importing = import.as_ref().is_some_and(|job| job.wait(reader_at).is_zero());
+        if let Some(i) = next_request(&queue, importing) {
             let req = queue.remove(i).unwrap();
             match req {
                 Req::Search { path, query, gen } => {
@@ -322,15 +473,47 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
                 }
                 Req::Close => {
                     search = None;
+                    import = None;
                     open = None;
                 }
-                other => handle(other, &engine, &mut open, &tx, &ctx),
+                other => {
+                    match (&other, &mut import) {
+                        // A page about to be drawn has Folio's highlights
+                        // taken out first, or they'd be drawn twice.
+                        (Req::Render { path, page, .. } | Req::Thumb { path, page, .. }, Some(job)) if job.path == *path => {
+                            if let Some(d) = current(&open, path) {
+                                job.strip(d, *page);
+                            }
+                        }
+                        // Saving writes the UI's highlights back: every page
+                        // must have had the file's taken out (and the UI must
+                        // have heard of them) first.
+                        (Req::Save { path, .. }, Some(job)) if job.path == *path => {
+                            finish_import(&mut import, &open, &tx);
+                        }
+                        _ => {}
+                    }
+                    handle(other, &engine, &mut open, &mut import, &tx, &ctx);
+                }
+            }
+        } else if let Some(job) = import.as_mut().filter(|_| importing) {
+            // Nothing urgent: carry on taking out the file's own highlights.
+            let done = match current(&open, &job.path) {
+                Some(d) => job.advance(d, IMPORT_STEP),
+                None => {
+                    import = None; // that document was closed
+                    continue;
+                }
+            };
+            if done {
+                finish_import(&mut import, &open, &tx);
+                ctx.request_repaint();
             }
         } else if let Some(job) = &mut search {
             // Nothing else pending: advance the search by a few pages.
             let done = match current(&open, &job.path) {
                 Some(d) => {
-                    let end = (job.next_page + 4).min(d.page_count);
+                    let end = (job.next_page + 4).min(d.page_count());
                     for page in job.next_page..end {
                         let matches = d.find_in_page(page, &job.needle);
                         if !matches.is_empty() {
@@ -338,7 +521,7 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
                         }
                     }
                     job.next_page = end;
-                    end >= d.page_count
+                    end >= d.page_count()
                 }
                 None => true,
             };
@@ -349,6 +532,28 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
             ctx.request_repaint();
         }
     }
+}
+
+/// Note a request as it arrives: the reader is busy (the import holds off),
+/// and has asked for a page of the document being imported.
+fn arrived(req: &Req, reader_at: &mut Instant, import: &mut Option<Import>) {
+    if matches!(req, Req::Render { .. } | Req::Chars { .. } | Req::Thumb { .. }) {
+        *reader_at = Instant::now();
+    }
+    if let (Req::Render { path, .. }, Some(job)) = (req, import) {
+        job.drawn |= job.path == *path;
+    }
+}
+
+/// Complete the import of the open document's own highlights and hand them
+/// to the UI. Sent even when empty: the UI compares against it to tell
+/// whether the file is missing any highlights.
+fn finish_import(import: &mut Option<Import>, open: &Option<(String, AnyDoc)>, tx: &Sender<Res>) {
+    let Some(mut job) = import.take() else { return };
+    let Some(d) = current(open, &job.path) else { return };
+    job.advance(d, Duration::MAX);
+    let path = job.path.clone();
+    let _ = tx.send(Res::Imported { path, highlights: job.found() });
 }
 
 /// Queue a request, superseding an older render of the same page.
@@ -363,6 +568,15 @@ fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
         _ => {}
     }
     queue.push_back(req);
+}
+
+/// Which queued request runs next: the most urgent, oldest first. While the
+/// open document's highlights are being imported, only requests more urgent
+/// than that background work go ahead of it (`None`: import a few pages).
+fn next_request(queue: &VecDeque<Req>, importing: bool) -> Option<usize> {
+    (0..queue.len())
+        .min_by_key(|&i| priority(&queue[i]))
+        .filter(|&i| !importing || priority(&queue[i]) < IMPORT_PRIORITY)
 }
 
 fn priority(req: &Req) -> u8 {
@@ -380,7 +594,8 @@ fn priority(req: &Req) -> u8 {
 fn handle(
     req: Req,
     engine: &Engine,
-    open: &mut Option<(String, Doc)>,
+    open: &mut Option<(String, AnyDoc)>,
+    import: &mut Option<Import>,
     tx: &Sender<Res>,
     ctx: &egui::Context,
 ) {
@@ -390,32 +605,39 @@ fn handle(
             // Always re-read from disk: the file may have changed (e.g. been
             // saved) since it was last open.
             *open = None;
-            let opened = engine.open(&path).map(|d| {
-                // Strip Folio's own saved highlights before anything is
-                // rendered, and hand them to the UI to draw as overlays.
-                let imported = d.take_folio_highlights();
+            *import = None;
+            let is_pdf = !matches!(crate::doc::Kind::of(std::path::Path::new(&path)), Some(crate::doc::Kind::Epub | crate::doc::Kind::Djvu));
+            let checked = if is_pdf { engine.open_checked(&path).map(|(d, marks)| (AnyDoc::Pdf(d), marks)) } else { AnyDoc::open(engine, &path).map(|d| (d, false)) };
+            let opened = checked.map(|(d, marks)| {
+                // Folio's own saved highlights are taken out of the pages
+                // (to be drawn as overlays) by the import, page by page —
+                // when the file can hold any at all. (Only a PDF can.)
+                if marks {
+                    *import = Some(Import::new(path.clone(), d.page_count()));
+                }
                 *open = Some((path.clone(), d));
-                imported
+                marks
             });
             match opened {
-                Ok(imported) => {
+                Ok(marks) => {
+                    // Sent even when empty (for a PDF): the UI compares
+                    // against it to tell whether the file is missing any.
+                    if !marks && is_pdf {
+                        let _ = tx.send(Res::Imported { path: path.clone(), highlights: Vec::new() });
+                    }
                     let d = &open.as_ref().unwrap().1;
-                    let first = d.page_size(0).unwrap_or((595.0, 842.0));
-                    let items = d.outline();
+                    let size = |i: u32| d.quick_page_size(i).or_else(|| d.page_size(i));
+                    let first = size(0).unwrap_or((595.0, 842.0));
                     let _ = tx.send(Res::Opened {
                         path: path.clone(),
-                        page_count: d.page_count,
+                        page_count: d.page_count(),
                         first_size: first,
                     });
-                    // All page sizes up front (fast — no rendering) so jumps and
-                    // layout are exact even for pages not yet drawn.
-                    let sizes: Vec<(f32, f32)> = (0..d.page_count)
-                        .map(|i| d.page_size(i).unwrap_or(first))
-                        .collect();
+                    // All page sizes up front (fast: no page is loaded) so
+                    // jumps and layout are exact even for pages not yet drawn.
+                    let sizes: Vec<(f32, f32)> = (0..d.page_count()).map(|i| size(i).unwrap_or(first)).collect();
                     let _ = tx.send(Res::Sizes { path: path.clone(), sizes });
-                    // Sent even when empty: the UI compares against it to
-                    // tell whether the file is missing any highlights.
-                    let _ = tx.send(Res::Imported { path: path.clone(), highlights: imported });
+                    let items = d.outline();
                     let _ = tx.send(Res::Outline { path, items });
                 }
                 Err(e) => {
@@ -427,6 +649,7 @@ fn handle(
         Req::Save { path, dest, highlights } => {
             let in_place = std::fs::canonicalize(&dest).ok() == std::fs::canonicalize(&path).ok();
             let result = ensure_open(engine, open, &path)
+                .and_then(|d| d.as_pdf().ok_or_else(|| tr(ONLY_PDF).to_string()))
                 .and_then(|d| {
                     if in_place && d.is_signed() {
                         Err(tr(SIGNED).to_string())
@@ -444,8 +667,7 @@ fn handle(
             // A fresh copy of the file, so the reader's document (with its
             // highlights taken out to draw them as overlays) is untouched,
             // and highlights already saved into the file come along.
-            let result = engine
-                .open(&path)
+            let result = (if crate::doc::writable(&path) { engine.open(&path) } else { Err(tr(ONLY_PDF).to_string()) })
                 .and_then(|d| d.stamp_signature(&sig, &places).map_err(|e| trf!("Couldn't write the PDF ({e})", e = e)))
                 .and_then(|bytes| write_atomically(&dest, &bytes));
             let _ = tx.send(Res::Signed { path, dest, result });
@@ -484,8 +706,9 @@ fn handle(
             }
         }
         Req::Profile { id, path } => {
-            // A separate copy, so the reader's open document stays as it is.
-            let profile = engine.open(&path).ok().map(|d| d.profile());
+            // A separate copy, so the reader's open document stays as it is;
+            // read lazily, as only the first pages are needed.
+            let profile = crate::doc::profile(engine, &path);
             let _ = tx.send(Res::Profile { id, profile });
             ctx.request_repaint();
         }
@@ -502,20 +725,22 @@ fn handle(
 /// copy, so they are never drawn twice (see `Doc::take_folio_highlights`).
 fn ensure_open<'a>(
     engine: &Engine,
-    open: &'a mut Option<(String, Doc)>,
+    open: &'a mut Option<(String, AnyDoc)>,
     path: &str,
-) -> Result<&'a mut Doc, String> {
+) -> Result<&'a mut AnyDoc, String> {
     let need = !matches!(open, Some((p, _)) if p == path);
     if need {
-        let doc = engine.open(path)?;
-        doc.take_folio_highlights();
+        let mut doc = AnyDoc::open(engine, path)?;
+        if let Some(d) = doc.as_pdf() {
+            d.take_folio_highlights();
+        }
         *open = Some((path.to_string(), doc));
     }
     Ok(&mut open.as_mut().unwrap().1)
 }
 
 /// The open document, if it is the one at `path`.
-fn current<'a>(open: &'a Option<(String, Doc)>, path: &str) -> Option<&'a Doc> {
+fn current<'a>(open: &'a Option<(String, AnyDoc)>, path: &str) -> Option<&'a AnyDoc> {
     open.as_ref().filter(|(p, _)| p == path).map(|(_, d)| d)
 }
 
@@ -597,7 +822,7 @@ fn load_or_render_cover(engine: &Engine, path: &str, target_w: u32) -> Option<Co
     }
 
     // Slow path: render page 0 and persist it.
-    let img = engine.thumbnail(path, target_w).ok()?;
+    let img = crate::doc::thumbnail(engine, path, target_w).ok()?;
     let _ = std::fs::create_dir_all(&dir);
     if let Some(buf) =
         image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.rgba.clone())
@@ -645,6 +870,128 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         out
+    }
+
+    fn page(p: &str, page: u32, side: usize) -> Res {
+        Res::Page {
+            path: p.into(),
+            page,
+            scale: 1.0,
+            tone: Tone::Normal,
+            size_pts: (1.0, 1.0),
+            img: ColorImage::new([side, side], egui::Color32::WHITE),
+        }
+    }
+
+    fn render(page: u32, prefetch: bool) -> Req {
+        Req::Render { path: "a".into(), page, scale: 1.0, prefetch, tone: Tone::Normal }
+    }
+
+    #[test]
+    fn frame_takes_only_the_newest_bitmap_of_a_page() {
+        let mut held: VecDeque<Res> = [page("a", 1, 10), page("a", 2, 10), page("a", 1, 20), page("b", 1, 10)].into();
+        let out = take_frame(&mut held, usize::MAX);
+        let got: Vec<(String, u32, usize)> = out
+            .iter()
+            .map(|r| match r {
+                Res::Page { path, page, img, .. } => (path.clone(), *page, img.width()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(got, vec![("a".into(), 2, 10), ("a".into(), 1, 20), ("b".into(), 1, 10)]);
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn frame_spreads_large_bitmaps_over_frames_in_order() {
+        // Three 4-megapixel pages and a text result behind them; 8 Mpx a frame.
+        let mut held: VecDeque<Res> = [page("a", 1, 2000), page("a", 2, 2000), page("a", 3, 2000)].into();
+        held.push_back(Res::SearchDone { gen: 1 });
+        let first = take_frame(&mut held, 8_000_000);
+        assert_eq!(first.len(), 2, "two pages fit the first frame");
+        assert_eq!(held.len(), 2, "the third page waits, and what came after it stays behind it");
+        assert!(matches!(held[0], Res::Page { page: 3, .. }));
+        assert!(matches!(held[1], Res::SearchDone { .. }));
+        let second = take_frame(&mut held, 8_000_000);
+        assert!(matches!(second[..], [Res::Page { page: 3, .. }, Res::SearchDone { .. }]));
+        assert!(held.is_empty());
+        // A page bigger than the whole budget still goes through on its own.
+        let mut held: VecDeque<Res> = [page("a", 1, 4000), page("a", 2, 10)].into();
+        assert_eq!(take_frame(&mut held, 8_000_000).len(), 1);
+        assert_eq!(take_frame(&mut held, 8_000_000).len(), 1);
+    }
+
+    #[test]
+    fn import_waits_for_the_first_page_and_a_quiet_reader() {
+        let long_ago = Instant::now() - Duration::from_secs(60);
+        let job = Import::new("a".into(), 3);
+        // Just opened: the reader's first page comes first.
+        assert!(job.wait(long_ago) > IMPORT_QUIET);
+        // The reader asked for a page: wait until it has been quiet a moment.
+        let mut reader_at = long_ago;
+        let mut slot = Some(job);
+        arrived(&render(0, false), &mut reader_at, &mut slot);
+        let job = slot.unwrap();
+        assert!(job.drawn);
+        let w = job.wait(reader_at);
+        assert!(w > Duration::ZERO && w <= IMPORT_QUIET, "{w:?}");
+        // Quiet for long enough: go.
+        assert!(job.wait(long_ago).is_zero());
+        // A page of another document doesn't count as the first one.
+        let mut slot = Some(Import::new("b".into(), 3));
+        arrived(&render(0, false), &mut reader_at, &mut slot);
+        assert!(!slot.unwrap().drawn);
+        // Library work isn't the reader.
+        let mut at = long_ago;
+        arrived(&Req::Cover { id: "c".into(), path: "c".into(), target_w: 1 }, &mut at, &mut None);
+        assert_eq!(at, long_ago);
+    }
+
+    #[test]
+    fn tells_files_that_cannot_hold_folio_highlights() {
+        use crate::pdf::may_hold_folio_marks as may;
+        let plain = b"%PDF-1.7\n1 0 obj << /Type /Annot /Subtype /Highlight /T (Someone) >> endobj\n";
+        assert!(!may(plain), "nothing of Folio's in the clear");
+        assert!(may(b"1 0 obj << /Subtype /Highlight /T (Folio) >> endobj"));
+        assert!(may(b"<< /T <466F6C696F> >>"), "hex");
+        assert!(may(b"<< /T <466f6c696f> >>"), "lower-case hex");
+        assert!(may(b"<< /T (\xfe\xff\x00F\x00o\x00l\x00i\x00o) >>"), "UTF-16");
+        assert!(may(b"<< /T <FEFF0046006F006C0069006F> >>"), "UTF-16 in hex");
+        // Objects that can't be read from the bytes: assume they might.
+        assert!(may(b"5 0 obj << /Type /ObjStm /N 3 /Filter /FlateDecode >> stream"));
+        assert!(may(b"trailer << /Encrypt 9 0 R >>"));
+    }
+
+    #[test]
+    fn visible_pages_go_before_prefetch_and_background_work() {
+        let mut q = VecDeque::new();
+        enqueue(&mut q, Req::Profile { id: "x".into(), path: "x".into() });
+        enqueue(&mut q, render(5, true));
+        enqueue(&mut q, Req::Chars { path: "a".into(), page: 4 });
+        enqueue(&mut q, render(4, false));
+        assert!(matches!(q[next_request(&q, false).unwrap()], Req::Render { page: 4, prefetch: false, .. }));
+        // A newer render of a page replaces the queued one.
+        enqueue(&mut q, render(5, false));
+        assert_eq!(q.iter().filter(|r| matches!(r, Req::Render { page: 5, .. })).count(), 1);
+    }
+
+    #[test]
+    fn importing_highlights_waits_for_the_reader_but_not_for_the_library() {
+        let mut q = VecDeque::new();
+        enqueue(&mut q, Req::Cover { id: "c".into(), path: "c".into(), target_w: 10 });
+        enqueue(&mut q, Req::Profile { id: "x".into(), path: "x".into() });
+        // Only library work queued: the import goes first…
+        assert_eq!(next_request(&q, true), None);
+        // …and once it's done, the library's turn.
+        assert!(next_request(&q, false).is_some());
+        // Anything for the reader goes ahead of the import.
+        for req in [render(3, true), Req::Thumb { path: "a".into(), page: 1, width_px: 50, tone: Tone::Normal }, Req::Chars { path: "a".into(), page: 1 }] {
+            let mut q = VecDeque::new();
+            enqueue(&mut q, Req::Profile { id: "x".into(), path: "x".into() });
+            enqueue(&mut q, req);
+            let i = next_request(&q, true).expect("the reader's request runs");
+            assert!(!matches!(q[i], Req::Profile { .. }));
+        }
     }
 
     #[test]
@@ -774,6 +1121,9 @@ mod tests {
                 })
                 .expect("import report")
         };
+        // A file Folio saved highlights into is never taken for one that
+        // can't hold any (which would skip importing them).
+        assert!(crate::pdf::may_hold_folio_marks(&std::fs::read(&copy).unwrap()), "the saved copy is recognised as holding Folio's highlights");
         let back = imported(&worker, &copy);
         assert_eq!(back.len(), 4, "a highlight, a note and two text boxes in the saved copy: {back:?}");
         let h = back.iter().find(|m| m.kind.is_highlight()).expect("the highlight");
@@ -845,6 +1195,41 @@ mod tests {
         let before = dark(&worker, &path);
         let after = dark(&worker, &signed);
         assert!(after > before + 50, "ink in the box: {before} dark pixels before, {after} after");
+
+        // ── An EPUB goes through the same worker. ────────────────────────────
+        {
+            use crate::epub::tests::{book, xhtml};
+            let ch = xhtml("<h1>Opening</h1><p>Call me Ishmael. Some years ago.</p>");
+            let nav = r#"<nav epub:type="toc"><ol><li><a href="c.xhtml">Opening</a></li></ol></nav>"#;
+            let bytes = book(&[("c.xhtml", &ch)], &[("style.css", b"")], Some(nav));
+            let epub = dir.join("book.epub").to_string_lossy().into_owned();
+            std::fs::write(&epub, bytes).unwrap();
+            worker.send(Req::Open(epub.clone()));
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Outline { .. } | Res::OpenFailed { .. }));
+            assert!(got.iter().any(|r| matches!(r, Res::Opened { page_count: 1, first_size, .. } if first_size.0 > 100.0)), "the book opened");
+            assert!(!got.iter().any(|r| matches!(r, Res::Imported { .. })), "nothing to import from an EPUB");
+            assert!(got.iter().any(|r| matches!(r, Res::Outline { items, .. } if items.len() == 1 && items[0].page == Some(0))));
+            worker.send(Req::Chars { path: epub.clone(), page: 0 });
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Chars { .. }));
+            let text: String = got.iter().find_map(|r| match r { Res::Chars { chars, .. } => Some(chars.iter().map(|c| c.ch).collect()), _ => None }).unwrap();
+            assert!(text.contains("Call me Ishmael."), "{text}");
+            worker.send(Req::Search { path: epub.clone(), query: "ISHMAEL".into(), gen: 9 });
+            let found = wait_until(&worker, long, |r| matches!(r, Res::SearchDone { gen: 9 }));
+            assert!(found.iter().any(|r| matches!(r, Res::SearchHits { gen: 9, page: 0, .. })));
+            worker.send(Req::Render { path: epub.clone(), page: 0, scale: 1.0, prefetch: false, tone: Tone::Night });
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Page { .. }));
+            assert!(got.iter().any(|r| matches!(r, Res::Page { img, .. } if img.pixels[0].r() < 60)), "a night page is dark");
+            worker.send(Req::Save { path: epub.clone(), dest: epub.clone(), highlights: vec![] });
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Saved { .. }));
+            assert!(got.iter().any(|r| matches!(r, Res::Saved { result: Err(_), .. })), "an EPUB isn't written into");
+            worker.send(Req::Cover { id: "e".into(), path: epub.clone(), target_w: 120 });
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Cover { .. }));
+            assert!(got.iter().any(|r| matches!(r, Res::Cover { img: Some(i), .. } if i.width() == 120)));
+            worker.send(Req::Profile { id: "e".into(), path: epub.clone() });
+            let got = wait_until(&worker, long, |r| matches!(r, Res::Profile { .. }));
+            assert!(got.iter().any(|r| matches!(r, Res::Profile { profile: Some(p), .. } if p.title == "A Test & Book")));
+            forget_cover(&epub);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

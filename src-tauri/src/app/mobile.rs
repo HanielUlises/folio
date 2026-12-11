@@ -117,6 +117,25 @@ impl Folio {
                     self.ui_welcome(ui, ctx);
                     return;
                 }
+                if self.lib_layout == LibLayout::Graph && matches!(self.filter, Filter::All) {
+                    let mut close = false;
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                        icon::draw(ui.painter(), Icon::Graph, r, pal.txt_dim);
+                        ui.label(egui::RichText::new(tr("Topic graph")).color(pal.txt).size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close = touch_icon(ui, &pal, Icon::Close, pal.txt_dim, false).clicked();
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let r = ui.available_rect_before_wrap();
+                    let bottom = bottom_inset(ui.ctx());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(r.min, Pos2::new(r.right(), r.bottom() - 12.0 - bottom))), |ui| self.ui_graph(ui));
+                    if close {
+                        self.lib_layout = LibLayout::Grouped;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical().id_salt("m-lib").auto_shrink([false, false]).show(ui, |ui| {
                     self.ui_mobile_filters(ui);
                     ui.add_space(14.0);
@@ -136,8 +155,9 @@ impl Folio {
                         Filter::All => tr("All documents").to_string(),
                         Filter::Unsorted => tr("Unsorted").to_string(),
                         Filter::Reading => tr("Continue reading").to_string(),
-                        Filter::Topic(id) => self.data.topic(id).map(|t| t.name.clone()).unwrap_or_default(),
+                        Filter::Topic(id) => self.data.topic_path(id),
                         Filter::Tag(id) => self.data.tag(id).map(|t| t.name.clone()).unwrap_or_default(),
+                        Filter::Similar(id) => self.similar_title(id),
                     };
                     let mut rename_topic = None;
                     let row_w = ui.available_width();
@@ -190,7 +210,7 @@ impl Folio {
                     let p = ui.painter();
                     p.circle_filled(rect.center() + Vec2::new(0.0, 3.0), 29.0, Color32::from_black_alpha(70));
                     p.circle_filled(rect.center(), 29.0, if resp.is_pointer_button_down_on() { pal.accent.gamma_multiply(0.85) } else { pal.accent });
-                    icon::draw(p, Icon::Plus, rect.shrink(16.0), Color32::BLACK);
+                    icon::draw(p, Icon::Plus, rect.shrink(16.0), pal.on_accent);
                     if resp.clicked() {
                         want_add = true;
                     }
@@ -211,6 +231,10 @@ impl Folio {
                     Some(LibAction::Import) => self.import_dialog(ctx),
                     Some(LibAction::Settings) => self.settings_open = true,
                     Some(LibAction::Organize) => self.start_organize(),
+                    Some(LibAction::Graph) => {
+                        self.filter = Filter::All;
+                        self.lib_layout = LibLayout::Graph;
+                    }
                     #[cfg(feature = "drive")]
                     Some(LibAction::Drive) => self.drive_click(ctx),
                     #[cfg(not(feature = "drive"))]
@@ -219,6 +243,7 @@ impl Folio {
                 }
             }
             Some(MMenu::Card(id)) => self.ui_mobile_card_menu(ctx, &id),
+            Some(MMenu::Topic(id)) => self.ui_mobile_topic_menu(ctx, &id),
             _ => {}
         }
         if want_open {
@@ -236,6 +261,8 @@ impl Folio {
             if self.m_search {
                 self.m_search = false;
                 self.search.clear();
+            } else if self.lib_layout == LibLayout::Graph {
+                self.lib_layout = LibLayout::Grouped;
             } else if !matches!(self.filter, Filter::All) {
                 self.filter = Filter::All;
             } else {
@@ -259,14 +286,37 @@ impl Folio {
                 if unsorted && browser::chip(ui, &pal, tr("Unsorted"), matches!(self.filter, Filter::Unsorted), None).clicked() {
                     set = Some(Filter::Unsorted);
                 }
-                for t in &self.data.topics {
+                // Top-level topics, and the subtopics of the one open (and of
+                // the topics it sits in), each after its parent.
+                let mut open_path: HashSet<String> = HashSet::new();
+                if let Filter::Topic(id) = &self.filter {
+                    let mut cur = Some(id.clone());
+                    while let Some(c) = cur {
+                        if !open_path.insert(c.clone()) {
+                            break;
+                        }
+                        cur = self.data.topic(&c).and_then(|t| t.parent.clone());
+                    }
+                }
+                // Cross references show with the topic they are shown in.
+                let mut shown: HashSet<String> = HashSet::new();
+                for row in self.data.topic_tree_links(false) {
+                    let Some(t) = self.data.topic(&row.id) else { continue };
+                    let home = match &row.link_in {
+                        Some(host) => Some(host),
+                        None => t.parent.as_ref(),
+                    };
+                    if home.is_some_and(|p| !open_path.contains(p)) || !shown.insert(t.id.clone()) {
+                        continue;
+                    }
                     let active = matches!(&self.filter, Filter::Topic(id) if id == &t.id);
                     let chip = browser::chip(ui, &pal, &t.name, active, Some(parse_hex(&t.color)));
-                    // Hold a topic to rename it.
+                    // Hold a topic for its actions.
                     if chip.long_touched() || chip.secondary_clicked() {
                         rename = Some(t.id.clone());
                     } else if chip.clicked() {
-                        set = Some(if active { Filter::All } else { Filter::Topic(t.id.clone()) });
+                        // Tapping the open topic goes back up a level.
+                        set = Some(if active { t.parent.clone().map_or(Filter::All, Filter::Topic) } else { Filter::Topic(t.id.clone()) });
                     }
                 }
                 for t in &self.data.tags {
@@ -281,7 +331,78 @@ impl Folio {
             self.filter = f;
         }
         if let Some(id) = rename {
-            self.start_topic_rename(&id);
+            self.m_menu = Some(MMenu::Topic(id));
+        }
+    }
+
+    /// A topic's actions, from holding its chip: rename, a new subtopic,
+    /// moving it into another topic, and deleting it.
+    fn ui_mobile_topic_menu(&mut self, ctx: &egui::Context, id: &str) {
+        let pal = self.pal;
+        let Some(t) = self.data.topic(id).cloned() else {
+            self.m_menu = None;
+            return;
+        };
+        let inside = self.data.topic_home_subtree(id);
+        let tree = self.data.topic_tree(false);
+        let (mut rename, mut sub, mut delete) = (false, false, false);
+        let mut move_to: Option<Option<String>> = None;
+        let mut also: Option<(String, bool)> = None;
+        let dismiss = bottom_sheet(ctx, &pal, "m-topic-menu", |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(egui::RichText::new(self.data.topic_path(id)).color(pal.txt).size(16.0).strong()).wrap());
+            });
+            ui.add_space(6.0);
+            rename = sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked();
+            sub = sheet_row(ui, &pal, Icon::Plus, pal.accent, tr("New subtopic…"), true).clicked();
+            sheet_section(ui, &pal, tr("Move into"));
+            if sheet_row(ui, &pal, Icon::Library, pal.txt_dim, tr("Top level"), t.parent.is_some()).clicked() {
+                move_to = Some(None);
+            }
+            for row in &tree {
+                if inside.contains(&row.id) {
+                    continue;
+                }
+                let Some(d) = self.data.topic(&row.id) else { continue };
+                let here = t.parent.as_deref() == Some(row.id.as_str());
+                if sheet_row_ex(ui, &pal, Icon::Folder, parse_hex(&d.color), &d.name, !here, None, row.depth).clicked() {
+                    move_to = Some(Some(row.id.clone()));
+                }
+            }
+            // The same topic inside other topics too, without a copy.
+            let others: Vec<_> = tree.iter().filter(|r| !inside.contains(&r.id) && t.parent.as_deref() != Some(r.id.as_str())).collect();
+            if !others.is_empty() {
+                sheet_section(ui, &pal, tr("Also show in"));
+                for row in others {
+                    let Some(d) = self.data.topic(&row.id) else { continue };
+                    let on = t.also.contains(&d.id);
+                    if sheet_toggle_in(ui, &pal, Icon::Folder, parse_hex(&d.color), &d.name, on, row.depth).clicked() {
+                        also = Some((d.id.clone(), !on));
+                    }
+                }
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            delete = sheet_row(ui, &pal, Icon::Trash, DANGER, tr("Delete topic"), true).clicked();
+        });
+        if rename {
+            self.m_menu = None;
+            self.start_topic_rename(id);
+        } else if sub {
+            self.m_menu = None;
+            self.start_new_topic(Some(id.to_string()));
+        } else if delete {
+            self.m_menu = None;
+            self.confirm_delete_topic = Some(id.to_string());
+        } else if let Some(dest) = move_to {
+            self.m_menu = None;
+            self.move_topic(id, dest);
+        } else if let Some((other, on)) = also {
+            // Stays open, so several can be ticked.
+            self.set_also(ctx, id, &other, on);
+        } else if dismiss {
+            self.m_menu = None;
         }
     }
 
@@ -568,6 +689,8 @@ pub(super) enum MMenu {
     Reader,
     /// A document card's actions (its id).
     Card(String),
+    /// A topic's actions (its id): rename, subtopic, move, delete.
+    Topic(String),
 }
 
 pub(super) enum LibAction {
@@ -576,6 +699,7 @@ pub(super) enum LibAction {
     Export,
     Import,
     Organize,
+    Graph,
     Settings,
     #[cfg_attr(not(feature = "drive"), allow(dead_code))]
     Drive,
@@ -655,15 +779,20 @@ fn bottom_sheet(ctx: &egui::Context, pal: &Pal, id: &str, add: impl FnOnce(&mut 
 
 /// A full-width menu row: icon and label, 52 pt tall.
 pub(super) fn sheet_row(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool) -> egui::Response {
-    sheet_row_ex(ui, pal, ic, tint, label, enabled, None)
+    sheet_row_ex(ui, pal, ic, tint, label, enabled, None, 0)
 }
 
 /// A row that switches something on and off (a tick on the right).
 fn sheet_toggle(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, on: bool) -> egui::Response {
-    sheet_row_ex(ui, pal, ic, tint, label, true, Some(on))
+    sheet_row_ex(ui, pal, ic, tint, label, true, Some(on), 0)
 }
 
-fn sheet_row_ex(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool, on: Option<bool>) -> egui::Response {
+/// `sheet_toggle`, stepped in `depth` levels (a subtopic under its topic).
+fn sheet_toggle_in(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, on: bool, depth: usize) -> egui::Response {
+    sheet_row_ex(ui, pal, ic, tint, label, true, Some(on), depth)
+}
+
+fn sheet_row_ex(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &str, enabled: bool, on: Option<bool>, depth: usize) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), sense);
     let p = ui.painter();
@@ -671,11 +800,12 @@ fn sheet_row_ex(ui: &mut egui::Ui, pal: &Pal, ic: Icon, tint: Color32, label: &s
         p.rect_filled(rect, CornerRadius::same(10), pal.card_hov);
     }
     let alpha = if enabled { 1.0 } else { 0.35 };
-    icon::draw(p, ic, Rect::from_center_size(Pos2::new(rect.left() + 22.0, rect.center().y), Vec2::splat(22.0)), tint.gamma_multiply(alpha));
+    let left = rect.left() + depth.min(4) as f32 * 18.0;
+    icon::draw(p, ic, Rect::from_center_size(Pos2::new(left + 22.0, rect.center().y), Vec2::splat(22.0)), tint.gamma_multiply(alpha));
     let right = if on.is_some() { 44.0 } else { 8.0 };
     let font = egui::FontId::proportional(16.0);
-    let text = fit_text(p, label, &font, rect.width() - 52.0 - right);
-    p.text(Pos2::new(rect.left() + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, pal.txt.gamma_multiply(alpha));
+    let text = fit_text(p, label, &font, (rect.right() - left - 52.0 - right).max(20.0));
+    p.text(Pos2::new(left + 52.0, rect.center().y), egui::Align2::LEFT_CENTER, text, font, pal.txt.gamma_multiply(alpha));
     if let Some(on) = on {
         let c = Pos2::new(rect.right() - 22.0, rect.center().y);
         if on {
@@ -756,6 +886,9 @@ impl Folio {
             if sheet_row(ui, &pal, Icon::Organize, pal.txt, tr("Organize by topic…"), true).clicked() {
                 act = Some(LibAction::Organize);
             }
+            if sheet_row(ui, &pal, Icon::Graph, pal.txt, tr("Topic graph"), true).clicked() {
+                act = Some(LibAction::Graph);
+            }
             if sheet_row(ui, &pal, Icon::Export, pal.txt, tr("Export library"), true).clicked() {
                 act = Some(LibAction::Export);
             }
@@ -803,8 +936,9 @@ impl Folio {
                 forget = sheet_row(ui, &pal, Icon::Recent, pal.txt, tr("Remove from Continue reading"), true).clicked();
             }
             sheet_section(ui, &pal, tr("Topics"));
-            for t in &topics {
-                if sheet_toggle(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, pdf.in_topic(&t.id)).clicked() {
+            for row in self.data.topic_tree(false) {
+                let Some(t) = topics.iter().find(|t| t.id == row.id) else { continue };
+                if sheet_toggle_in(ui, &pal, Icon::Folder, parse_hex(&t.color), &t.name, pdf.in_topic(&t.id), row.depth).clicked() {
                     flip_topic = Some(t.id.clone());
                 }
             }
@@ -850,9 +984,10 @@ impl Folio {
         }
         if new_topic || new_tag {
             self.edit_name.clear();
-            self.edit_color = PALETTE[0].to_string();
+            self.edit_color = self.pal.swatch.to_string();
             if new_topic {
                 self.show_new_topic = true;
+                self.new_topic_parent = None;
                 self.pending_topic_pdf = Some(pdf.id.clone());
             } else {
                 self.show_new_tag = true;
@@ -875,6 +1010,7 @@ impl Folio {
         let pal = self.pal;
         let Some(r) = self.reader.as_ref() else { return };
         let (can_undo, can_redo, fit, saving) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving);
+        let writable = crate::doc::writable(&r.path);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
         let book = self.data.book;
         // A phone is always full screen; a narrow desktop window is not.
@@ -899,20 +1035,23 @@ impl Folio {
                 }
             });
             ui.add_space(8.0);
-            let save_label = if saving { tr("Saving…") } else { tr("Save into the PDF") };
-            if sheet_row(ui, &pal, Icon::Save, if unsaved { pal.accent } else { pal.txt }, save_label, unsaved && !saving).clicked() {
-                a.save = true;
-                close = true;
-            }
-            if sheet_row(ui, &pal, Icon::SaveCopy, pal.txt, tr("Save a copy"), true).clicked() {
-                a.save_copy = true;
-                close = true;
+            // Only a PDF can hold highlights and signatures.
+            if writable {
+                let save_label = if saving { tr("Saving…") } else { tr("Save into the PDF") };
+                if sheet_row(ui, &pal, Icon::Save, if unsaved { pal.accent } else { pal.txt }, save_label, unsaved && !saving).clicked() {
+                    a.save = true;
+                    close = true;
+                }
+                if sheet_row(ui, &pal, Icon::SaveCopy, pal.txt, tr("Save a copy"), true).clicked() {
+                    a.save_copy = true;
+                    close = true;
+                }
             }
             if sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked() {
                 a.share = true;
                 close = true;
             }
-            if sheet_row(ui, &pal, Icon::Sign, pal.txt, tr("Sign…"), true).clicked() {
+            if writable && sheet_row(ui, &pal, Icon::Sign, pal.txt, tr("Sign…"), true).clicked() {
                 a.sign = true;
                 close = true;
             }
