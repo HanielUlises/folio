@@ -3500,54 +3500,7 @@ impl Folio {
 
     fn ui_sidebar(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
-        ui.add_space(10.0);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
-            // filter rows
-            let all_n = self.data.pdfs.len();
-            self.sidebar_row(ui, tr("All documents"), Icon::Library, pal.txt_dim, all_n, matches!(self.filter, Filter::All), Filter::All, false, RowTree::Flat);
-            let reading = self.data.pdfs.iter().filter(|p| self.last_read(&p.id) > 0).count();
-            if reading > 0 {
-                self.sidebar_row(ui, tr("Continue reading"), Icon::Recent, pal.txt_dim, reading, matches!(self.filter, Filter::Reading), Filter::Reading, false, RowTree::Flat);
-            }
-            let uns = self.data.pdfs.iter().filter(|p| p.topic_ids.is_empty()).count();
-            if uns > 0 {
-                self.sidebar_row(ui, tr("Unsorted"), Icon::Inbox, pal.txt_dim, uns, matches!(self.filter, Filter::Unsorted), Filter::Unsorted, false, RowTree::Flat);
-            }
-
-            ui.add_space(10.0);
-            self.ui_sidebar_topics(ui);
-
-            ui.add_space(10.0);
-            let (toggle, add, _) = self.section_header(ui, tr("TAGS"), self.show_tags, &[]);
-            if toggle { self.show_tags = !self.show_tags; }
-            if add {
-                self.show_new_tag = true;
-                self.edit_name.clear();
-                self.edit_color = PALETTE[1].to_string();
-            }
-            if self.show_tags {
-                let tags = self.data.tags.clone();
-                ui.vertical(|ui| {
-                    for t in &tags {
-                        // Same row style as topics: tag icon in the tag's colour.
-                        let active = matches!(&self.filter, Filter::Tag(id) if id == &t.id);
-                        let count = self.data.pdfs.iter().filter(|p| p.tag_ids.contains(&t.id)).count();
-                        let resp = self.sidebar_row(ui, &t.name, Icon::Tag, parse_hex(&t.color), count, active, Filter::Tag(t.id.clone()), false, RowTree::Flat);
-                        resp.context_menu(|ui| {
-                            if ui.button(tr("Delete tag")).clicked() {
-                                self.confirm = Some(Confirm::DeleteTag(t.id.clone()));
-                                ui.close_menu();
-                            }
-                        });
-                    }
-                    if tags.is_empty() {
-                        ui.label(egui::RichText::new(tr("No tags yet")).color(pal.txt_dim).size(11.0));
-                    }
-                });
-            }
-        });
-
-        // footer with export/import
+        // footer with export/import (first, so the list gets what's left)
         egui::TopBottomPanel::bottom("sb-foot")
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::same(10)))
             .show_inside(ui, |ui| {
@@ -3563,6 +3516,59 @@ impl Folio {
                 });
                 ui.label(egui::RichText::new(library_counts(&self.data)).color(pal.txt_dim).size(11.0));
             });
+
+        ui.add_space(10.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
+            // filter rows
+            let all_n = self.data.pdfs.len();
+            self.sidebar_row(ui, tr("All documents"), Icon::Library, pal.txt_dim, all_n, matches!(self.filter, Filter::All), Filter::All, false, RowTree::Flat);
+            let reading = self.data.pdfs.iter().filter(|p| self.last_read(&p.id) > 0).count();
+            if reading > 0 {
+                self.sidebar_row(ui, tr("Continue reading"), Icon::Recent, pal.txt_dim, reading, matches!(self.filter, Filter::Reading), Filter::Reading, false, RowTree::Flat);
+            }
+            let uns = self.data.pdfs.iter().filter(|p| p.topic_ids.is_empty()).count();
+            if uns > 0 {
+                self.sidebar_row(ui, tr("Unsorted"), Icon::Inbox, pal.txt_dim, uns, matches!(self.filter, Filter::Unsorted), Filter::Unsorted, false, RowTree::Flat);
+            }
+
+            ui.add_space(10.0);
+            // Topics and tags scroll; the shelves above and the footer stay.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+            ui.spacing_mut().scroll.foreground_color = true;
+            egui::ScrollArea::vertical().id_salt("sidebar-list").auto_shrink([false, false]).show(ui, |ui| {
+                self.ui_sidebar_topics(ui);
+
+                ui.add_space(10.0);
+                let (toggle, add, _) = self.section_header(ui, tr("TAGS"), self.show_tags, &[]);
+                if toggle { self.show_tags = !self.show_tags; }
+                if add {
+                    self.show_new_tag = true;
+                    self.edit_name.clear();
+                    self.edit_color = PALETTE[1].to_string();
+                }
+                if self.show_tags {
+                    let tags = self.data.tags.clone();
+                    ui.vertical(|ui| {
+                        for t in &tags {
+                            // Same row style as topics: tag icon in the tag's colour.
+                            let active = matches!(&self.filter, Filter::Tag(id) if id == &t.id);
+                            let count = self.data.pdfs.iter().filter(|p| p.tag_ids.contains(&t.id)).count();
+                            let resp = self.sidebar_row(ui, &t.name, Icon::Tag, parse_hex(&t.color), count, active, Filter::Tag(t.id.clone()), false, RowTree::Flat);
+                            resp.context_menu(|ui| {
+                                if ui.button(tr("Delete tag")).clicked() {
+                                    self.confirm = Some(Confirm::DeleteTag(t.id.clone()));
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                        if tags.is_empty() {
+                            ui.label(egui::RichText::new(tr("No tags yet")).color(pal.txt_dim).size(11.0));
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+            });
+        });
     }
 
     fn sidebar_row(&mut self, ui: &mut egui::Ui, label: &str, icon: Icon, tint: Color32, count: usize, active: bool, target: Filter, draggable: bool, tree: RowTree) -> egui::Response {

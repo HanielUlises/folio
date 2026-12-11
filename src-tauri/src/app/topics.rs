@@ -774,10 +774,22 @@ impl Folio {
         // there. Escape or letting go anywhere else leaves it where it was.
         if let Some(d) = self.drag_topic.as_mut() {
             let (pointer, released, esc) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released(), i.key_pressed(egui::Key::Escape)));
+            // Only rows in view take a drop. Held near the list's top or
+            // bottom, the list scrolls.
+            let view = ui.clip_rect();
+            if let Some(p) = pointer.filter(|p| view.x_range().contains(p.x)) {
+                let edge = 28.0;
+                let up = (view.top() + edge - p.y).clamp(0.0, edge);
+                let down = (p.y - view.bottom() + edge).clamp(0.0, edge);
+                let dt = ui.input(|i| i.stable_dt).min(0.05);
+                if up > 0.0 || down > 0.0 {
+                    ui.scroll_with_delta_animation(Vec2::new(0.0, (up - down) * 16.0 * dt), egui::style::ScrollAnimation::none());
+                }
+            }
             let blocked = self.data.topic_home_subtree(&d.id);
             let parent = self.data.topic(&d.id).and_then(|t| t.parent.clone());
             let az = self.data.topics_az;
-            let found = pointer.and_then(|p| rows.iter().find(|r| r.rect.contains(p)).map(|r| (r, p)));
+            let found = pointer.filter(|p| view.contains(*p)).and_then(|p| rows.iter().find(|r| r.rect.contains(p)).map(|r| (r, p)));
             let next = found.and_then(|(r, p)| {
                 if blocked.contains(&r.id) {
                     return None;
