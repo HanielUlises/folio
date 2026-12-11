@@ -3282,7 +3282,7 @@ impl Folio {
         }
     }
 
-    /// Very first start: English or Spanish? (Changeable later in Settings.)
+    /// Very first start: which language? (Changeable later in Settings.)
     fn ui_pick_language(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let mut pick: Option<&str> = None;
@@ -3294,13 +3294,13 @@ impl Folio {
             }
             ui.add_space(18.0);
             ui.label(egui::RichText::new("Choose your language").color(pal.txt).size(17.0));
-            ui.label(egui::RichText::new("Elige tu idioma").color(pal.txt_dim).size(15.0));
+            ui.label(egui::RichText::new("Elige tu idioma · Escolha seu idioma").color(pal.txt_dim).size(15.0));
             ui.add_space(24.0);
             let size = if self.mobile { Vec2::new((ui.available_width() - 40.0).min(300.0), 52.0) } else { Vec2::new(240.0, 44.0) };
-            let sys_es = i18n::system() == i18n::Lang::Es;
-            for (code, label) in [("en", "English"), ("es", "Español")] {
-                // The system's language is offered first and filled in.
-                let first = (code == "es") == sys_es;
+            let sys = i18n::system();
+            for (code, label, lang) in [("en", "English", i18n::Lang::En), ("es", "Español", i18n::Lang::Es), ("pt", "Português", i18n::Lang::Pt)] {
+                // The system's language is filled in.
+                let first = lang == sys;
                 let (fill, ink) = if first { (pal.accent, pal.on_accent) } else { (pal.card, pal.txt) };
                 if mobile::wide_button(ui, &pal, Some(Icon::Language), label, fill, ink, size, first).clicked() {
                     pick = Some(code);
@@ -8043,6 +8043,7 @@ fn lang_name(code: &str) -> &'static str {
     match code {
         "en" => "English",
         "es" => "Español",
+        "pt" => "Português",
         _ => tr("System"),
     }
 }

@@ -122,7 +122,7 @@ impl Folio {
                         if let Some(i) = choice(ui, &pal, tr("Interface size"), None, &labels, SCALES.iter().position(|(s, _)| (s - cur_scale).abs() < 0.01)) {
                             scale = Some(SCALES[i].0);
                         }
-                        let codes = ["", "en", "es"];
+                        let codes = ["", "en", "es", "pt"];
                         let names: Vec<&str> = codes.iter().map(|c| lang_name(c)).collect();
                         if let Some(i) = choice(ui, &pal, tr("Language"), None, &names, codes.iter().position(|c| *c == self.data.lang)) {
                             lang = Some(codes[i]);

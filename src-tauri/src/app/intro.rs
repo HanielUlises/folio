@@ -230,7 +230,7 @@ impl Folio {
             ui.add_space(8.0);
             let current = if self.data.lang.is_empty() { i18n::system() } else { i18n::lang() };
             let w = ui.available_width().min(320.0);
-            for (code, label, lang) in [("en", "English", i18n::Lang::En), ("es", "Español", i18n::Lang::Es)] {
+            for (code, label, lang) in [("en", "English", i18n::Lang::En), ("es", "Español", i18n::Lang::Es), ("pt", "Português", i18n::Lang::Pt)] {
                 let on = current == lang;
                 let (fill, ink) = if on { (pal.card_hov, pal.txt) } else { (pal.card, pal.txt_dim) };
                 let resp = mobile::wide_button(ui, &pal, Some(if on { Icon::Success } else { Icon::Language }), label, fill, ink, Vec2::new(w, if mobile { 52.0 } else { 46.0 }), on);

@@ -312,7 +312,7 @@ pub struct AppData {
     /// How pages are coloured: "normal" (default), "sepia" or "night".
     #[serde(default)]
     pub page_tone: String,
-    /// Interface language: "en", "es", or "" to follow the system.
+    /// Interface language: "en", "es", "pt", or "" to follow the system.
     #[serde(default)]
     pub lang: String,
     /// The first-run language question has been answered.
