@@ -251,7 +251,7 @@ impl Folio {
     /// Step 2: theme and accent, each seen as it would look.
     fn intro_look(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
-        heading(ui, &pal, tr("How should Folio look?"), tr("Pick a theme and a colour. The change shows at once."));
+        heading(ui, &pal, tr("How should Folio look?"));
         let ctx = ui.ctx().clone();
         let themes = [("dark", tr("Dark")), ("light", tr("Light")), ("sepia", tr("Sepia"))];
         let accent = self.data.accent.clone();
@@ -275,7 +275,7 @@ impl Folio {
     /// Step 3: the page colour and the layout pages open in.
     fn intro_reading(&mut self, ui: &mut egui::Ui, now: f64, reduced: bool) {
         let pal = self.pal;
-        heading(ui, &pal, tr("How do you like to read?"), tr("Both can be changed for each document from the reader."));
+        heading(ui, &pal, tr("How do you like to read?"));
         sub_label(ui, &pal, tr("Page colour"));
         let tones = [(Tone::Normal, tr("Normal")), (Tone::Sepia, tr("Sepia")), (Tone::Night, tr("Night"))];
         let mut tone = None;
@@ -316,7 +316,7 @@ impl Folio {
     fn intro_comfort(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
-        heading(ui, &pal, tr("Make it comfortable"), tr("Everything a little bigger, or calmer for an older device."));
+        heading(ui, &pal, tr("Make it comfortable"));
         let cur = if self.data.ui_scale > 0.0 { self.data.ui_scale } else { 1.0 };
         let labels: Vec<&str> = settings::SCALES.iter().map(|(_, l)| *l).collect();
         if let Some(i) = settings::choice(ui, &pal, tr("Interface size"), None, &labels, settings::SCALES.iter().position(|(s, _)| (s - cur).abs() < 0.01)) {
@@ -390,12 +390,10 @@ impl Folio {
     }
 }
 
-/// A step's title and a line under it.
-fn heading(ui: &mut egui::Ui, pal: &Pal, title: &str, line: &str) {
+/// A step's title.
+fn heading(ui: &mut egui::Ui, pal: &Pal, title: &str) {
     ui.add_space(10.0);
     ui.add(egui::Label::new(egui::RichText::new(title).color(pal.txt).size(21.0).strong()).wrap());
-    ui.add_space(4.0);
-    ui.add(egui::Label::new(egui::RichText::new(line).color(pal.txt_dim).size(14.5)).wrap());
     ui.add_space(18.0);
 }
 
@@ -416,7 +414,7 @@ fn wrapped(ui: &mut egui::Ui, pal: &Pal, text: &str, size: f32, color: Color32) 
 
 /// `n` tiles side by side across the column, each `ratio` as tall (for its
 /// picture) as it is wide, plus room for its label.
-fn tile_row(ui: &mut egui::Ui, n: usize, ratio: f32, mut each: impl FnMut(&mut egui::Ui, usize, Vec2)) {
+pub(super) fn tile_row(ui: &mut egui::Ui, n: usize, ratio: f32, mut each: impl FnMut(&mut egui::Ui, usize, Vec2)) {
     let gap = 10.0;
     let w = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).floor();
     let size = Vec2::new(w, (w * ratio).clamp(56.0, 150.0) + 40.0);
@@ -430,7 +428,7 @@ fn tile_row(ui: &mut egui::Ui, n: usize, ratio: f32, mut each: impl FnMut(&mut e
 
 /// A choice shown as a picture with its name under it; the chosen one has
 /// an accent outline that fades in.
-fn tile(ui: &mut egui::Ui, pal: &Pal, size: Vec2, on: bool, label: &str, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
+pub(super) fn tile(ui: &mut egui::Ui, pal: &Pal, size: Vec2, on: bool, label: &str, paint: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let sel = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, super::motion(0.18));
     let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), super::motion(0.08));
@@ -453,7 +451,7 @@ fn tile(ui: &mut egui::Ui, pal: &Pal, size: Vec2, on: bool, label: &str, paint: 
 }
 
 /// A tiny window in a theme: bars, a sidebar and a few cards.
-fn paint_theme(p: &egui::Painter, r: Rect, t: &Pal) {
+pub(super) fn paint_theme(p: &egui::Painter, r: Rect, t: &Pal) {
     p.rect_filled(r, CornerRadius::same(5), t.bg);
     let bar = Rect::from_min_size(r.min, Vec2::new(r.width(), r.height() * 0.14));
     p.rect_filled(bar, CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }, t.panel);
@@ -485,7 +483,7 @@ fn paint_theme(p: &egui::Painter, r: Rect, t: &Pal) {
 }
 
 /// The ink a page shows in a tone.
-fn tone_ink(t: Tone) -> Color32 {
+pub(super) fn tone_ink(t: Tone) -> Color32 {
     match t {
         Tone::Sepia => Color32::from_rgb(0x5b, 0x46, 0x2e),
         Tone::Night => Color32::from_rgb(0xd8, 0xd4, 0xcc),
@@ -512,7 +510,7 @@ fn mini_page(p: &egui::Painter, r: Rect, paper: Color32, ink: Color32, seed: u32
 }
 
 /// A page in a tone, on the app's background.
-fn paint_tone(p: &egui::Painter, r: Rect, pal: &Pal, t: Tone) {
+pub(super) fn paint_tone(p: &egui::Painter, r: Rect, pal: &Pal, t: Tone) {
     p.rect_filled(r, CornerRadius::same(5), pal.bg);
     let paper = t.paper();
     let h = r.height() - 10.0;
@@ -521,7 +519,7 @@ fn paint_tone(p: &egui::Painter, r: Rect, pal: &Pal, t: Tone) {
 }
 
 /// Pages in a column, drifting up as when scrolling down.
-fn paint_scroll(p: &egui::Painter, r: Rect, pal: &Pal, paper: Color32, ink: Color32, t: f32) {
+pub(super) fn paint_scroll(p: &egui::Painter, r: Rect, pal: &Pal, paper: Color32, ink: Color32, t: f32) {
     p.rect_filled(r, CornerRadius::same(5), pal.bg);
     let w = (r.width() * 0.34).min((r.height() - 8.0) * 0.6);
     let h = w * 1.3;
@@ -535,7 +533,7 @@ fn paint_scroll(p: &egui::Painter, r: Rect, pal: &Pal, paper: Color32, ink: Colo
 }
 
 /// Two pages side by side; every few seconds the next pair slides in.
-fn paint_book(p: &egui::Painter, r: Rect, pal: &Pal, paper: Color32, ink: Color32, t: f32) {
+pub(super) fn paint_book(p: &egui::Painter, r: Rect, pal: &Pal, paper: Color32, ink: Color32, t: f32) {
     p.rect_filled(r, CornerRadius::same(5), pal.bg);
     let period = 2.8;
     let n = (t / period).floor();

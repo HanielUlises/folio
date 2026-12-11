@@ -105,9 +105,17 @@ impl Folio {
 
                         section(ui, &pal, tr("Appearance"));
                         let cur = self.data.theme.as_str();
-                        if let Some(i) = choice(ui, &pal, tr("Theme"), None, &[tr("Dark"), tr("Light"), tr("Sepia")], ["dark", "light", "sepia"].iter().position(|n| *n == cur)) {
-                            theme = Some(["dark", "light", "sepia"][i]);
-                        }
+                        // Each choice seen as it looks, as in Getting started.
+                        ui.label(egui::RichText::new(tr("Theme")).color(pal.txt).size(15.0));
+                        let themes = [("dark", tr("Dark")), ("light", tr("Light")), ("sepia", tr("Sepia"))];
+                        let accent_now = self.data.accent.clone();
+                        intro::tile_row(ui, 3, 0.5, |ui, i, size| {
+                            let (name, label) = themes[i];
+                            if intro::tile(ui, &pal, size, cur == name, label, |p, r| intro::paint_theme(p, r, &Pal::themed(name, &accent_now))).clicked() && cur != name {
+                                theme = Some(name);
+                            }
+                        });
+                        ui.add_space(8.0);
                         accent_key = accent::choice(ui, &pal, Pal::is_dark(cur), &self.data.accent);
                         let cur_scale = if self.data.ui_scale > 0.0 { self.data.ui_scale } else { 1.0 };
                         let labels: Vec<&str> = SCALES.iter().map(|(_, l)| *l).collect();
@@ -122,11 +130,36 @@ impl Folio {
                         flip_perf = toggle(ui, &pal, tr("Performance mode"), Some(tr("No animations, for slower devices")), self.data.perf_mode);
 
                         section(ui, &pal, tr("Reading"));
-                        let tones = [Tone::Normal, Tone::Sepia, Tone::Night];
-                        if let Some(i) = choice(ui, &pal, tr("Page colour"), None, &[tr("Normal"), tr("Sepia"), tr("Night")], tones.iter().position(|t| *t == self.tone)) {
-                            tone = Some(tones[i]);
+                        ui.label(egui::RichText::new(tr("Page colour")).color(pal.txt).size(15.0));
+                        let tones = [(Tone::Normal, tr("Normal")), (Tone::Sepia, tr("Sepia")), (Tone::Night, tr("Night"))];
+                        let tone_now = self.tone;
+                        intro::tile_row(ui, 3, 0.5, |ui, i, size| {
+                            let (t, label) = tones[i];
+                            if intro::tile(ui, &pal, size, tone_now == t, label, |p, r| intro::paint_tone(p, r, &pal, t)).clicked() && tone_now != t {
+                                tone = Some(t);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        // How new documents open: the little pages move as
+                        // each layout does (standing still in performance mode).
+                        ui.label(egui::RichText::new(tr("Pages")).color(pal.txt).size(15.0));
+                        hint(ui, &pal, tr("How new documents open; each keeps its own from the reader"));
+                        let reduced = super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed);
+                        let t = if reduced { 0.0 } else { ui.input(|i| i.time) as f32 };
+                        if !reduced {
+                            ui.ctx().request_repaint();
                         }
-                        flip_book = toggle(ui, &pal, tr("Book layout"), Some(tr("New documents turn pages sideways, like a book")), self.data.book);
+                        let paper = tone_now.paper();
+                        let paper = Color32::from_rgb(paper[0], paper[1], paper[2]);
+                        let ink = intro::tone_ink(tone_now);
+                        let book_now = self.data.book;
+                        intro::tile_row(ui, 2, 0.42, |ui, i, size| {
+                            let (on, label) = if i == 0 { (!book_now, tr("Scroll down")) } else { (book_now, tr("Turn like a book")) };
+                            if intro::tile(ui, &pal, size, on, label, |p, r| if i == 0 { intro::paint_scroll(p, r, &pal, paper, ink, t) } else { intro::paint_book(p, r, &pal, paper, ink, t) }).clicked() && !on {
+                                flip_book = true;
+                            }
+                        });
+                        ui.add_space(8.0);
                         if let Some(i) = choice(ui, &pal, tr("Book margins"), Some(tr("Space around the text of EPUB books")), &[tr("Normal"), tr("Narrow"), tr("Wide")], Some(self.data.epub_margins.min(2) as usize)) {
                             margins = Some(i as u8);
                         }
