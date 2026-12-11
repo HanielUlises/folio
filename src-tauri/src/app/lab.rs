@@ -63,10 +63,10 @@ impl Tool {
 
     fn blurb(self) -> &'static str {
         tr(match self {
-            Tool::Merge => "Several PDFs into one",
-            Tool::Split => "One PDF into several",
+            Tool::Merge => "Several documents into one",
+            Tool::Split => "One document into several",
             Tool::Organize => "Reorder and turn pages",
-            Tool::Extract => "Chosen pages to a new PDF",
+            Tool::Extract => "Only the pages you choose",
             Tool::Remove => "A copy without some pages",
             Tool::Rotate => "Turn pages the right way",
             Tool::ToImages => "Each page as PNG or JPG",
@@ -181,7 +181,6 @@ pub(super) struct Lab {
     level: usize,
     crop_mm: f32,
     password: String,
-    out_dir: Option<PathBuf>,
     /// The job under way: its id and how far along.
     running: Option<(u64, f32)>,
     next_id: u64,
@@ -220,7 +219,6 @@ impl Default for Lab {
             level: 1,
             crop_mm: 10.0,
             password: String::new(),
-            out_dir: None,
             running: None,
             next_id: 1,
             result: None,
@@ -274,8 +272,6 @@ enum Act {
     Again,
     Open(PathBuf),
     Reveal(PathBuf),
-    Folder,
-    SameFolder,
     ToLibrary(Vec<PathBuf>),
 }
 
@@ -368,7 +364,7 @@ impl Folio {
     /// The new file's path for `tool` on `input`.
     fn lab_out(&self, tool: Tool, input: &str, ext: &str) -> PathBuf {
         let src = std::path::Path::new(input);
-        let dir = self.lab.out_dir.clone().or_else(|| src.parent().map(|p| p.to_path_buf())).unwrap_or_else(platform::storage_root);
+        let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(platform::storage_root);
         let stem = crate::lab::stem(input);
         let name = if ext == "pdf" && tool != Tool::FromImages && tool != Tool::Office { format!("{stem} ({}).{ext}", tool.suffix()) } else { format!("{stem}.{ext}") };
         crate::lab::unique(&dir.join(name))
@@ -376,9 +372,6 @@ impl Folio {
 
     /// The folder for a tool that makes several files.
     fn lab_dir(&self, input: &str, what: &str) -> PathBuf {
-        if let Some(d) = &self.lab.out_dir {
-            return d.clone();
-        }
         let src = std::path::Path::new(input);
         let parent = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(platform::storage_root);
         crate::lab::unique(&parent.join(format!("{} ({what})", crate::lab::stem(input))))
@@ -395,7 +388,7 @@ impl Folio {
         Ok(match tool {
             Tool::Merge => {
                 if l.files.len() < 2 {
-                    return Err(tr("Add at least two PDFs").to_string());
+                    return Err(tr("Add at least two documents").to_string());
                 }
                 Job::Merge { inputs: l.files.iter().map(|f| f.path.clone()).collect(), out: self.lab_out(tool, &input, "pdf") }
             }
@@ -490,7 +483,23 @@ impl Folio {
         if self.lab.tool == Some(Tool::Office) {
             let Some(Some(soffice)) = self.lab.office.clone() else { return };
             let files: Vec<String> = self.lab.files.iter().map(|f| f.path.clone()).collect();
-            let dir = self.lab.out_dir.clone();
+            // Where the new PDFs go (next to the documents where there's no
+            // dialog to ask with).
+            let mut dir: Option<PathBuf> = None;
+            if !platform::builtin_picker() {
+                #[cfg(not(target_os = "android"))]
+                {
+                    let start = files.first().and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_path_buf()));
+                    let mut d = rfd::FileDialog::new().set_title(tr("Where should the new files go?"));
+                    if let Some(s) = start {
+                        d = d.set_directory(s);
+                    }
+                    match d.pick_folder() {
+                        Some(f) => dir = Some(f),
+                        None => return,
+                    }
+                }
+            }
             let slot = Arc::new(Mutex::new(None));
             self.lab.office_job = Some(slot.clone());
             self.lab.running = Some((0, 0.0));
@@ -516,7 +525,10 @@ impl Folio {
             return;
         }
         match self.lab_job() {
-            Ok(job) => {
+            Ok(mut job) => {
+                if !platform::builtin_picker() && !ask_where(&mut job) {
+                    return;
+                }
                 let id = self.lab.next_id;
                 self.lab.next_id += 1;
                 self.lab.running = Some((id, 0.0));
@@ -642,13 +654,6 @@ impl Folio {
                 }
                 Act::Open(p) => self.open_path(ctx, p),
                 Act::Reveal(p) => platform::show_in_folder(&p),
-                Act::Folder => {
-                    #[cfg(not(target_os = "android"))]
-                    if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                        self.lab.out_dir = Some(d);
-                    }
-                }
-                Act::SameFolder => self.lab.out_dir = None,
                 Act::ToLibrary(files) => {
                     let n = files.len();
                     self.add_pdfs(ctx, files);
@@ -665,31 +670,21 @@ impl Folio {
             }
             ui.add_space(10.0);
         }
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(10), pal.accent.gamma_multiply(0.16));
-            icon::draw(ui.painter(), Icon::Lab, r.shrink(9.0), pal.accent);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(egui::RichText::new(tr("PDF Lab")).color(pal.txt).size(22.0).strong());
-                ui.label(egui::RichText::new(tr("Everything runs on this device. Your files stay here.")).color(pal.txt_dim).size(13.0));
-            });
-        });
+        ui.label(egui::RichText::new(tr("PDF Lab")).color(pal.txt).size(20.0).strong());
         let cols = if w > 720.0 { 4 } else if w > 520.0 { 3 } else if w > 420.0 { 2 } else { 1 };
-        let gap = 12.0;
+        let gap = 8.0;
         let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let has_office = !cfg!(target_os = "android");
         for (title, tools) in groups() {
-            ui.add_space(22.0);
+            ui.add_space(20.0);
             ui.label(egui::RichText::new(title.to_uppercase()).color(pal.txt_dim).size(11.5).strong());
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             let tools: Vec<Tool> = tools.iter().copied().filter(|t| *t != Tool::Office || has_office).collect();
             for row in tools.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for &t in row {
-                        if tool_card(ui, pal, t, Vec2::new(cw, if cols == 1 { 66.0 } else { 76.0 })).clicked() {
+                        if tool_card(ui, pal, t, Vec2::new(cw, if cols == 1 { 56.0 } else { 62.0 })).clicked() {
                             acts.push(Act::Tool(t));
                         }
                     }
@@ -705,18 +700,11 @@ impl Folio {
             acts.push(Act::Home);
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(10), pal.accent.gamma_multiply(0.16));
-            icon::draw(ui.painter(), t.icon(), r.shrink(9.0), pal.accent);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(egui::RichText::new(t.name()).color(pal.txt).size(20.0).strong());
-                ui.label(egui::RichText::new(t.blurb()).color(pal.txt_dim).size(13.0));
-            });
-        });
-        ui.add_space(18.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(egui::RichText::new(t.name()).color(pal.txt).size(20.0).strong());
+        ui.label(egui::RichText::new(t.blurb()).color(pal.txt_dim).size(13.0));
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.add_space(14.0);
 
         if t == Tool::Office && self.lab.office == Some(None) {
             panel(ui, pal, w, |ui| {
@@ -750,14 +738,14 @@ impl Folio {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
             let p = ui.painter();
             let hot = hovering || resp.hovered();
-            p.rect_filled(r, CornerRadius::same(12), if hot { pal.card_hov } else { pal.card });
-            super::topics::dashed_rect(p, r.shrink(1.0), Stroke::new(1.2_f32, if hot { pal.accent } else { pal.border }));
-            icon::draw(p, Icon::Import, Rect::from_center_size(r.center() - Vec2::new(0.0, 30.0), Vec2::splat(26.0)), if hot { pal.accent } else { pal.txt_dim });
+            p.rect_filled(r, CornerRadius::same(8), if hot { pal.card_hov } else { pal.card });
+            super::topics::dashed_rect(p, r.shrink(1.0), Stroke::new(1.0_f32, if hot { pal.txt_dim } else { pal.border }));
+            icon::draw(p, Icon::Import, Rect::from_center_size(r.center() - Vec2::new(0.0, 30.0), Vec2::splat(22.0)), pal.txt_dim);
             let what = match t.takes() {
-                Takes::Pdf if self.mobile => if t.many() { tr("Choose PDFs") } else { tr("Choose a PDF") },
+                Takes::Pdf if self.mobile => if t.many() { tr("Choose documents") } else { tr("Choose a document") },
                 Takes::Pictures if self.mobile => tr("Choose pictures"),
-                Takes::Pdf if t.many() => tr("Drop PDFs here"),
-                Takes::Pdf => tr("Drop a PDF here"),
+                Takes::Pdf if t.many() => tr("Drop documents here"),
+                Takes::Pdf => tr("Drop a document here"),
                 Takes::Pictures => tr("Drop pictures here"),
                 Takes::Office => tr("Drop office documents here"),
             };
@@ -832,7 +820,7 @@ impl Folio {
         ui.horizontal(|ui| {
             if t.many() || !self.lab.files.is_empty() {
                 let label = if t.many() { tr("Add files") } else { tr("Choose another") };
-                if super::settings::button(ui, pal, Icon::Plus, label, 32.0).clicked() {
+                if btn(ui, pal, label).clicked() {
                     acts.push(Act::Pick);
                 }
                 ui.add_space(6.0);
@@ -840,7 +828,7 @@ impl Folio {
             if t.takes() == Takes::Pdf {
                 let lib: Vec<(String, String)> = self.data.pdfs.iter().filter(|p| p.path.to_ascii_lowercase().ends_with(".pdf") && std::path::Path::new(&p.path).is_file()).map(|p| (p.name.clone(), p.path.clone())).collect();
                 if !lib.is_empty() {
-                    let resp = super::settings::button(ui, pal, Icon::Library, tr("From the library"), 32.0);
+                    let resp = btn(ui, pal, tr("From the library"));
                     let id = ui.id().with("lab-from-library");
                     if resp.clicked() {
                         ui.memory_mut(|m| m.toggle_popup(id));
@@ -880,7 +868,7 @@ impl Folio {
         ui.horizontal(|ui| {
             let which = if some { trf!("{n} picked", n = self.lab.picked.len()) } else { if self.mobile { trf!("{n} pages · tap to pick", n = self.lab.order.len()) } else { trf!("{n} pages · click to pick", n = self.lab.order.len()) } };
             ui.label(egui::RichText::new(which).color(pal.txt_dim).size(13.0));
-            if some && ui.add(egui::Label::new(egui::RichText::new(tr("Unpick all")).color(pal.accent).size(13.0)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if some && ui.add(egui::Label::new(egui::RichText::new(tr("Unpick all")).color(pal.txt).size(13.0).underline()).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.lab.picked.clear();
             }
         });
@@ -889,20 +877,20 @@ impl Folio {
         // pick. The row wraps on a narrow screen.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            if super::settings::button(ui, pal, Icon::RotateLeft, tr("Left"), 30.0).clicked() {
+            if btn(ui, pal, tr("Left")).clicked() {
                 rot = Some(3);
             }
-            if super::settings::button(ui, pal, Icon::RotateRight, tr("Right"), 30.0).clicked() {
+            if btn(ui, pal, tr("Right")).clicked() {
                 rot = Some(1);
             }
             if some {
-                if super::settings::button(ui, pal, Icon::Back, tr("Move back"), 30.0).clicked() {
+                if btn(ui, pal, tr("Move back")).clicked() {
                     shift = Some(-1);
                 }
-                if super::settings::button(ui, pal, Icon::ChevronRight, tr("Move ahead"), 30.0).clicked() {
+                if btn(ui, pal, tr("Move ahead")).clicked() {
                     shift = Some(1);
                 }
-                if super::settings::button(ui, pal, Icon::Trash, tr("Remove"), 30.0).clicked() {
+                if btn(ui, pal, tr("Remove")).clicked() {
                     drop_picked = true;
                 }
             }
@@ -970,8 +958,8 @@ impl Folio {
                     let picked = self.lab.picked.contains(&i);
                     let p = ui.painter();
                     let hover = resp.hovered();
-                    p.rect_filled(r.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(8), Color32::from_black_alpha(40));
                     p.rect_filled(r, CornerRadius::same(8), if hover { pal.card_hov } else { pal.card });
+                    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
                     let area = Rect::from_min_max(r.min + Vec2::new(8.0, 8.0), r.max - Vec2::new(8.0, 26.0));
                     if let Some(tex) = self.lab.thumbs.get(&page) {
                         let [tw, th] = tex.size();
@@ -1019,7 +1007,7 @@ impl Folio {
     }
 
     fn lab_options(&mut self, ui: &mut egui::Ui, pal: &Pal, t: Tool) {
-        use super::settings::{choice, toggle};
+        use super::settings::choice;
         let l = &mut self.lab;
         let pages_box = |ui: &mut egui::Ui, text: &mut String, label: &str, hint: &str| {
             ui.label(egui::RichText::new(label).color(pal.txt).size(15.0));
@@ -1088,9 +1076,10 @@ impl Folio {
                 ui.add_space(4.0);
                 field(ui, pal, &mut l.mark, tr("CONFIDENTIAL"), false);
                 ui.add_space(10.0);
-                if toggle(ui, pal, tr("Across the diagonal"), None, l.diagonal) {
+                if check(ui, pal, tr("Across the diagonal"), l.diagonal) {
                     l.diagonal = !l.diagonal;
                 }
+                ui.add_space(8.0);
                 const STRENGTH: [f32; 3] = [0.15, 0.3, 0.5];
                 let now = STRENGTH.iter().position(|o| (o - l.opacity).abs() < 0.01);
                 if let Some(i) = choice(ui, pal, tr("Strength"), None, &[tr("Faint"), tr("Medium"), tr("Strong")], now) {
@@ -1119,48 +1108,52 @@ impl Folio {
 
     /// Where the new files go, the button, and what came of it.
     fn lab_go(&mut self, ui: &mut egui::Ui, pal: &Pal, t: Tool, w: f32, acts: &mut Vec<Act>) {
-        // Where.
-        ui.horizontal(|ui| {
-            let place = match &self.lab.out_dir {
-                Some(d) => trf!("Saved in {dir}", dir = d.display()),
-                None => tr("Saved next to the original").to_string(),
-            };
-            let shown = fit_text(ui.painter(), &place, &egui::FontId::proportional(13.0), (w - 180.0).max(80.0));
-            ui.label(egui::RichText::new(shown).color(pal.txt_dim).size(13.0));
-            if !cfg!(target_os = "android") {
-                if ui.add(egui::Label::new(egui::RichText::new(tr("Change…")).color(pal.accent).size(13.0)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    acts.push(Act::Folder);
-                }
-                if self.lab.out_dir.is_some() && ui.add(egui::Label::new(egui::RichText::new(tr("Next to the original")).color(pal.txt_dim).size(13.0)).sense(Sense::click())).clicked() {
-                    acts.push(Act::SameFolder);
-                }
-            }
-        });
-        ui.add_space(10.0);
-        // The button, with the progress inside it while it runs.
         let running = self.lab.running;
         let label = match running {
-            Some(_) => tr("Working…").to_string(),
-            None => match t {
-                Tool::Merge => trf!("Merge {n} PDFs", n = self.lab.files.len()),
-                Tool::FromImages => trf!("Make a PDF of {n} pictures", n = self.lab.files.len()),
-                Tool::Office => trf!("Convert {n} documents", n = self.lab.files.len()),
-                _ => t.name().to_string(),
-            },
+            Some((_, done)) => format!("{} {}%", tr("Working…"), (done * 100.0).round() as i32),
+            None => {
+                let name = match t {
+                    Tool::Merge => trf!("Merge {n} documents", n = self.lab.files.len()),
+                    Tool::FromImages => trf!("Make a PDF of {n} pictures", n = self.lab.files.len()),
+                    Tool::Office => trf!("Convert {n} documents", n = self.lab.files.len()),
+                    _ => t.name().to_string(),
+                };
+                // "…": a dialog asks where before anything is written.
+                if platform::builtin_picker() { name } else { name + "…" }
+            }
         };
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), if running.is_some() { Sense::hover() } else { Sense::click() });
-        let p = ui.painter();
-        let hover = resp.hovered() && running.is_none();
-        p.rect_filled(r.translate(Vec2::new(0.0, 2.0)), CornerRadius::same(10), Color32::from_black_alpha(50));
-        p.rect_filled(r, CornerRadius::same(10), if running.is_some() { pal.card } else if hover { super::tabs::lerp_color(pal.accent, Color32::WHITE, 0.08) } else { pal.accent });
+        let font = egui::FontId::proportional(14.0);
+        let bw = (ui.painter().layout_no_wrap(label.clone(), font.clone(), pal.txt).size().x + 32.0).max(120.0).min(w);
+        let mobile = self.mobile;
+        // A thin line fills as the work goes on.
+        let (line, _) = ui.allocate_exact_size(Vec2::new(w, 2.0), Sense::hover());
         if let Some((_, done)) = running {
-            let f = Rect::from_min_size(r.min, Vec2::new(r.width() * done.clamp(0.02, 1.0), r.height()));
-            p.rect_filled(f, CornerRadius::same(10), pal.accent.gamma_multiply(0.35));
+            ui.painter().rect_filled(line, CornerRadius::ZERO, pal.border);
+            ui.painter().rect_filled(Rect::from_min_size(line.min, Vec2::new(w * done.clamp(0.0, 1.0), 2.0)), CornerRadius::ZERO, pal.accent);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
-        p.text(r.center(), egui::Align2::CENTER_CENTER, &label, egui::FontId::proportional(15.5), if running.is_some() { pal.txt } else { pal.on_accent });
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            acts.push(Act::Run);
+        ui.add_space(8.0);
+        let button = |ui: &mut egui::Ui, width: f32, h: f32| -> Option<Act> {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(width, h), if running.is_some() { Sense::hover() } else { Sense::click() });
+            let p = ui.painter();
+            if running.is_some() {
+                p.rect_stroke(r, CornerRadius::same(7), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+            } else {
+                p.rect_filled(r, CornerRadius::same(7), if resp.hovered() { super::tabs::lerp_color(pal.accent, pal.txt, 0.12) } else { pal.accent });
+            }
+            let shown = fit_text(p, &label, &font, width - 16.0);
+            p.text(r.center(), egui::Align2::CENTER_CENTER, shown, font.clone(), if running.is_some() { pal.txt_dim } else { pal.on_accent });
+            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked().then_some(Act::Run)
+        };
+        if mobile {
+            // A phone: the button across the screen, where the thumb is.
+            // There is no dialog on a phone: say where the files go.
+            ui.label(egui::RichText::new(tr("Saved next to the original")).color(pal.txt_dim).size(13.0));
+            ui.add_space(8.0);
+            acts.extend(button(ui, w, 48.0));
+        } else {
+            let got = ui.allocate_ui_with_layout(Vec2::new(w, 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| button(ui, bw, 36.0));
+            acts.extend(got.inner);
         }
         // The result.
         if let Some(res) = &self.lab.result {
@@ -1171,10 +1164,10 @@ impl Folio {
                     let note = done.note.clone();
                     panel(ui, pal, w, |ui| {
                         ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                            icon::draw(ui.painter(), Icon::Success, ir, Color32::from_rgb(0x6c, 0xc0, 0x7a));
+                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                            icon::draw(ui.painter(), Icon::Success, ir, pal.txt_dim);
                             let head = if files.len() == 1 { tr("Done").to_string() } else { trf!("Done: {n} files", n = files.len()) };
-                            ui.label(egui::RichText::new(head).color(pal.txt).size(15.0).strong());
+                            ui.label(egui::RichText::new(head).color(pal.txt).size(14.5));
                             if let Some(n) = &note {
                                 ui.label(egui::RichText::new(n).color(pal.txt_dim).size(13.0));
                             }
@@ -1191,20 +1184,20 @@ impl Folio {
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let pdfs: Vec<PathBuf> = files.iter().filter(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))).cloned().collect();
-                            if pdfs.len() == 1 && super::settings::button(ui, pal, Icon::Book, tr("Open"), 32.0).clicked() {
+                            if pdfs.len() == 1 && btn(ui, pal, tr("Open")).clicked() {
                                 acts.push(Act::Open(pdfs[0].clone()));
                             }
                             if !cfg!(target_os = "android") {
                                 if let Some(f) = files.first() {
-                                    if super::settings::button(ui, pal, Icon::Folder, tr("Show in folder"), 32.0).clicked() {
+                                    if btn(ui, pal, tr("Show in folder")).clicked() {
                                         acts.push(Act::Reveal(f.clone()));
                                     }
                                 }
                             }
-                            if !pdfs.is_empty() && super::settings::button(ui, pal, Icon::Library, tr("Add to the library"), 32.0).clicked() {
+                            if !pdfs.is_empty() && btn(ui, pal, tr("Add to the library")).clicked() {
                                 acts.push(Act::ToLibrary(pdfs.clone()));
                             }
-                            if super::settings::button(ui, pal, Icon::Undo, tr("Start over"), 32.0).clicked() {
+                            if btn(ui, pal, tr("Start over")).clicked() {
                                 acts.push(Act::Again);
                             }
                         });
@@ -1237,6 +1230,38 @@ fn field(ui: &mut egui::Ui, pal: &Pal, text: &mut String, hint: &str, password: 
         });
 }
 
+/// A secondary button: its words in a hairline outline, nothing more.
+fn btn(ui: &mut egui::Ui, pal: &Pal, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(13.5);
+    let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.txt).size().x + 24.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, CornerRadius::same(6), pal.card_hov);
+    }
+    p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    p.text(r.center(), egui::Align2::CENTER_CENTER, label, font, pal.txt);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A box to tick, with its label beside it. Returns true when clicked.
+fn check(ui: &mut egui::Ui, pal: &Pal, label: &str, on: bool) -> bool {
+    let font = egui::FontId::proportional(14.0);
+    let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), pal.txt).size().x + 28.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    let p = ui.painter();
+    let b = Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(16.0));
+    if on {
+        p.rect_filled(b, CornerRadius::same(3), pal.accent);
+        p.line_segment([b.left_center() + Vec2::new(3.5, 0.5), b.center() + Vec2::new(-1.0, 4.0)], Stroke::new(1.8_f32, pal.on_accent));
+        p.line_segment([b.center() + Vec2::new(-1.0, 4.0), b.right_top() + Vec2::new(-3.5, 4.0)], Stroke::new(1.8_f32, pal.on_accent));
+    } else {
+        p.rect_stroke(b, CornerRadius::same(3), Stroke::new(1.2_f32, if resp.hovered() { pal.txt_dim } else { pal.border }), egui::StrokeKind::Inside);
+    }
+    p.text(Pos2::new(r.left() + 26.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, pal.txt);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 /// "‹ Back to …", as a line of text with room to tap.
 fn back_link(ui: &mut egui::Ui, pal: &Pal, label: &str) -> bool {
     let font = egui::FontId::proportional(13.5);
@@ -1248,46 +1273,100 @@ fn back_link(ui: &mut egui::Ui, pal: &Pal, label: &str) -> bool {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
+/// Ask where the job's new file (or folder of files) goes, starting from
+/// the name and place it would have had. False when the person cancels.
+#[cfg(not(target_os = "android"))]
+fn ask_where(job: &mut Job) -> bool {
+    match job {
+        Job::Merge { out, .. }
+        | Job::Pages { out, .. }
+        | Job::FromImages { out, .. }
+        | Job::Numbers { out, .. }
+        | Job::Watermark { out, .. }
+        | Job::Compress { out, .. }
+        | Job::Crop { out, .. }
+        | Job::Unlock { out, .. }
+        | Job::Repair { out, .. }
+        | Job::Text { out, .. } => {
+            let ext = out.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+            let kind = if ext == "txt" { tr("Text") } else { "PDF" };
+            let mut d = rfd::FileDialog::new().set_title(tr("Save as")).add_filter(kind, &[ext.as_str()]);
+            if let Some(name) = out.file_name() {
+                d = d.set_file_name(name.to_string_lossy());
+            }
+            if let Some(dir) = out.parent() {
+                d = d.set_directory(dir);
+            }
+            match d.save_file() {
+                Some(mut p) => {
+                    if p.extension().is_none() {
+                        p.set_extension(&ext);
+                    }
+                    *out = p;
+                    true
+                }
+                None => false,
+            }
+        }
+        // Several files: they go in a folder of their own, inside the
+        // folder chosen.
+        Job::Split { dir, .. } | Job::ToImages { dir, .. } => {
+            let name = dir.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+            let mut d = rfd::FileDialog::new().set_title(tr("Where should the new files go?"));
+            if let Some(parent) = dir.parent() {
+                d = d.set_directory(parent);
+            }
+            match d.pick_folder() {
+                Some(f) => {
+                    *dir = crate::lab::unique(&f.join(name));
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn ask_where(_: &mut Job) -> bool {
+    true
+}
+
 fn has_options(t: Tool) -> bool {
     !matches!(t, Tool::Merge | Tool::Organize | Tool::Office | Tool::Text | Tool::Repair)
 }
 
 /// A raised panel the width of the page.
 fn panel(ui: &mut egui::Ui, pal: &Pal, w: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0, color: Color32::from_black_alpha(36) };
     egui::Frame::new()
         .fill(pal.card)
         .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(shadow)
-        .inner_margin(egui::Margin::same(16))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(14))
         .show(ui, |ui| {
-            ui.set_width(w - 34.0);
+            ui.set_width(w - 30.0);
             add(ui);
         });
 }
 
-/// A tool on the Lab's first page: icon, name and what it does, raised a
-/// little and lifting under the pointer.
+/// A tool on the Lab's first page: its icon, name and what it does, on a
+/// flat tile with a hairline edge.
 fn tool_card(ui: &mut egui::Ui, pal: &Pal, t: Tool, size: Vec2) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-    let lift = ui.ctx().animate_bool_with_time(ui.id().with(("lab-card", t as u8)), resp.hovered(), motion(0.12));
-    let r2 = r.translate(Vec2::new(0.0, -2.0 * lift));
     let p = ui.painter();
-    p.rect_filled(r.translate(Vec2::new(0.0, 2.0 + lift)), CornerRadius::same(12), Color32::from_black_alpha((34.0 + 26.0 * lift) as u8));
-    p.rect_filled(r2, CornerRadius::same(12), super::tabs::lerp_color(pal.card, pal.card_hov, lift));
-    p.rect_stroke(r2, CornerRadius::same(12), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    let ib = Rect::from_min_size(r2.min + Vec2::new(14.0, (size.y - 36.0) / 2.0), Vec2::splat(36.0));
-    p.rect_filled(ib, CornerRadius::same(9), pal.accent.gamma_multiply(0.14 + 0.08 * lift));
-    icon::draw(p, t.icon(), ib.shrink(8.0), pal.accent);
-    let tx = ib.right() + 12.0;
-    let max = (r2.right() - tx - 10.0).max(20.0);
-    let name_font = egui::FontId::proportional(14.5);
+    let hot = resp.hovered();
+    p.rect_filled(r, CornerRadius::same(8), if hot { pal.card_hov } else { pal.card });
+    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    let ic = Rect::from_center_size(Pos2::new(r.left() + 24.0, r.center().y), Vec2::splat(18.0));
+    icon::draw(p, t.icon(), ic, if hot { pal.txt } else { pal.txt_dim });
+    let tx = r.left() + 46.0;
+    let max = (r.right() - tx - 10.0).max(20.0);
+    let name_font = egui::FontId::proportional(14.0);
     let blurb_font = egui::FontId::proportional(12.0);
     let name = fit_text(p, t.name(), &name_font, max);
     let blurb = fit_text(p, t.blurb(), &blurb_font, max);
-    p.text(Pos2::new(tx, r2.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, name_font, pal.txt);
-    p.text(Pos2::new(tx, r2.center().y + 10.0), egui::Align2::LEFT_CENTER, &blurb, blurb_font, pal.txt_dim);
+    p.text(Pos2::new(tx, r.center().y - 8.0), egui::Align2::LEFT_CENTER, &name, name_font, pal.txt);
+    p.text(Pos2::new(tx, r.center().y + 9.0), egui::Align2::LEFT_CENTER, &blurb, blurb_font, pal.txt_dim);
     let resp = if blurb != t.blurb() || name != t.name() { resp.on_hover_text(format!("{} — {}", t.name(), t.blurb())) } else { resp };
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

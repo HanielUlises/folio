@@ -254,7 +254,7 @@ pub fn run(engine: &Engine, job: &Job, progress: &mut dyn FnMut(f32)) -> Result<
             let after = bytes.len() as u64;
             if after >= before && before > 0 {
                 // Nothing to gain: the copy would only be bigger.
-                return Err(tr("This PDF is already as small as Folio can make it.").to_string());
+                return Err(tr("This document is already as small as Folio can make it.").to_string());
             }
             write_bytes(&bytes, out)?;
             Ok(Done { files: vec![out.clone()], note: Some(format!("{} → {}", size_text(before), size_text(after))) })
