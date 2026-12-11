@@ -240,6 +240,11 @@ pub struct PdfHighlight {
     /// A text box's typeface, alignment and wrapping.
     #[serde(flatten)]
     pub style: TextStyle,
+    /// In an EPUB, the first and last word it covers (a note or a text box:
+    /// the word it sits by). Pages change when the book flows anew; the
+    /// words don't, so the mark is drawn on whichever page they land.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<[u32; 2]>,
 }
 
 /// Where the reader left a document, restored the next time it is opened.
@@ -253,6 +258,10 @@ pub struct ReadPos {
     /// When it was last read, in ms since the Unix epoch.
     #[serde(default)]
     pub opened: u64,
+    /// An EPUB's place in its text (the number of the first word on the
+    /// page), which outlives page numbers when the book flows anew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<u32>,
 }
 
 impl ReadPos {
@@ -313,6 +322,9 @@ pub struct AppData {
     /// Performance mode: no interface animations (fades, transitions).
     #[serde(default)]
     pub perf_mode: bool,
+    /// EPUB type size (1 is normal; 0 means not set).
+    #[serde(default)]
+    pub epub_size: f32,
     /// "Continue reading" folded away in the library.
     #[serde(default)]
     pub hide_recent: bool,

@@ -136,6 +136,8 @@ const RECENT_SHOWN: usize = 5;
 /// the zoom has been still this long, then re-render once at the final size —
 /// instead of rendering every intermediate step of a pinch or wheel zoom.
 const RERENDER_DELAY: f64 = 0.16;
+/// EPUB type sizes the Aa buttons step through (1 is normal).
+const TYPE_SIZES: &[f32] = &[0.75, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0];
 /// egui's own animation length (its default), and none in performance mode.
 const ANIM_TIME: f32 = 1.0 / 12.0;
 /// Performance mode is on: helpers without the app at hand skip animations.
@@ -256,6 +258,8 @@ struct PageSlot {
     rendered_scale: f32,
     requested_scale: f32,
     chars: Option<Vec<CharBox>>,
+    /// For an EPUB, the word each of `chars` belongs to.
+    words: Option<Vec<u32>>,
     lines: Option<Vec<LineBox>>,
     /// The page's links (they arrive with its text).
     links: Option<Vec<LinkBox>>,
@@ -270,6 +274,7 @@ impl Default for PageSlot {
             rendered_scale: -1.0,
             requested_scale: -1.0,
             chars: None,
+            words: None,
             lines: None,
             links: None,
             chars_requested: false,
@@ -579,6 +584,14 @@ struct Reader {
     zoom_changed_at: f64,
     /// Page to return to once page sizes are known (restored position).
     restore_page: Option<u32>,
+    /// An EPUB: Folio lays it out itself, flowing to fill the view, and
+    /// its zoom buttons change the type size instead.
+    flow: bool,
+    /// Where each page starts in the text (EPUB; see `epub::Book::page_anchors`).
+    anchors: Vec<u32>,
+    /// The place in the text to come back to once the book has been laid
+    /// out again (the type size or the view changed), or was opened.
+    flow_anchor: Option<u32>,
     viewport: Vec2,
     saving: bool,
     /// Counts highlight edits; `saved_seq` is the count a save in flight
@@ -655,6 +668,10 @@ pub struct Folio {
     reader: Option<Reader>,
     /// Open documents, the one on screen included (see `tabs.rs`).
     tabs: Vec<tabs::Tab>,
+    /// The page geometry EPUBs are being laid out for (as last sent to the
+    /// engine), and a new one waiting for the window to stop changing size.
+    flow_sent: Option<crate::epub::Geom>,
+    flow_wait: Option<(crate::epub::Geom, f64)>,
     tabs_restored: bool,
     /// The library view last shown, and when it changed (it fades in).
     /// The shelf last shown (filter, layout, card width), to animate a change.
@@ -896,6 +913,8 @@ impl Folio {
             facts_cache: std::cell::RefCell::new((u64::MAX, HashMap::new())),
             corpus_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
             tabs: Vec::new(),
+            flow_sent: None,
+            flow_wait: None,
             tabs_restored: false,
             shelf_seen: None,
             shelf_at: -10.0,
@@ -1601,7 +1620,7 @@ impl Folio {
             if r.page_count > 0 {
                 self.data
                     .positions
-                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms() });
+                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms(), anchor: r.anchors.get(r.current_page as usize - 1).copied() });
                 self.save();
             }
         }
@@ -2007,6 +2026,7 @@ impl Folio {
         self.worker.send(Req::Close);
         self.worker.send(Req::Open(path.clone()));
         let pos = self.data.positions.get(&id).copied();
+        let path_for_kind = path.clone();
         let marks_at_open = (!self.data.unsaved.contains(&id)).then(|| self.data.highlights.get(&id).cloned().unwrap_or_default());
         self.reader = Some(Reader {
             pdf_id: id,
@@ -2046,6 +2066,9 @@ impl Folio {
             pending_zoom: None,
             zoom_changed_at: 0.0,
             restore_page: pos.map(|p| p.page).filter(|&p| p > 1),
+            flow: crate::doc::Kind::by_name(std::path::Path::new(&path_for_kind)) == Some(crate::doc::Kind::Epub),
+            anchors: Vec::new(),
+            flow_anchor: pos.and_then(|p| p.anchor),
             viewport: Vec2::new(800.0, 600.0),
             saving: false,
             edit_seq: 0,
@@ -2106,7 +2129,7 @@ impl Folio {
                         r.default_size = first_size;
                         r.pages = (0..page_count).map(|_| PageSlot::default()).collect();
                         // Mark it as just opened, for "Continue reading".
-                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0 });
+                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None });
                         pos.pages = page_count;
                         pos.opened = now_ms();
                         self.data.save();
@@ -2121,11 +2144,32 @@ impl Folio {
                     }
                 }
             }
-            Res::Sizes { path, sizes } => {
+            Res::Sizes { path, sizes, anchors } => {
                 if let Some(r) = &mut self.reader {
                     if r.path == path {
                         for (slot, size) in r.pages.iter_mut().zip(sizes) {
                             slot.size_pts = Some(size);
+                        }
+                        r.anchors = anchors;
+                        // Marks pinned to words move to the pages those
+                        // words are on now (for the Highlights list).
+                        if !r.anchors.is_empty() {
+                            if let Some(list) = self.data.highlights.get_mut(&r.pdf_id) {
+                                for h in list.iter_mut() {
+                                    if let Some([a, _]) = h.words {
+                                        h.page = page_of_word(&r.anchors, a);
+                                    }
+                                }
+                            }
+                        }
+                        // A flowing book comes back to the same words, on
+                        // whichever page they landed now.
+                        let back = r.flow_anchor.filter(|_| !r.anchors.is_empty());
+                        if let Some(a) = back {
+                            r.flow_anchor = None;
+                            r.restore_page = None;
+                            let page = page_of_word(&r.anchors, a);
+                            r.scroll_to = Some((page.min(r.page_count), 0.0));
                         }
                         // Exact sizes are needed to land on the right spot.
                         if let Some(p) = r.restore_page.take() {
@@ -2158,12 +2202,13 @@ impl Folio {
                     }
                 }
             }
-            Res::Chars { path, page, chars, links } => {
+            Res::Chars { path, page, chars, links, words } => {
                 if let Some(r) = &mut self.reader {
                     if r.path == path {
                         if let Some(slot) = r.pages.get_mut(page as usize) {
                             slot.chars = Some(chars);
                             slot.links = Some(links);
+                            slot.words = (!words.is_empty()).then_some(words);
                         }
                     }
                 }
@@ -4284,6 +4329,7 @@ impl Folio {
             want_redo |= a.redo;
             do_copy |= a.copy;
             fit_set = fit_set.or(a.fit);
+            zoom_step += a.type_step;
             tone_set = tone_set.or(a.tone);
             book_set = book_set.or(a.book);
             if a.share {
@@ -4439,7 +4485,26 @@ impl Folio {
                     ui.label(egui::RichText::new(trf!("Page {p} / {n}", p = r.current_page, n = total)).color(pal.txt_dim).size(12.0));
                     ui.separator();
 
-                    // View: zoom out / level (with presets) / in, and fit modes.
+                    // View: zoom out / level (with presets) / in, and fit
+                    // modes; a flowing book has type sizes instead.
+                    let active_bg = pal.accent.gamma_multiply(0.32);
+                    let mut opt_w = 0.0;
+                    if r.flow {
+                        if aa_button(ui, &pal, false).on_hover_text(tip("Smaller text", "Ctrl+−")).clicked() {
+                            zoom_step = -1;
+                        }
+                        if aa_button(ui, &pal, true).on_hover_text(tip("Bigger text", "Ctrl++")).clicked() {
+                            zoom_step = 1;
+                        }
+                        let a = ui.cursor().min.x;
+                        if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
+                            .on_hover_text(tr("Book layout"))
+                            .clicked()
+                        {
+                            book_set = Some(!r.book);
+                        }
+                        opt_w = ui.cursor().min.x - a;
+                    } else {
                     if icon::button(ui, Icon::ZoomOut, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom out", "Ctrl+−")).clicked() {
                         zoom_step = -1;
                     }
@@ -4468,8 +4533,6 @@ impl Folio {
                     if icon::button(ui, Icon::ZoomIn, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom in", "Ctrl++")).clicked() {
                         zoom_step = 1;
                     }
-                    let active_bg = pal.accent.gamma_multiply(0.32);
-                    let mut opt_w = 0.0;
                     if show_opt {
                         let a = ui.cursor().min.x;
                         if icon::toggle(ui, Icon::FitWidth, 26.0, pal.txt, active_bg, pal.card_hov, r.fit == Some(Fit::Width))
@@ -4492,6 +4555,7 @@ impl Folio {
                         }
                         opt_w = ui.cursor().min.x - a;
                         wd.opt = opt_w;
+                    }
                     }
                     ui.separator();
 
@@ -4614,14 +4678,25 @@ impl Folio {
                 self.toast(ctx, tr("Copied"));
             }
         }
+        // A flowing book: zoom keys and buttons change the type size.
+        if self.reader.as_ref().is_some_and(|r| r.flow) {
+            let step = zoom_step + zoom_in_key as i32 - zoom_out_key as i32;
+            if step != 0 {
+                self.step_type_size(step.signum());
+            }
+            zoom_step = 0;
+            zoom_set = None;
+            fit_set = None;
+        }
+        let flow = self.reader.as_ref().is_some_and(|r| r.flow);
         if let Some(r) = &mut self.reader {
-            if zoom_in_key {
+            if zoom_in_key && !flow {
                 zoom_step = 1;
             }
-            if zoom_out_key {
+            if zoom_out_key && !flow {
                 zoom_step = -1;
             }
-            if fit_key {
+            if fit_key && !flow {
                 fit_set = Some(Fit::Width);
             }
             if zoom_step != 0 {
@@ -5017,6 +5092,54 @@ impl Folio {
         }
     }
 
+    /// An EPUB flows to fill the view: when the view or the type size
+    /// changes, it is laid out again, once the window has stopped changing
+    /// size, and the reader comes back to the same words.
+    fn follow_flow(&mut self, ctx: &egui::Context, viewport: Rect, now: f64) {
+        let Some(r) = self.reader.as_ref().filter(|r| r.flow) else { return };
+        let v = viewport.size();
+        // Two pages side by side in the book layout, when there's room.
+        let two = self.data.book && v.x >= v.y * 1.2 && v.x >= 900.0;
+        let want = crate::epub::Geom::flowing((v.x, v.y), self.type_size(), two, self.mobile);
+        if self.flow_sent == Some(want) {
+            self.flow_wait = None;
+            return;
+        }
+        let settled = matches!(self.flow_wait, Some((g, t)) if g == want && now - t >= 0.25);
+        if !(settled || self.flow_sent.is_none() || r.page_count == 0) {
+            if self.flow_wait.map(|(g, _)| g) != Some(want) {
+                self.flow_wait = Some((want, now));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(260));
+            return;
+        }
+        // The words now at the top, or those a jump is about to show.
+        let page = r.scroll_to.map_or(r.current_page, |(p, _)| p).max(1);
+        let anchor = r.anchors.get(page as usize - 1).copied();
+        self.worker.send(Req::Flow(Some(want)));
+        self.flow_sent = Some(want);
+        self.flow_wait = None;
+        if let (Some(r), Some(a)) = (self.reader.as_mut(), anchor) {
+            r.flow_anchor = Some(a);
+        }
+    }
+
+    /// The EPUB type size (1 is normal).
+    fn type_size(&self) -> f32 {
+        if self.data.epub_size > 0.0 { self.data.epub_size } else { 1.0 }
+    }
+
+    /// Make an EPUB's type a step bigger (1) or smaller (-1).
+    fn step_type_size(&mut self, step: i32) {
+        let cur = self.type_size();
+        let i = TYPE_SIZES.iter().position(|s| (s - cur).abs() < 0.01).unwrap_or(2) as i32;
+        let j = (i + step).clamp(0, TYPE_SIZES.len() as i32 - 1) as usize;
+        if TYPE_SIZES[j] != cur {
+            self.data.epub_size = TYPE_SIZES[j];
+            self.save();
+        }
+    }
+
     /// Ctrl/⌘ + scroll (or trackpad pinch) zoom, anchored under the cursor.
     /// Returns a forced vertical scroll offset for this frame that keeps the
     /// point under the pointer visually fixed, or `None` if nothing zoomed.
@@ -5034,6 +5157,10 @@ impl Folio {
             return None;
         }
         let hover = hover?;
+        // A flowing book has no zoom: its type size changes instead.
+        if self.reader.as_ref().is_some_and(|r| r.flow) {
+            return None;
+        }
         // Not through a window in front (settings, a menu, a dialog).
         if ctx.layer_id_at(hover).is_some_and(|l| l.order != egui::Order::Background) {
             return None;
@@ -5064,6 +5191,7 @@ impl Folio {
         // Ctrl/⌘ + scroll (or trackpad pinch) zooms, anchored under the cursor —
         // must run before we snapshot `zoom`, and it may force a scroll offset.
         let mut forced_offset = self.apply_scroll_zoom(ctx, viewport, now);
+        self.follow_flow(ctx, viewport, now);
 
         let mobile = self.mobile;
         let full = self.full;
@@ -5073,6 +5201,10 @@ impl Folio {
         let resized = (reader.viewport - viewport.size()).length() > 0.5;
         reader.viewport = viewport.size();
         reader.book = self.data.book;
+        // A flowing book's pages are made the size of the view.
+        if reader.flow {
+            reader.fit = Some(Fit::Page);
+        }
         if let Some(off) = reader.set_offset.take() {
             forced_offset = Some(off.max(0.0));
         }
@@ -5143,6 +5275,9 @@ impl Folio {
         let default_size = reader.default_size;
         let page_count = reader.page_count;
         let mut highlights = self.data.highlights.get(&pdf_id).cloned().unwrap_or_default();
+        if reader.flow {
+            highlights = flow_marks(reader, highlights);
+        }
         // A note being placed shows on the page while it is written; a text
         // box shows as it's being written and styled.
         if let Some(n) = self.note_edit.as_ref().filter(|n| n.pdf_id == pdf_id) {
@@ -5949,6 +6084,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                         let y = (n.y - (TEXT_PAD + TEXT_LEAD * 0.5) * size / h_pts).clamp(0.0, 0.98);
                         OpenNote::New(PdfHighlight {
                             id: uuid::Uuid::new_v4().to_string(),
+                            words: word_near(slot, y * h_pts),
                             page: idx + 1,
                             rects: vec![HighlightRect { x, y, w: 0.0, h: 0.0 }],
                             color: color.to_string(),
@@ -5977,6 +6113,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                         let y = ((pos.y - rect.top()) / disp.y - h / 2.0).clamp(0.0, (1.0 - h).max(0.0));
                         OpenNote::New(PdfHighlight {
                             id: uuid::Uuid::new_v4().to_string(),
+                            words: word_near(slot, y * h_pts),
                             page: idx + 1,
                             rects: vec![HighlightRect { x, y, w, h }],
                             color: hl_color.to_string(),
@@ -5997,9 +6134,15 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     else if let (Some(chars), Some(lines)) = (&slot.chars, &slot.lines) {
         // Pointer position → caret index (0..=len) in page points.
         let caret = |pos: Pos2| caret_at(chars, lines, (pos.x - rect.left()) / zoom, (pos.y - rect.top()) / zoom);
-        // A selection range → a highlight in normalised page coordinates.
+        // A selection range → a highlight in normalised page coordinates
+        // (and, in an EPUB, the words it covers).
+        let char_words = slot.words.as_ref();
         let make_highlight = |page: u32, a: usize, b: usize, color: &str| PdfHighlight {
             id: uuid::Uuid::new_v4().to_string(),
+            words: char_words.and_then(|w| {
+                let (lo, hi) = (a.min(b), a.max(b).min(w.len()));
+                (lo < hi).then(|| [w[lo], w[hi - 1]])
+            }),
             page,
             rects: selection_rects(chars, lines, a, b)
                 .into_iter()
@@ -7263,6 +7406,66 @@ fn line_range(lines: &[LineBox], i: usize) -> (usize, usize) {
 /// one uniform-height row per intersected text line, spanning from the first to
 /// the last selected glyph on that line. Uniform rows avoid the ragged, glyph-
 /// hugging boxes that read as "generic" — this is the Okular/Poppler look.
+/// The page (1-based) that word `w` is on, from where each page starts.
+fn page_of_word(anchors: &[u32], w: u32) -> u32 {
+    anchors.iter().rposition(|&x| x <= w).map_or(1, |i| i as u32 + 1)
+}
+
+/// In an EPUB, the word on the line nearest `y` (page points), for a note
+/// or a text box to stay by when the book flows anew.
+fn word_near(slot: &PageSlot, y: f32) -> Option<[u32; 2]> {
+    let (chars, words) = (slot.chars.as_ref()?, slot.words.as_ref()?);
+    let i = (0..chars.len().min(words.len())).min_by(|&a, &b| {
+        let d = |c: &CharBox| (c.y + c.h / 2.0 - y).abs();
+        d(&chars[a]).total_cmp(&d(&chars[b]))
+    })?;
+    Some([words[i], words[i]])
+}
+
+/// A flowing book's marks as drawn now: a highlight covers its words on
+/// every page they reach (a page whose text hasn't arrived yet shows it
+/// once it has); a note or a text box sits by its word, at that line.
+fn flow_marks(r: &Reader, marks: Vec<PdfHighlight>) -> Vec<PdfHighlight> {
+    let mut out = Vec::with_capacity(marks.len());
+    for h in marks {
+        let Some([a, b]) = h.words.filter(|_| !r.anchors.is_empty()) else {
+            out.push(h);
+            continue;
+        };
+        let first = page_of_word(&r.anchors, a);
+        if h.kind != MarkKind::Highlight {
+            let mut m = PdfHighlight { page: first, ..h };
+            let slot = r.pages.get(first as usize - 1);
+            if let (Some(slot), Some(rect)) = (slot, m.rects.first_mut()) {
+                if let (Some(chars), Some(words), Some((_, ph))) = (&slot.chars, &slot.words, slot.size_pts) {
+                    if let Some(c) = words.iter().position(|&w| w == a).and_then(|i| chars.get(i)) {
+                        rect.y = (c.y / ph).clamp(0.0, (1.0 - rect.h).max(0.0));
+                    }
+                }
+            }
+            out.push(m);
+            continue;
+        }
+        let last = page_of_word(&r.anchors, b);
+        for page in first..=last.min(r.page_count) {
+            let Some(slot) = r.pages.get(page as usize - 1) else { continue };
+            let (Some(chars), Some(words), Some((pw, ph))) = (&slot.chars, &slot.words, slot.size_pts) else { continue };
+            let Some(lo) = words.iter().position(|&w| w >= a) else { continue };
+            let hi = words.iter().rposition(|&w| w <= b).map_or(0, |i| i + 1);
+            if lo >= hi {
+                continue;
+            }
+            let lines = slot.lines.clone().unwrap_or_else(|| build_lines(chars));
+            let rects = selection_rects(chars, &lines, lo, hi)
+                .into_iter()
+                .map(|(x0, y0, x1, y1)| HighlightRect { x: x0 / pw, y: y0 / ph, w: (x1 - x0) / pw, h: (y1 - y0) / ph })
+                .collect();
+            out.push(PdfHighlight { page, rects, ..h.clone() });
+        }
+    }
+    out
+}
+
 fn selection_rects(chars: &[CharBox], lines: &[LineBox], a: usize, b: usize) -> Vec<(f32, f32, f32, f32)> {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let hi = hi.min(chars.len());
@@ -7412,6 +7615,22 @@ fn drive_row(ui: &mut egui::Ui, pal: Pal, f: &crate::drive::DriveFile) -> RowAct
 
 /// Accent for destructive actions.
 const DANGER: Color32 = Color32::from_rgb(0xd0, 0x4f, 0x4f);
+
+/// A button showing "Aa", small or big: the EPUB type size down or up.
+fn aa_button(ui: &mut egui::Ui, pal: &Pal, big: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), pal.card_hov);
+    }
+    paint_aa(ui.painter(), rect, big, pal.txt);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// "Aa" in `rect`: small for a smaller type size, big for a bigger one.
+fn paint_aa(p: &egui::Painter, rect: Rect, big: bool, color: Color32) {
+    let size = rect.height() * if big { 0.72 } else { 0.46 };
+    p.text(rect.center() + Vec2::new(0.0, rect.height() * 0.04), egui::Align2::CENTER_CENTER, "Aa", egui::FontId::proportional(size), color);
+}
 
 /// Multiplier on wheel / trackpad scrolling (egui's default felt sluggish).
 const SCROLL_SPEED: f32 = 1.8;

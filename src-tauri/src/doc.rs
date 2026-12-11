@@ -124,6 +124,15 @@ impl AnyDoc {
         }
     }
 
+    /// For each of `char_boxes(page)`, the number of its word in the text
+    /// (an EPUB; empty for others).
+    pub fn char_words(&self, page: u32) -> Vec<u32> {
+        match self {
+            AnyDoc::Epub(b) => b.char_words(page),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn links(&self, page: u32) -> Vec<LinkBox> {
         match self {
             AnyDoc::Pdf(d) => d.links(page),
@@ -144,6 +153,23 @@ impl AnyDoc {
         match self {
             AnyDoc::Pdf(d) => d.find_in_page(page, needle),
             _ => pdf::find_in_chars(&self.char_boxes(page), needle),
+        }
+    }
+
+    /// Where each page starts in the text, for a book Folio lays out itself
+    /// (an EPUB); empty for others. See `epub::Book::page_anchors`.
+    pub fn anchors(&self) -> Vec<u32> {
+        match self {
+            AnyDoc::Epub(b) => b.page_anchors(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The page geometry an EPUB was laid out for.
+    pub fn flow(&self) -> Option<crate::epub::Geom> {
+        match self {
+            AnyDoc::Epub(b) => Some(b.geom()),
+            _ => None,
         }
     }
 
@@ -171,7 +197,7 @@ pub fn thumbnail(engine: &Engine, path: &str, target_w: u32) -> Result<PageImage
     match Kind::of(std::path::Path::new(path)) {
         Some(Kind::Epub) => match crate::epub::quick_cover(path, target_w) {
             Some(img) => Ok(img),
-            None => crate::epub::Book::open(path)?.cover(target_w).ok_or_else(|| "empty book".to_string()),
+            None => crate::epub::Book::open_with(path, crate::epub::Geom::classic())?.cover(target_w).ok_or_else(|| "empty book".to_string()),
         },
         Some(Kind::Djvu) => {
             let d = crate::djvu::DjvuDoc::open(path)?;

@@ -18,6 +18,8 @@ pub(super) struct ReaderActions {
     pub redo: bool,
     pub copy: bool,
     pub fit: Option<Fit>,
+    /// An EPUB's type a step smaller (-1) or bigger (1).
+    pub type_step: i32,
     pub tone: Option<Tone>,
     pub book: Option<bool>,
     pub share: bool,
@@ -864,6 +866,19 @@ fn sheet_tile(ui: &mut egui::Ui, pal: &Pal, ic: Icon, label: &str, w: f32, enabl
     resp
 }
 
+/// A sheet tile showing "Aa", small or big, for the EPUB type size.
+fn sheet_tile_aa(ui: &mut egui::Ui, pal: &Pal, big: bool, label: &str, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 68.0), Sense::click());
+    let p = ui.painter();
+    let bg = if resp.is_pointer_button_down_on() { pal.card_hov } else { pal.card };
+    p.rect_filled(rect.shrink(2.0), CornerRadius::same(12), bg);
+    super::paint_aa(p, Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 25.0), Vec2::splat(30.0)), big, pal.txt);
+    let font = egui::FontId::proportional(12.0);
+    let text = fit_text(p, label, &font, w - 10.0);
+    p.text(Pos2::new(rect.center().x, rect.bottom() - 15.0), egui::Align2::CENTER_CENTER, text, font, pal.txt_dim);
+    resp
+}
+
 impl Folio {
     /// Any dialog or sheet that should get Back before the screen behind it.
     pub(super) fn modal_open(&self) -> bool {
@@ -1011,7 +1026,7 @@ impl Folio {
     fn ui_mobile_reader_menu(&mut self, ctx: &egui::Context, a: &mut ReaderActions, unsaved: bool, cur_tone: Tone) {
         let pal = self.pal;
         let Some(r) = self.reader.as_ref() else { return };
-        let (can_undo, can_redo, fit, saving) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving);
+        let (can_undo, can_redo, fit, saving, flow) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving, r.flow);
         let writable = crate::doc::writable(&r.path);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
         let book = self.data.book;
@@ -1029,11 +1044,21 @@ impl Folio {
                 if sheet_tile(ui, &pal, Icon::Redo, tr("Redo"), w, can_redo, false).clicked() {
                     a.redo = true;
                 }
-                if sheet_tile(ui, &pal, Icon::FitWidth, tr("Width"), w, true, fit == Some(Fit::Width)).clicked() {
-                    a.fit = Some(Fit::Width);
-                }
-                if sheet_tile(ui, &pal, Icon::FitPage, tr("Whole page"), w, true, fit == Some(Fit::Page)).clicked() {
-                    a.fit = Some(Fit::Page);
+                if flow {
+                    // A flowing book: its type size, where a PDF has fit.
+                    if sheet_tile_aa(ui, &pal, false, tr("Smaller text"), w).clicked() {
+                        a.type_step = -1;
+                    }
+                    if sheet_tile_aa(ui, &pal, true, tr("Bigger text"), w).clicked() {
+                        a.type_step = 1;
+                    }
+                } else {
+                    if sheet_tile(ui, &pal, Icon::FitWidth, tr("Width"), w, true, fit == Some(Fit::Width)).clicked() {
+                        a.fit = Some(Fit::Width);
+                    }
+                    if sheet_tile(ui, &pal, Icon::FitPage, tr("Whole page"), w, true, fit == Some(Fit::Page)).clicked() {
+                        a.fit = Some(Fit::Page);
+                    }
                 }
             });
             ui.add_space(8.0);

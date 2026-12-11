@@ -28,48 +28,103 @@ use std::sync::{Arc, OnceLock};
 /// The page and its text column. Laid out once per run: a computer gets a
 /// 6 × 9 inch trade-book page; a phone a narrower, taller one with slightly
 /// larger type, so a page fills the screen's width at a comfortable size.
-struct Geom {
-    page_w: f32,
-    page_h: f32,
-    margin_x: f32,
-    margin_top: f32,
-    margin_bottom: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geom {
+    pub page_w: f32,
+    pub page_h: f32,
+    pub margin_x: f32,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
     /// Body text size.
-    base: f32,
+    pub base: f32,
 }
 
-static GEOM: std::sync::LazyLock<Geom> = std::sync::LazyLock::new(|| {
-    if crate::platform::is_phone() && !cfg!(test) {
-        Geom { page_w: 340.0, page_h: 600.0, margin_x: 22.0, margin_top: 34.0, margin_bottom: 44.0, base: 12.0 }
-    } else {
-        Geom { page_w: 432.0, page_h: 648.0, margin_x: 46.0, margin_top: 50.0, margin_bottom: 58.0, base: 11.5 }
+impl Geom {
+    /// The fixed page Folio used before books flowed to the screen: still
+    /// what covers and quick previews are made from.
+    pub fn classic() -> Self {
+        if crate::platform::is_phone() && !cfg!(test) {
+            Geom { page_w: 340.0, page_h: 600.0, margin_x: 22.0, margin_top: 34.0, margin_bottom: 44.0, base: 12.0 }
+        } else {
+            Geom { page_w: 432.0, page_h: 648.0, margin_x: 46.0, margin_top: 50.0, margin_bottom: 58.0, base: 11.5 }
+        }
     }
-});
+
+    /// Pages the size of the reader's view (`view`, points), so text flows
+    /// to fill the screen like an e-reader. `size` scales the type (1 is
+    /// normal); `two` lays out for two pages side by side. Lines are kept to
+    /// a readable length: on a wide screen the page is narrower than the
+    /// view.
+    pub fn flowing(view: (f32, f32), size: f32, two: bool, phone: bool) -> Self {
+        let base = (if phone { 15.0 } else { 17.0 }) * size.clamp(0.5, 3.0);
+        let (vw, vh) = (view.0.max(200.0), view.1.max(200.0));
+        let room = if two { (vw - BOOK_SIDES - BOOK_GAP_PT) / 2.0 } else { vw - BOOK_SIDES };
+        let margin_x = (base * 1.5).max(room * 0.06).min(room * 0.2);
+        let measure = base * 34.0;
+        let page_w = room.min(measure + 2.0 * margin_x).max(base * 8.0).round();
+        let page_h = (vh - 2.0 * BOOK_TOP_PAD).max(base * 10.0).round();
+        Geom { page_w, page_h, margin_x, margin_top: (base * 2.2).round(), margin_bottom: (base * 3.0).round(), base }
+    }
+}
+
+/// The reader's own margins around a page (see `fit_size` and `TOP_PAD` in
+/// app.rs), so a flowing page fills the view at zoom 1.
+const BOOK_SIDES: f32 = 40.0;
+const BOOK_TOP_PAD: f32 = 12.0;
+const BOOK_GAP_PT: f32 = 2.0;
+
+thread_local! {
+    /// The geometry of the book being laid out or drawn on this thread.
+    static GEOM_NOW: std::cell::Cell<Option<Geom>> = const { std::cell::Cell::new(None) };
+}
+
+fn geom() -> Geom {
+    GEOM_NOW.with(|g| g.get()).unwrap_or_else(Geom::classic)
+}
+
+/// The page geometry books opened on this thread are laid out for (None:
+/// the classic fixed page). The reader's engine thread follows the reader's
+/// view with it.
+pub fn set_flow(g: Option<Geom>) {
+    GEOM_NOW.with(|c| c.set(g));
+}
+
+/// Run `f` with `g` as this thread's geometry, then put the old one back.
+fn with_geom<R>(g: Geom, f: impl FnOnce() -> R) -> R {
+    let old = GEOM_NOW.with(|c| c.replace(Some(g)));
+    let out = f();
+    GEOM_NOW.with(|c| c.set(old));
+    out
+}
 
 fn page_w() -> f32 {
-    GEOM.page_w
+    geom().page_w
 }
 fn page_h() -> f32 {
-    GEOM.page_h
+    geom().page_h
 }
 fn margin_x() -> f32 {
-    GEOM.margin_x
+    geom().margin_x
 }
 fn margin_top() -> f32 {
-    GEOM.margin_top
+    geom().margin_top
 }
 fn margin_bottom() -> f32 {
-    GEOM.margin_bottom
+    geom().margin_bottom
 }
 fn content_w() -> f32 {
-    GEOM.page_w - 2.0 * GEOM.margin_x
+    let g = geom();
+    g.page_w - 2.0 * g.margin_x
 }
 fn content_h() -> f32 {
-    GEOM.page_h - GEOM.margin_top - GEOM.margin_bottom
+    let g = geom();
+    g.page_h - g.margin_top - g.margin_bottom
 }
 fn base_size() -> f32 {
-    GEOM.base
+    geom().base
 }
+/// A glyph that is no word's (see `Gl::pos`).
+const NO_WORD: u32 = u32::MAX;
 /// Line spacing.
 const LEADING: f32 = 1.38;
 /// Ink for text, links and the page number.
@@ -164,6 +219,7 @@ pub struct Meta {
 /// An open book, laid out into pages.
 pub struct Book {
     zip: RefCell<zip::ZipArchive<Cursor<Vec<u8>>>>,
+    geom: Geom,
     pages: Vec<Page>,
     outline: Vec<OutlineItem>,
     links: Vec<Dest>,
@@ -175,9 +231,27 @@ pub struct Book {
 }
 
 impl Book {
+    /// Open the book laid out for this thread's page geometry (see
+    /// `set_flow`; else the classic page).
     pub fn open(path: &str) -> Result<Self, String> {
+        Self::open_with(path, geom())
+    }
+
+    /// Open the book laid out on pages of `geom`.
+    pub fn open_with(path: &str, geom: Geom) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        Self::from_bytes(bytes)
+        with_geom(geom, || Self::from_bytes(bytes))
+    }
+
+    pub fn geom(&self) -> Geom {
+        self.geom
+    }
+
+    /// Where each page starts in the text: the number of the first word on
+    /// it, counted from the start of the book. It doesn't depend on the page
+    /// size, so a place in the book survives laying it out again.
+    pub fn page_anchors(&self) -> Vec<u32> {
+        self.pages.iter().map(|p| p.pos).collect()
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
@@ -243,6 +317,7 @@ impl Book {
         }
         let mut book = Book {
             zip: RefCell::new(pkg.zip),
+            geom: geom(),
             pages,
             outline: Vec::new(),
             links: lay.links,
@@ -267,7 +342,7 @@ impl Book {
     }
 
     pub fn page_size(&self, _page: u32) -> (f32, f32) {
-        (page_w(), page_h())
+        (self.geom.page_w, self.geom.page_h)
     }
 
     /// The page and spot an address inside the book (`file#id`) leads to.
@@ -294,6 +369,28 @@ impl Book {
         out
     }
 
+    /// The number of the word each of `char_boxes(page)` belongs to. A
+    /// space or a hyphen counts with the word before it.
+    pub fn char_words(&self, page: u32) -> Vec<u32> {
+        let Some(p) = self.pages.get(page as usize) else { return Vec::new() };
+        let mut out: Vec<u32> = Vec::new();
+        for r in p.runs.iter().filter(|r| !r.decor) {
+            for g in r.glyphs.iter().filter(|g| g.ch != '\u{ad}') {
+                out.push(g.pos);
+            }
+        }
+        // Fill the gaps from the word before (or, at the top, the one after).
+        let mut last = out.iter().copied().find(|&w| w != NO_WORD).unwrap_or(p.pos);
+        for w in &mut out {
+            if *w == NO_WORD {
+                *w = last;
+            } else {
+                last = *w;
+            }
+        }
+        out
+    }
+
     pub fn links(&self, page: u32) -> Vec<LinkBox> {
         let Some(p) = self.pages.get(page as usize) else { return Vec::new() };
         p.links
@@ -313,6 +410,10 @@ impl Book {
 
     /// Render a page at `scale` pixels per point.
     pub fn render(&self, page: u32, scale: f32) -> Result<PageImage, String> {
+        with_geom(self.geom, || self.render_now(page, scale))
+    }
+
+    fn render_now(&self, page: u32, scale: f32) -> Result<PageImage, String> {
         let p = self.pages.get(page as usize).ok_or("no such page")?;
         let width = ((page_w() * scale).round() as usize).max(1);
         let height = ((page_h() * scale).round() as usize).max(1);
@@ -373,7 +474,7 @@ impl Book {
                 return Some(PageImage { width: target_w.max(1) as usize, height: h as usize, rgba });
             }
         }
-        self.render(0, target_w as f32 / page_w()).ok()
+        self.render(0, target_w as f32 / self.geom.page_w).ok()
     }
 
     /// A picture of the book, decoded (kept for a while: pages share them).
@@ -1269,6 +1370,9 @@ fn compute(parent: &Style, tag: &str, decls: &[(&str, &str)]) -> Style {
 /// A glyph of a laid-out line.
 #[derive(Clone, Copy, Debug)]
 struct Gl {
+    /// The number of the word it belongs to (`NO_WORD` for a space, a
+    /// hyphen or a list marker).
+    pos: u32,
     ch: char,
     face: u8,
     size: f32,
@@ -1279,7 +1383,7 @@ struct Gl {
 
 #[derive(Clone, Debug)]
 enum Atom {
-    Word { gl: Vec<Gl>, w: f32, color: [u8; 3], link: Option<u32>, shift: f32, size: f32, under: bool, brk: bool, shy: bool },
+    Word { gl: Vec<Gl>, w: f32, color: [u8; 3], link: Option<u32>, shift: f32, size: f32, under: bool, brk: bool, shy: bool, pos: u32 },
     Space { w: f32, size: f32, link: Option<u32> },
     Break,
     Image { img: u32, w: f32, h: f32, link: Option<u32> },
@@ -1345,6 +1449,8 @@ struct Line {
     images: Vec<(u32, f32, f32, f32, Option<u32>)>,
     keep: bool,
     anchors: Vec<String>,
+    /// The number of the first word on the line.
+    pos: Option<u32>,
 }
 
 enum Flow {
@@ -1380,6 +1486,10 @@ struct PageImg {
 
 #[derive(Default, Clone, Debug)]
 struct Page {
+    /// The number of the first word on the page (see `Book::page_anchors`).
+    pos: u32,
+    /// Whether a line of text set `pos` yet.
+    has_pos: bool,
     runs: Vec<PageRun>,
     images: Vec<PageImg>,
     rules: Vec<[f32; 4]>,
@@ -1393,6 +1503,8 @@ enum Dest {
 }
 
 struct Layout {
+    /// Words numbered so far.
+    words: u32,
     flow: Vec<Flow>,
     links: Vec<Dest>,
     images: Vec<String>,
@@ -1401,7 +1513,7 @@ struct Layout {
 
 impl Layout {
     fn new() -> Self {
-        Layout { flow: Vec::new(), links: Vec::new(), images: Vec::new(), image_ids: HashMap::new() }
+        Layout { words: 0, flow: Vec::new(), links: Vec::new(), images: Vec::new(), image_ids: HashMap::new() }
     }
 
     fn image_index(&mut self, path: &str) -> u32 {
@@ -1516,6 +1628,10 @@ impl Layout {
                         anchors.entry(a.clone()).or_insert((page_no, top));
                     }
                     let page = pages.last_mut().unwrap();
+                    if let (false, Some(p)) = (page.has_pos, line.pos) {
+                        page.pos = p;
+                        page.has_pos = true;
+                    }
                     for r in &line.runs {
                         let mut glyphs = r.glyphs.clone();
                         for g in &mut glyphs {
@@ -1555,6 +1671,15 @@ impl Layout {
         while pages.len() > 1 && pages.last().is_some_and(|p| p.runs.is_empty() && p.images.is_empty() && p.rules.is_empty()) {
             pages.pop();
         }
+        // A page with no words (a picture) starts where the next text does.
+        let mut next = self.words;
+        for p in pages.iter_mut().rev() {
+            if p.has_pos {
+                next = p.pos;
+            } else {
+                p.pos = next;
+            }
+        }
         let n = pages.len() as u32;
         for v in anchors.values_mut() {
             v.0 = v.0.min(n.saturating_sub(1));
@@ -1567,12 +1692,13 @@ impl Layout {
                 continue;
             }
             let label = (i + 1).to_string();
-            let size = 8.5;
+            // Small beside the text, at any type size.
+            let size = (base_size() * 0.72).max(8.5);
             let mut x = 0.0;
             let mut glyphs = Vec::new();
             for ch in label.chars() {
                 let w = fonts.advance(0, ch, size);
-                glyphs.push(Gl { ch, face: 0, size, x, w });
+                glyphs.push(Gl { pos: NO_WORD, ch, face: 0, size, x, w });
                 x += w;
             }
             let x0 = (page_w() - x) / 2.0;
@@ -1927,12 +2053,12 @@ impl<'a> Builder<'a> {
                 };
                 let f = fonts.pick(face, c);
                 let adv = if c == '\u{ad}' { 0.0 } else { fonts.advance(f, c, sz) };
-                gl.push(Gl { ch: c, face: f as u8, size: sz, x, w: adv });
+                gl.push(Gl { pos: NO_WORD, ch: c, face: f as u8, size: sz, x, w: adv });
                 x += adv;
             }
             let last = w.chars().last();
             let brk = matches!(last, Some('-' | '—' | '–' | '/')) && w.chars().count() > 1;
-            Atom::Word { gl, w: x, color, link, shift, size, under: st.under, brk, shy: false }
+            Atom::Word { gl, w: x, color, link, shift, size, under: st.under, brk, shy: false, pos: 0 }
         };
         let push_word = |word: &mut String, words: &mut Vec<Atom>| {
             if word.is_empty() {
@@ -1982,6 +2108,16 @@ impl<'a> Builder<'a> {
         push_word(&mut word, &mut words);
         if words.iter().any(|a| matches!(a, Atom::Word { .. })) {
             self.text_seen = true;
+        }
+        // Number the words: a place in the book that any page size keeps.
+        for a in &mut words {
+            if let Atom::Word { pos, gl, .. } = a {
+                *pos = self.lay.words;
+                for g in gl.iter_mut() {
+                    g.pos = *pos;
+                }
+                self.lay.words += 1;
+            }
         }
         let para = self.para_mut();
         para.atoms.extend(words);
@@ -2229,7 +2365,7 @@ fn break_lines(para: &Para, fonts: &Faces) -> Vec<Line> {
                 Atom::Space { w, size, link } => {
                     let sw = w + extra;
                     // A space is text too (selection, search), drawn as nothing.
-                    let g = Gl { ch: ' ', face: 0, size: *size, x, w: sw };
+                    let g = Gl { pos: NO_WORD, ch: ' ', face: 0, size: *size, x, w: sw };
                     match runs.last_mut() {
                         Some(r) if r.link == *link => r.glyphs.push(g),
                         _ => runs.push(LineRun { glyphs: vec![g], color: INK, shift: 0.0, size: *size, under: false, link: *link }),
@@ -2246,7 +2382,7 @@ fn break_lines(para: &Para, fonts: &Faces) -> Vec<Line> {
             }
         }
         if hy {
-            let g = Gl { ch: '-', face: 0, size: para.size, x, w: fonts.advance(0, '-', para.size) };
+            let g = Gl { pos: NO_WORD, ch: '-', face: 0, size: para.size, x, w: fonts.advance(0, '-', para.size) };
             if let Some(r) = runs.last_mut() {
                 r.glyphs.push(g);
             }
@@ -2255,7 +2391,7 @@ fn break_lines(para: &Para, fonts: &Faces) -> Vec<Line> {
             // (or of two paragraphs) stay apart for search and copying.
             if let Some(r) = runs.last_mut() {
                 let sz = r.size;
-                r.glyphs.push(Gl { ch: ' ', face: 0, size: sz, x, w: 0.0 });
+                r.glyphs.push(Gl { pos: NO_WORD, ch: ' ', face: 0, size: sz, x, w: 0.0 });
             }
         }
         if max_size == 0.0 {
@@ -2278,28 +2414,29 @@ fn break_lines(para: &Para, fonts: &Faces) -> Vec<Line> {
                 let mut glyphs = Vec::new();
                 for c in m.chars() {
                     let w = fonts.advance(face, c, para.size);
-                    glyphs.push(Gl { ch: c, face: face as u8, size: para.size, x: mx, w });
+                    glyphs.push(Gl { pos: NO_WORD, ch: c, face: face as u8, size: para.size, x: mx, w });
                     mx += w;
                 }
-                glyphs.push(Gl { ch: ' ', face: 0, size: para.size, x: mx, w: 0.0 });
+                glyphs.push(Gl { pos: NO_WORD, ch: ' ', face: 0, size: para.size, x: mx, w: 0.0 });
                 runs.insert(0, LineRun { glyphs, color: INK, shift: 0.0, size: para.size, under: false, link: None });
             }
         }
-        lines.push(Line { h, base, runs, images, keep: para.keep, anchors });
+        let pos = seg.iter().find_map(|a| if let Atom::Word { pos, .. } = a { Some(*pos) } else { None });
+        lines.push(Line { h, base, runs, images, keep: para.keep, anchors, pos });
     }
     lines
 }
 
 fn split_word(a: &Atom, cut: usize) -> (Atom, Atom) {
-    let Atom::Word { gl, color, link, shift, size, under, brk, shy, .. } = a else { return (a.clone(), a.clone()) };
+    let Atom::Word { gl, color, link, shift, size, under, brk, shy, pos, .. } = a else { return (a.clone(), a.clone()) };
     let first: Vec<Gl> = gl[..cut].to_vec();
     let off = gl.get(cut).map_or(0.0, |g| g.x);
     let second: Vec<Gl> = gl[cut..].iter().map(|g| Gl { x: g.x - off, ..*g }).collect();
     let w1: f32 = first.iter().map(|g| g.w).sum();
     let w2: f32 = second.iter().map(|g| g.w).sum();
     (
-        Atom::Word { gl: first, w: w1, color: *color, link: *link, shift: *shift, size: *size, under: *under, brk: false, shy: false },
-        Atom::Word { gl: second, w: w2, color: *color, link: *link, shift: *shift, size: *size, under: *under, brk: *brk, shy: *shy },
+        Atom::Word { gl: first, w: w1, color: *color, link: *link, shift: *shift, size: *size, under: *under, brk: false, shy: false, pos: *pos },
+        Atom::Word { gl: second, w: w2, color: *color, link: *link, shift: *shift, size: *size, under: *under, brk: *brk, shy: *shy, pos: *pos },
     )
 }
 
@@ -2592,6 +2729,52 @@ pub(crate) mod tests {
         assert_eq!(prof.subject, "About engines.");
         assert_eq!(prof.language, "en");
         assert!(prof.text.contains("word5"));
+    }
+
+    #[test]
+    fn flowing_pages_keep_their_place() {
+        let long: String = (0..1500).map(|i| format!("word{i} ")).collect();
+        let ch1 = xhtml(&format!("<h1>One</h1><p>{long}</p>"));
+        let bytes = book(&[("ch1.xhtml", &ch1)], &[], None);
+        let open = |g: Geom| with_geom(g, || Book::from_bytes(bytes.clone()).expect("opens"));
+        let small = open(Geom::flowing((900.0, 700.0), 1.0, false, false));
+        let big = open(Geom::flowing((900.0, 700.0), 1.6, false, false));
+        assert_eq!(small.page_size(0), (small.geom().page_w, small.geom().page_h));
+        // Bigger type, more pages.
+        assert!(big.page_count() > small.page_count(), "{} vs {}", big.page_count(), small.page_count());
+        // Every page draws at the size it says, with text inside its column.
+        let img = big.render(1, 1.0).expect("renders");
+        assert_eq!((img.width as f32, img.height as f32), (big.geom().page_w.round(), big.geom().page_h.round()));
+        // The anchors climb through the book, and the first word on each
+        // page is the word its anchor names (here, "word<n-1>": the heading
+        // is word 0).
+        for b in [&small, &big] {
+            let a = b.page_anchors();
+            assert!(a.windows(2).all(|w| w[0] <= w[1]), "{a:?}");
+            for p in 1..b.page_count() {
+                let first = page_text(b, p).split_whitespace().next().unwrap_or_default().to_string();
+                assert_eq!(first, format!("word{}", a[p as usize] - 1), "page {p}");
+            }
+        }
+        // Each glyph knows its word: the text of the chars numbered n is
+        // "word<n-1>", on every page, at any size.
+        for b in [&small, &big] {
+            for p in [0, b.page_count() / 2, b.page_count() - 1] {
+                let (chars, words) = (b.char_boxes(p), b.char_words(p));
+                assert_eq!(chars.len(), words.len());
+                let mut by_word: std::collections::BTreeMap<u32, String> = Default::default();
+                for (c, w) in chars.iter().zip(&words) {
+                    by_word.entry(*w).or_default().push(c.ch);
+                }
+                for (w, text) in by_word.iter().filter(|(w, _)| **w > 0) {
+                    assert_eq!(text.trim().trim_end_matches('-'), format!("word{}", w - 1).as_str().get(..text.trim().trim_end_matches('-').len()).unwrap_or(""), "page {p}");
+                }
+            }
+        }
+        // A place found in one layout is found in the other.
+        let at = small.page_anchors()[5];
+        let p = big.page_anchors().iter().rposition(|&x| x <= at).unwrap();
+        assert!(page_text(&big, p as u32).contains(&format!("word{} ", at - 1)));
     }
 
     #[test]

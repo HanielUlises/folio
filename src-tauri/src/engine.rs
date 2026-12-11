@@ -154,6 +154,10 @@ pub enum Req {
     Profile { id: String, path: String },
     /// Drop the cached reader document.
     Close,
+    /// Lay EPUBs out on pages of this geometry (None: the classic fixed
+    /// page), the open one included: it is laid out again and reported
+    /// like a newly opened document.
+    Flow(Option<crate::epub::Geom>),
 }
 
 pub enum Res {
@@ -173,6 +177,8 @@ pub enum Res {
     Sizes {
         path: String,
         sizes: Vec<(f32, f32)>,
+        /// Where each page starts in the text, for an EPUB (else empty).
+        anchors: Vec<u32>,
     },
     OpenFailed {
         path: String,
@@ -197,6 +203,8 @@ pub enum Res {
         page: u32,
         chars: Vec<CharBox>,
         links: Vec<crate::pdf::LinkBox>,
+        /// For an EPUB, the word each char belongs to (else empty).
+        words: Vec<u32>,
     },
     Cover {
         id: String,
@@ -582,7 +590,7 @@ fn next_request(queue: &VecDeque<Req>, importing: bool) -> Option<usize> {
 fn priority(req: &Req) -> u8 {
     match req {
         Req::Close => 0,
-        Req::Open(_) | Req::Save { .. } | Req::SaveSigned { .. } | Req::Search { .. } => 1,
+        Req::Open(_) | Req::Flow(_) | Req::Save { .. } | Req::SaveSigned { .. } | Req::Search { .. } => 1,
         Req::Render { prefetch: false, .. } => 1,
         Req::Chars { .. } => 2,
         Req::Render { prefetch: true, .. } => 3,
@@ -601,6 +609,25 @@ fn handle(
 ) {
     match req {
         Req::Close | Req::Search { .. } => {} // handled by the loop
+        Req::Flow(geom) => {
+            crate::epub::set_flow(geom);
+            // The open book follows: laid out again for the new pages.
+            let want = geom.unwrap_or_else(crate::epub::Geom::classic);
+            if let Some((path, d)) = open.as_mut() {
+                if d.flow().is_some_and(|g| g != want) {
+                    match crate::epub::Book::open_with(path, want) {
+                        Ok(b) => {
+                            *d = AnyDoc::Epub(Box::new(b));
+                            report_opened(path, d, tx);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Res::OpenFailed { path: path.clone(), err: e });
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        }
         Req::Open(path) => {
             // Always re-read from disk: the file may have changed (e.g. been
             // saved) since it was last open.
@@ -625,20 +652,7 @@ fn handle(
                     if !marks && is_pdf {
                         let _ = tx.send(Res::Imported { path: path.clone(), highlights: Vec::new() });
                     }
-                    let d = &open.as_ref().unwrap().1;
-                    let size = |i: u32| d.quick_page_size(i).or_else(|| d.page_size(i));
-                    let first = size(0).unwrap_or((595.0, 842.0));
-                    let _ = tx.send(Res::Opened {
-                        path: path.clone(),
-                        page_count: d.page_count(),
-                        first_size: first,
-                    });
-                    // All page sizes up front (fast: no page is loaded) so
-                    // jumps and layout are exact even for pages not yet drawn.
-                    let sizes: Vec<(f32, f32)> = (0..d.page_count()).map(|i| size(i).unwrap_or(first)).collect();
-                    let _ = tx.send(Res::Sizes { path: path.clone(), sizes });
-                    let items = d.outline();
-                    let _ = tx.send(Res::Outline { path, items });
+                    report_opened(&path, &open.as_ref().unwrap().1, tx);
                 }
                 Err(e) => {
                     let _ = tx.send(Res::OpenFailed { path, err: e });
@@ -701,7 +715,8 @@ fn handle(
             if let Some(d) = current(open, &path) {
                 let chars = d.char_boxes(page);
                 let links = d.links(page);
-                let _ = tx.send(Res::Chars { path, page, chars, links });
+                let words = d.char_words(page);
+                let _ = tx.send(Res::Chars { path, page, chars, links, words });
                 ctx.request_repaint();
             }
         }
@@ -737,6 +752,19 @@ fn ensure_open<'a>(
         *open = Some((path.to_string(), doc));
     }
     Ok(&mut open.as_mut().unwrap().1)
+}
+
+/// Tell the reader about a document just opened (or laid out again): its
+/// pages, their sizes and where they start, and its contents.
+fn report_opened(path: &str, d: &AnyDoc, tx: &Sender<Res>) {
+    let size = |i: u32| d.quick_page_size(i).or_else(|| d.page_size(i));
+    let first = size(0).unwrap_or((595.0, 842.0));
+    let _ = tx.send(Res::Opened { path: path.to_string(), page_count: d.page_count(), first_size: first });
+    // All page sizes up front (fast: no page is loaded) so jumps and layout
+    // are exact even for pages not yet drawn.
+    let sizes: Vec<(f32, f32)> = (0..d.page_count()).map(|i| size(i).unwrap_or(first)).collect();
+    let _ = tx.send(Res::Sizes { path: path.to_string(), sizes, anchors: d.anchors() });
+    let _ = tx.send(Res::Outline { path: path.to_string(), items: d.outline() });
 }
 
 /// The open document, if it is the one at `path`.
