@@ -4,6 +4,9 @@
 //! by name, without any separate installer — the moment the extracted binary is
 //! run once, it shows up. Best-effort, idempotent and per-user (no elevation).
 //!
+//! On Windows it only registers the name (App Paths), not a shortcut: see
+//! `windows_register`.
+//!
 //! macOS is deliberately a no-op: Spotlight and Launchpad index `.app` bundles,
 //! so dragging `Folio.app` to /Applications *is* the registration. See
 //! `scripts/bundle-macos.sh`, which builds that bundle.
@@ -22,7 +25,7 @@ pub fn ensure_registered() {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     linux_register(&exe, dev);
     #[cfg(target_os = "windows")]
-    windows_register(&exe);
+    windows_register(&exe, dev);
     let _ = (exe, dev);
 }
 
@@ -113,32 +116,45 @@ fn linux_register(exe: &Path, dev: bool) {
     // The icons are installed by the app, in its accent: `launcher_icons`.
 }
 
-/// Create a Start Menu shortcut so Folio appears in Windows search.
+/// Make `folio` launchable by name on Windows (Win+R, `start folio`) through
+/// the per-user App Paths key.
+///
+/// Folio no longer writes a Start Menu shortcut. Smart App Control tags
+/// every file a downloaded program writes as coming from the web, and it
+/// blocks a `.lnk` with that tag ("Dangerous file extension from the web"),
+/// so the shortcut Folio made, and any taskbar pin copied from it, would not
+/// open. A registry value is not a file, so it isn't affected. Pins that
+/// Windows itself makes (right-click the taskbar button, or Pin to Start on
+/// folio.exe) are fine.
 #[cfg(target_os = "windows")]
-fn windows_register(exe: &Path) {
-    let Some(appdata) = dirs::data_dir() else { return }; // %APPDATA%\Roaming
-    let lnk = appdata
-        .join("Microsoft")
-        .join("Windows")
-        .join("Start Menu")
-        .join("Programs")
-        .join("Folio.lnk");
-    if lnk.exists() {
+fn windows_register(exe: &Path, dev: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // The shortcut older versions wrote: blocked, so take it away.
+    if let Some(appdata) = dirs::data_dir() {
+        let lnk = appdata.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Folio.lnk");
+        let _ = std::fs::remove_file(lnk);
+    }
+    if dev {
         return;
     }
-    if let Some(parent) = lnk.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let target = exe.display().to_string();
-    let lnk_s = lnk.display().to_string();
-    // Build the .lnk via the WScript.Shell COM object; the exe's embedded icon
-    // (from build.rs) is used for the shortcut.
-    let ps = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_s}'); \
-         $s.TargetPath='{target}'; $s.IconLocation='{target},0'; \
-         $s.Description='PDF reader and library manager'; $s.Save()"
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .spawn();
+    // `reg` waits for nothing but is a process start: keep it off the UI
+    // thread, and write only when the path changed (Folio was moved).
+    std::thread::spawn(move || {
+        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\folio.exe";
+        let current = std::process::Command::new("reg")
+            .args(["query", key, "/ve"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if current.lines().any(|l| l.trim_end().ends_with(&target)) {
+            return;
+        }
+        let _ = std::process::Command::new("reg")
+            .args(["add", key, "/ve", "/d", &target, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    });
 }
