@@ -671,25 +671,51 @@ impl Folio {
             ui.add_space(10.0);
         }
         ui.label(egui::RichText::new(tr("PDF Lab")).color(pal.txt).size(20.0).strong());
-        let cols = if w > 720.0 { 4 } else if w > 520.0 { 3 } else if w > 420.0 { 2 } else { 1 };
-        let gap = 8.0;
-        let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
         let has_office = !cfg!(target_os = "android");
-        for (title, tools) in groups() {
-            ui.add_space(20.0);
-            ui.label(egui::RichText::new(title.to_uppercase()).color(pal.txt_dim).size(11.5).strong());
-            ui.add_space(6.0);
-            let tools: Vec<Tool> = tools.iter().copied().filter(|t| *t != Tool::Office || has_office).collect();
-            for row in tools.chunks(cols) {
-                ui.horizontal(|ui| {
+        let groups: Vec<(&str, Vec<Tool>)> = groups().into_iter().map(|(title, tools)| (title, tools.iter().copied().filter(|t| *t != Tool::Office || has_office).collect())).collect();
+        ui.add_space(if self.mobile { 12.0 } else { 22.0 });
+        // A wide window: the groups side by side, each a plain list of
+        // names, like the menus of a desktop program. A narrow one (or a
+        // phone): one list, each tool with a line saying what it does.
+        let cols = ((w + 28.0) / 228.0).floor().clamp(1.0, 4.0) as usize;
+        if cols >= 2 && !self.mobile {
+            let gap = 28.0;
+            let cw = ((w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+            for chunk in groups.chunks(cols) {
+                ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for &t in row {
-                        if tool_card(ui, pal, t, Vec2::new(cw, if cols == 1 { 56.0 } else { 62.0 })).clicked() {
-                            acts.push(Act::Tool(t));
-                        }
+                    for (title, tools) in chunk {
+                        ui.vertical(|ui| {
+                            ui.set_width(cw);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            group_head(ui, pal, title, cw);
+                            for &t in tools {
+                                if tool_row(ui, pal, t, cw, false).clicked() {
+                                    acts.push(Act::Tool(t));
+                                }
+                            }
+                        });
                     }
                 });
-                ui.add_space(gap);
+                ui.add_space(26.0);
+            }
+        } else {
+            for (i, (title, tools)) in groups.iter().enumerate() {
+                if i > 0 {
+                    ui.add_space(18.0);
+                }
+                ui.spacing_mut().item_spacing.y = 0.0;
+                group_head(ui, pal, title, w);
+                for (j, &t) in tools.iter().enumerate() {
+                    if j > 0 {
+                        // A hairline between rows, from under the names.
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(Rect::from_min_max(Pos2::new(r.left() + 40.0, r.top()), r.max), CornerRadius::ZERO, pal.border.gamma_multiply(0.7));
+                    }
+                    if tool_row(ui, pal, t, w, true).clicked() {
+                        acts.push(Act::Tool(t));
+                    }
+                }
             }
         }
     }
@@ -1349,24 +1375,47 @@ fn panel(ui: &mut egui::Ui, pal: &Pal, w: f32, add: impl FnOnce(&mut egui::Ui)) 
         });
 }
 
-/// A tool on the Lab's first page: its icon, name and what it does, on a
-/// flat tile with a hairline edge.
-fn tool_card(ui: &mut egui::Ui, pal: &Pal, t: Tool, size: Vec2) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+/// A group's name over its tools, small and dim, with a rule under it.
+fn group_head(ui: &mut egui::Ui, pal: &Pal, title: &str, w: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
+    let font = egui::FontId::proportional(11.5);
+    let text = fit_text(ui.painter(), &title.to_uppercase(), &font, w);
+    ui.painter().text(Pos2::new(r.left(), r.top() + 8.0), egui::Align2::LEFT_CENTER, text, font, pal.txt_dim);
+    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), r.bottom() - 1.0), Vec2::new(w, 1.0)), CornerRadius::ZERO, pal.border);
+    ui.add_space(4.0);
+}
+
+/// A tool on the Lab's first page: its icon and name, as a row of a list.
+/// With `blurb`, what it does goes on a second line (for touch, where there
+/// is no hover to tell it); without, it's the hover text.
+fn tool_row(ui: &mut egui::Ui, pal: &Pal, t: Tool, w: f32, blurb: bool) -> egui::Response {
+    let h = if blurb { 56.0 } else { 34.0 };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let p = ui.painter();
-    let hot = resp.hovered();
-    p.rect_filled(r, CornerRadius::same(8), if hot { pal.card_hov } else { pal.card });
-    p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
-    let ic = Rect::from_center_size(Pos2::new(r.left() + 24.0, r.center().y), Vec2::splat(18.0));
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    if hot {
+        p.rect_filled(r.expand2(Vec2::new(6.0, 0.0)), CornerRadius::same(6), pal.card_hov);
+    }
+    let ic = Rect::from_center_size(Pos2::new(r.left() + 12.0, r.center().y), Vec2::splat(17.0));
     icon::draw(p, t.icon(), ic, if hot { pal.txt } else { pal.txt_dim });
-    let tx = r.left() + 46.0;
-    let max = (r.right() - tx - 10.0).max(20.0);
-    let name_font = egui::FontId::proportional(14.0);
-    let blurb_font = egui::FontId::proportional(12.0);
+    let tx = r.left() + 40.0;
+    let max = (r.right() - tx - 4.0).max(20.0);
+    let name_font = egui::FontId::proportional(14.5);
     let name = fit_text(p, t.name(), &name_font, max);
-    let blurb = fit_text(p, t.blurb(), &blurb_font, max);
-    p.text(Pos2::new(tx, r.center().y - 8.0), egui::Align2::LEFT_CENTER, &name, name_font, pal.txt);
-    p.text(Pos2::new(tx, r.center().y + 9.0), egui::Align2::LEFT_CENTER, &blurb, blurb_font, pal.txt_dim);
-    let resp = if blurb != t.blurb() || name != t.name() { resp.on_hover_text(format!("{} — {}", t.name(), t.blurb())) } else { resp };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let mut cut = name != t.name();
+    if blurb {
+        let blurb_font = egui::FontId::proportional(12.5);
+        let line = fit_text(p, t.blurb(), &blurb_font, max);
+        cut |= line != t.blurb();
+        p.text(Pos2::new(tx, r.center().y - 9.0), egui::Align2::LEFT_CENTER, &name, name_font, pal.txt);
+        p.text(Pos2::new(tx, r.center().y + 10.0), egui::Align2::LEFT_CENTER, &line, blurb_font, pal.txt_dim);
+    } else {
+        p.text(Pos2::new(tx, r.center().y), egui::Align2::LEFT_CENTER, &name, name_font, pal.txt);
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if blurb && !cut {
+        resp
+    } else {
+        resp.on_hover_text(format!("{} — {}", t.name(), t.blurb()))
+    }
 }
