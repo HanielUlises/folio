@@ -262,6 +262,13 @@ pub struct ReadPos {
     /// page), which outlives page numbers when the book flows anew.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<u32>,
+    /// How the pages are turned, in quarter turns clockwise (0–3).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub rot: u8,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 impl ReadPos {

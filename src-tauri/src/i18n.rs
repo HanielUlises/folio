@@ -211,6 +211,8 @@ static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("Zoom out", "Alejar"),
         ("Fit width", "Ajustar al ancho"),
         ("Fit page", "Página completa"),
+        ("Rotate left", "Girar a la izquierda"),
+        ("Rotate right", "Girar a la derecha"),
         ("Width", "Ancho"),
         ("Whole page", "Página"),
         ("Move", "Mover"),

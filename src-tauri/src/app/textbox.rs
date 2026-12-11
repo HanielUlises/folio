@@ -86,9 +86,9 @@ pub(super) fn fit(ctx: &egui::Context, mark: &mut PdfHighlight, w_pts: f32, h_pt
     mark.rects[0] = HighlightRect { x: r.x.min(1.0 - w).max(0.0), y: r.y.min(1.0 - h).max(0.0), w, h };
 }
 
-/// Draw a text box's text in `b` (its box on screen) at `zoom` pixels per
-/// point.
-pub(super) fn draw(p: &egui::Painter, ctx: &egui::Context, hl: &PdfHighlight, b: Rect, zoom: f32) {
+/// Draw a text box's text in `b` (its box in the page's frame) at `zoom`
+/// pixels per point, turned with the page by `turn`.
+pub(super) fn draw(p: &egui::Painter, ctx: &egui::Context, hl: &PdfHighlight, b: Rect, zoom: f32, turn: &super::rotate::Turn) {
     let size = hl.size.max(1.0);
     let px = size * zoom;
     let col = parse_hex(&hl.color);
@@ -102,7 +102,12 @@ pub(super) fn draw(p: &egui::Painter, ctx: &egui::Context, hl: &PdfHighlight, b:
             TextAlign::Right => b.right() - pad - w,
         };
         let y = b.top() + (TEXT_PAD + i as f32 * TEXT_LEAD) * px + (TEXT_LEAD - 1.0) * px * 0.5;
-        p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, line, font.clone(), col);
+        if turn.is_turned() {
+            let galley = p.layout_no_wrap(line.clone(), font.clone(), col);
+            p.add(egui::epaint::TextShape::new(turn.screen(Pos2::new(x, y)), galley, col).with_angle(turn.angle()));
+        } else {
+            p.text(Pos2::new(x, y), egui::Align2::LEFT_TOP, line, font.clone(), col);
+        }
     }
 }
 
@@ -113,8 +118,8 @@ pub(super) fn handle_rect(b: Rect, mobile: bool) -> Rect {
     Rect::from_center_size(b.right_bottom(), Vec2::splat(grab))
 }
 
-pub(super) fn draw_handle(p: &egui::Painter, pal: &Pal, b: Rect, hot: bool) {
-    let c = b.right_bottom();
+/// The handle, drawn at `c` (the box's bottom-right corner on screen).
+pub(super) fn draw_handle(p: &egui::Painter, pal: &Pal, c: Pos2, hot: bool) {
     let s = 9.0;
     let sq = Rect::from_center_size(c, Vec2::splat(s));
     p.rect_filled(sq, CornerRadius::same(2), if hot { pal.accent } else { Color32::WHITE });

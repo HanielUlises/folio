@@ -18,6 +18,8 @@ pub enum Icon {
     Grid,     // flat grid view
     Groups,   // grouped-by-topic view
     Search,   // magnifier
+    RotateLeft,  // turn the pages anticlockwise
+    RotateRight, // turn the pages clockwise
     Plus,     // add
     Chevron,  // collapse indicator (points down when open)
     ChevronRight,
@@ -82,7 +84,7 @@ macro_rules! lucide {
 }
 
 impl Icon {
-    const ALL: [Icon; 63] = [
+    const ALL: [Icon; 65] = [
         Icon::Library, Icon::Inbox, Icon::Folder, Icon::Tag, Icon::Contents, Icon::DotsV, Icon::Grid,
         Icon::Groups, Icon::Search, Icon::Plus, Icon::Chevron, Icon::ChevronRight, Icon::Sidebar,
         Icon::Hand, Icon::Cursor, Icon::Marker, Icon::Account, Icon::Save, Icon::Open, Icon::Undo,
@@ -93,6 +95,7 @@ impl Icon {
         Icon::Maximize, Icon::Minimize, Icon::Recent, Icon::Book, Icon::Share, Icon::Note, Icon::Text,
         Icon::Sign, Icon::Eraser, Icon::Organize, Icon::Bold, Icon::Italic, Icon::AlignLeft,
         Icon::AlignCenter, Icon::AlignRight, Icon::CollapseAll, Icon::ExpandAll, Icon::SortAz, Icon::Graph, Icon::Link, Icon::Similar,
+        Icon::RotateLeft, Icon::RotateRight,
     ];
 
     fn svg(self) -> (&'static str, &'static [u8]) {
@@ -106,6 +109,8 @@ impl Icon {
             Icon::Grid => lucide!("layout-grid"),
             Icon::Groups => lucide!("folders"),
             Icon::Search => lucide!("search"),
+            Icon::RotateLeft => lucide!("rotate-ccw"),
+            Icon::RotateRight => lucide!("rotate-cw"),
             Icon::Plus => lucide!("plus"),
             Icon::Chevron => lucide!("chevron-down"),
             Icon::ChevronRight => lucide!("chevron-right"),

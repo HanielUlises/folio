@@ -9,6 +9,7 @@ use crate::platform;
 use crate::trf;
 
 mod accent;
+mod rotate;
 mod browser;
 mod mobile;
 mod settings;
@@ -549,6 +550,9 @@ struct Reader {
     name: String,
     page_count: u32, // 0 until the worker reports the document is open
     default_size: (f32, f32),
+    /// Every page shown turned by this many quarter turns clockwise (PDF
+    /// and DjVu; an EPUB is laid out to fit instead).
+    rot: rotate::Quarter,
     zoom: f32, // pixels per point
     pages: Vec<PageSlot>,
     current_page: u32,
@@ -654,6 +658,39 @@ struct Reader {
     /// `None` if some weren't saved into the file yet. The file's own arrive
     /// a little later (see `merge_file_highlights`).
     marks_at_open: Option<Vec<PdfHighlight>>,
+}
+
+impl Reader {
+    /// How the pages show turned now. Signing places boxes on the page as
+    /// it is, so pages show unturned meanwhile.
+    fn turn(&self) -> rotate::Quarter {
+        if self.sign.is_some() || !self.turnable() {
+            0
+        } else {
+            self.rot
+        }
+    }
+
+    /// Whether this document's pages can be turned (not an EPUB's).
+    fn turnable(&self) -> bool {
+        crate::doc::Kind::by_name(std::path::Path::new(&self.path)) != Some(crate::doc::Kind::Epub)
+    }
+
+    /// Page `idx` (0-based)'s size as shown, in points.
+    fn shown_size(&self, idx: usize) -> (f32, f32) {
+        let size = self.pages.get(idx).and_then(|s| s.size_pts).unwrap_or(self.default_size);
+        rotate::shown_size(size, self.turn())
+    }
+
+    /// Turn the pages a quarter more (`dir` 1: clockwise, -1: back),
+    /// staying on the same page.
+    fn rotate(&mut self, dir: i32) {
+        if !self.turnable() || self.sign.is_some() {
+            return;
+        }
+        self.rot = rotate::turned(self.rot, dir);
+        self.scroll_to = Some((self.current_page.max(1), 0.0));
+    }
 }
 
 pub struct Folio {
@@ -1620,7 +1657,7 @@ impl Folio {
             if r.page_count > 0 {
                 self.data
                     .positions
-                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms(), anchor: r.anchors.get(r.current_page as usize - 1).copied() });
+                    .insert(r.pdf_id.clone(), ReadPos { page: r.current_page, zoom: r.zoom, pages: r.page_count, opened: now_ms(), anchor: r.anchors.get(r.current_page as usize - 1).copied(), rot: r.rot });
                 self.save();
             }
         }
@@ -2034,6 +2071,7 @@ impl Folio {
             name,
             page_count: 0,
             default_size: (595.0, 842.0),
+            rot: pos.map_or(0, |p| p.rot % 4),
             zoom: pos.map(|p| p.zoom.clamp(ZOOM_MIN, ZOOM_MAX)).unwrap_or(1.4),
             pages: Vec::new(),
             current_page: 1,
@@ -2129,7 +2167,7 @@ impl Folio {
                         r.default_size = first_size;
                         r.pages = (0..page_count).map(|_| PageSlot::default()).collect();
                         // Mark it as just opened, for "Continue reading".
-                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None });
+                        let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None, rot: r.rot });
                         pos.pages = page_count;
                         pos.opened = now_ms();
                         self.data.save();
@@ -4291,6 +4329,22 @@ impl Folio {
         let zoom_in_key = shortcut(cmd, egui::Key::Plus) || shortcut(cmd, egui::Key::Equals);
         let zoom_out_key = shortcut(cmd, egui::Key::Minus);
         let fit_key = shortcut(cmd, egui::Key::Num0);
+        // Turn the pages: Ctrl+] / Ctrl+[, or R / Shift+R (brackets need
+        // AltGr on some keyboards).
+        let mut rot_step = if shortcut(cmd, egui::Key::CloseBracket) {
+            1
+        } else if shortcut(cmd, egui::Key::OpenBracket) {
+            -1
+        } else {
+            0
+        };
+        if !typing && rot_step == 0 {
+            rot_step = ctx.input(|i| match i.key_pressed(egui::Key::R) && !i.modifiers.command && !i.modifiers.alt {
+                true if i.modifiers.shift => -1,
+                true => 1,
+                false => 0,
+            });
+        }
         let (mut want_undo, mut want_redo, mut copy_key) = (false, false, false);
         if !typing {
             want_redo = shortcut(cmd_shift, egui::Key::Z) || shortcut(cmd, egui::Key::Y);
@@ -4330,6 +4384,9 @@ impl Folio {
             do_copy |= a.copy;
             fit_set = fit_set.or(a.fit);
             zoom_step += a.type_step;
+            if a.rotate != 0 {
+                rot_step = a.rotate;
+            }
             tone_set = tone_set.or(a.tone);
             book_set = book_set.or(a.book);
             if a.share {
@@ -4390,6 +4447,8 @@ impl Folio {
                     let show_palette = wants_palette && fits(wd.base + wd.palette + wd.rest + wd.tones);
                     let right = wd.rest + if show_tones { wd.tones } else { 0.0 };
                     let show_opt = fits(wd.base + wd.opt + right + if show_palette { wd.palette } else { 0.0 });
+                    // Pages turn in a PDF or DjVu, not while signing.
+                    let turnable = r.turnable() && r.sign.is_none();
                     palette_below = wants_palette && !show_palette;
 
                     // File: save into the PDF, or to a new file. (Other
@@ -4529,6 +4588,17 @@ impl Folio {
                             book_set = Some(!r.book);
                             ui.close_menu();
                         }
+                        if !show_opt && turnable {
+                            ui.separator();
+                            if ui.button(tr("Rotate left")).clicked() {
+                                rot_step = -1;
+                                ui.close_menu();
+                            }
+                            if ui.button(tr("Rotate right")).clicked() {
+                                rot_step = 1;
+                                ui.close_menu();
+                            }
+                        }
                     });
                     if icon::button(ui, Icon::ZoomIn, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom in", "Ctrl++")).clicked() {
                         zoom_step = 1;
@@ -4546,6 +4616,14 @@ impl Folio {
                             .clicked()
                         {
                             fit_set = Some(Fit::Page);
+                        }
+                        if turnable {
+                            if icon::button(ui, Icon::RotateLeft, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Rotate left", "Shift+R")).clicked() {
+                                rot_step = -1;
+                            }
+                            if icon::button(ui, Icon::RotateRight, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Rotate right", "R")).clicked() {
+                                rot_step = 1;
+                            }
                         }
                         if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
                             .on_hover_text(tr("Book layout"))
@@ -4708,6 +4786,9 @@ impl Folio {
             }
             if let Some(f) = fit_set {
                 r.fit = Some(f);
+            }
+            if rot_step != 0 {
+                r.rotate(rot_step);
             }
             if want_find {
                 r.find.open = true;
@@ -5345,10 +5426,16 @@ impl Folio {
         } else if let Some((target, y_pts)) = reader.scroll_to.take() {
             let n = (target.saturating_sub(1) as usize).min(reader.pages.len());
             let mut y = TOP_PAD; // matches the top padding added before the first page
-            for slot in &reader.pages[..n] {
-                let (_, h) = slot.size_pts.unwrap_or(default_size);
-                y += h * zoom + PAGE_GAP;
+            for i in 0..n {
+                y += reader.shown_size(i).1 * zoom + PAGE_GAP;
             }
+            // The spot is on the page as it is: upside down it's measured
+            // from the bottom; on its side, the page's top will do.
+            let y_pts = match reader.turn() {
+                0 => y_pts,
+                2 if y_pts > 0.0 => (reader.pages.get(n).and_then(|s| s.size_pts).unwrap_or(default_size).1 - y_pts).max(0.01),
+                _ => 0.0,
+            };
             // A spot inside the page lands a third of the way down the view.
             let off = if y_pts > 0.0 { y + y_pts * zoom - viewport.height() * 0.3 } else { y };
             forced_offset = Some(off.max(0.0));
@@ -5401,7 +5488,7 @@ impl Folio {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add_space(TOP_PAD);
                     for idx in 0..page_count {
-                        let (w_pts, h_pts) = reader.pages[idx as usize].size_pts.unwrap_or(default_size);
+                        let (w_pts, h_pts) = reader.shown_size(idx as usize);
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w_pts * zoom, h_pts * zoom), page_sense(tool));
                         // Current page = the first one reaching past the reading line.
                         if !first_visible_set && rect.bottom() > ref_line {
@@ -5703,9 +5790,17 @@ fn page_sense(tool: ReaderTool) -> Sense {
 fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32, rect: Rect, resp: egui::Response) {
     let (zoom, tool, pal, ppp, mobile, clip) = (f.zoom, f.tool, f.pal, f.ppp, f.mobile, f.clip);
     let (highlights, hl_color) = (f.highlights, f.hl_color);
+    let q = reader.turn();
     let slot = &mut reader.pages[idx as usize];
     let (w_pts, h_pts) = slot.size_pts.unwrap_or(f.default_size);
     let disp = Vec2::new(w_pts * zoom, h_pts * zoom);
+    // `rect` holds the page turned by `q` quarters. What's on the page is
+    // placed in the page's own frame (the page unturned, at the same corner)
+    // and carried to the screen by `turn`; the pointer comes back by `at`.
+    let turn = rotate::Turn::new(q, rect, disp);
+    let shown_rect = rect;
+    let rect = turn.flat;
+    let at = |pos: Pos2| turn.page_pos(pos);
     // Build the line index once glyphs are available.
     if slot.lines.is_none() && slot.chars.is_some() {
         slot.lines = Some(build_lines(slot.chars.as_ref().unwrap()));
@@ -5723,11 +5818,11 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             .min_by(|a, b| a.0.distance_sq_to_pos(pos).total_cmp(&b.0.distance_sq_to_pos(pos)))
             .map(|(r, l)| (r, l.target.clone()))
     };
-    let hover_link = if mobile { None } else { resp.hover_pos().and_then(link_at) };
-    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().and_then(link_at).map(|(_, t)| t) } else { None };
+    let hover_link = if mobile { None } else { resp.hover_pos().map(at).and_then(link_at) };
+    let clicked_link = if resp.clicked() && !resp.dragged() { resp.interact_pointer_pos().map(at).and_then(link_at).map(|(_, t)| t) } else { None };
     // Held down on a link (not scrolling): tinted, so a tap visibly lands.
     let pressed_link = if resp.is_pointer_button_down_on() && !resp.dragged() {
-        ui.input(|i| i.pointer.press_origin()).and_then(link_at).map(|(r, _)| r)
+        ui.input(|i| i.pointer.press_origin().map(at)).and_then(link_at).map(|(r, _)| r)
     } else {
         None
     };
@@ -5762,12 +5857,12 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             .find(|h| h.rects.iter().any(|r| fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h))
             .map(|h| h.id.clone())
     };
-    let hover_pin = resp.hover_pos().and_then(pin_at);
-    let clicked_pin = if resp.clicked() { resp.interact_pointer_pos().and_then(pin_at) } else { None };
+    let hover_pin = resp.hover_pos().map(at).and_then(pin_at);
+    let clicked_pin = if resp.clicked() { resp.interact_pointer_pos().map(at).and_then(pin_at) } else { None };
     let pin_clicked = clicked_pin.is_some();
     // A note shows when hovered (desktop; a tap opens it on a phone).
     if !mobile && !resp.dragged() {
-        let hovered = hover_pin.clone().or_else(|| resp.hover_pos().and_then(over_highlight));
+        let hovered = hover_pin.clone().or_else(|| resp.hover_pos().map(at).and_then(over_highlight));
         if let Some(note) = hovered.and_then(|id| highlights.iter().find(|h| h.id == id)).map(|h| h.note.as_str()).filter(|n| !n.is_empty()) {
             resp.clone().on_hover_ui(|ui| {
                 ui.set_max_width(320.0);
@@ -5789,13 +5884,13 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             _ => f.toggle_bars = true,
         }
     }
-    let visible = clip.intersects(rect);
+    let visible = clip.intersects(shown_rect);
 
     // Render at the screen's real pixel density (zoom × HiDPI
     // scale) so one bitmap pixel maps to one screen pixel.
     let ideal_scale = zoom * ppp;
     let target = page_scale(w_pts, h_pts, ideal_scale, f.max_side);
-    if visible || f.prefetch_zone.intersects(rect) {
+    if visible || f.prefetch_zone.intersects(shown_rect) {
         let stale = (slot.rendered_scale - target).abs() > 1e-3;
         let unrequested = (slot.requested_scale - target).abs() > 1e-3;
         if slot.texture.is_none() || stale {
@@ -5812,7 +5907,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 f.wake_in = Some(f.wake_in.map_or(wait, |w: f64| w.min(wait)));
             }
         }
-    } else if !f.keep_zone.intersects(rect) && slot.texture.is_some() {
+    } else if !f.keep_zone.intersects(shown_rect) && slot.texture.is_some() {
         slot.texture = None;
         slot.rendered_scale = -1.0;
         slot.requested_scale = -1.0;
@@ -5830,16 +5925,17 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // at a fractional position is resampled by the GPU, which
     // smears thin text strokes — the main source of blur at
     // ordinary zoom levels (smooth scrolling ends on fractions).
-    let min = Pos2::new((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
+    let min = Pos2::new((shown_rect.min.x * ppp).round() / ppp, (shown_rect.min.y * ppp).round() / ppp);
     let exact = slot.texture.as_ref().filter(|_| {
         (slot.rendered_scale - target).abs() <= 1e-3 && (target - ideal_scale).abs() <= 1e-3
     });
     let page_rect = match exact {
         Some(tex) => {
             let [tw, th] = tex.size();
-            Rect::from_min_size(min, Vec2::new(tw as f32 / ppp, th as f32 / ppp))
+            let (tw, th) = rotate::shown_size((tw as f32, th as f32), q);
+            Rect::from_min_size(min, Vec2::new(tw / ppp, th / ppp))
         }
-        None => Rect::from_min_size(min, disp),
+        None => Rect::from_min_size(min, shown_rect.size()),
     };
 
     let p = ui.painter().clone();
@@ -5847,7 +5943,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
     p.rect_filled(page_rect, CornerRadius::ZERO, f.paper);
     if let Some(tex) = &slot.texture {
-        p.image(tex.id(), page_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        rotate::paint_image(&p, tex.id(), page_rect, q);
     } else {
         p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
     }
@@ -5861,11 +5957,12 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             if r.width() < 2.0 || r.height() < 2.0 {
                 continue;
             }
-            p.hline(r.x_range().shrink(1.0), r.bottom() - 0.5, line);
+            let (a, b) = (Pos2::new(r.left() + 1.0, r.bottom() - 0.5), Pos2::new(r.right() - 1.0, r.bottom() - 0.5));
+            p.line_segment([turn.screen(a), turn.screen(b)], line);
         }
         for (r, alpha) in [(hover_link_rect, 0.10), (pressed_link, 0.22)] {
             if let Some(r) = r {
-                p.rect_filled(r.expand(1.0), CornerRadius::same(2), LINK_BLUE.gamma_multiply(alpha));
+                p.rect_filled(turn.screen_rect(r).expand(1.0), CornerRadius::same(2), LINK_BLUE.gamma_multiply(alpha));
             }
         }
     }
@@ -5878,13 +5975,13 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y),
                 Vec2::new(r.w * disp.x, r.h * disp.y),
             );
-            p.rect_filled(hr, CornerRadius::same(2), col);
+            p.rect_filled(turn.screen_rect(hr), CornerRadius::same(2), col);
         }
         // A highlight with a note wears a small note mark at its start.
         if let (false, Some(r)) = (hl.note.is_empty(), hl.rects.first()) {
             let s = (11.0 * zoom).clamp(12.0, 18.0);
-            let at = Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y);
-            let badge = Rect::from_center_size(at + Vec2::new(-s * 0.15, -s * 0.15), Vec2::splat(s));
+            let start = turn.screen(Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y));
+            let badge = Rect::from_center_size(start + Vec2::new(-s * 0.15, -s * 0.15), Vec2::splat(s));
             p.rect_filled(badge, CornerRadius::same(3), parse_hex(&hl.color));
             icon::draw(&p, Icon::Note, badge.shrink(s * 0.18), Color32::from_black_alpha(200));
         }
@@ -5892,6 +5989,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // Notes pinned to the page.
     for hl in highlights.iter().filter(|h| h.kind == MarkKind::Note && h.page == idx + 1) {
         let r = pin_screen_rect(hl, rect, disp, zoom);
+        let r = Rect::from_center_size(turn.screen(r.center()), r.size());
         let col = parse_hex(&hl.color);
         let radius = CornerRadius::same((r.width() * 0.22) as u8);
         p.rect_filled(r.translate(Vec2::new(0.0, 1.5)), radius, Color32::from_black_alpha(55));
@@ -5921,16 +6019,16 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             (r.x, r.y) = (d.at.x, d.at.y);
         }
         let b = Rect::from_min_size(Pos2::new(rect.left() + r.x * disp.x, rect.top() + r.y * disp.y), Vec2::new(r.w * disp.x, r.h * disp.y));
-        textbox::draw(&p.with_clip_rect(page_rect.intersect(clip)), ui.ctx(), hl, b, zoom);
+        textbox::draw(&p.with_clip_rect(page_rect.intersect(clip)), ui.ctx(), hl, b, zoom, &turn);
         if tool == ReaderTool::Text {
             let busy = reader.text_drag.as_ref().is_some_and(|d| d.id == hl.id) || resized.is_some();
-            let near = resp.hover_pos().is_some_and(|q| b.contains(q) || textbox::handle_rect(b, f.mobile).contains(q));
+            let near = resp.hover_pos().map(at).is_some_and(|q| b.contains(q) || textbox::handle_rect(b, f.mobile).contains(q));
             let hot = near || busy;
-            p.rect_stroke(b, CornerRadius::same(2), Stroke::new(1.0_f32, pal.accent.gamma_multiply(if hot { 0.9 } else { 0.4 })), egui::StrokeKind::Outside);
+            p.rect_stroke(turn.screen_rect(b), CornerRadius::same(2), Stroke::new(1.0_f32, pal.accent.gamma_multiply(if hot { 0.9 } else { 0.4 })), egui::StrokeKind::Outside);
             // On a phone the handle always shows (there's no hover).
             if hot || f.mobile {
-                let on_handle = resized.is_some() || resp.hover_pos().is_some_and(|q| textbox::handle_rect(b, f.mobile).contains(q));
-                textbox::draw_handle(&p, &pal, b, on_handle);
+                let on_handle = resized.is_some() || resp.hover_pos().map(at).is_some_and(|q| textbox::handle_rect(b, f.mobile).contains(q));
+                textbox::draw_handle(&p, &pal, turn.screen(b.right_bottom()), on_handle);
             }
         }
     }
@@ -5949,6 +6047,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
             )
             .expand(1.0);
+            let mr = turn.screen_rect(mr);
             p.rect_filled(mr, CornerRadius::same(2), fill);
             if current {
                 p.rect_stroke(mr, CornerRadius::same(2), Stroke::new(1.5_f32, Color32::from_rgb(0xe0, 0x6c, 0x00)), egui::StrokeKind::Outside);
@@ -5967,7 +6066,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                         Pos2::new(rect.left() + x0 * zoom, rect.top() + y0 * zoom),
                         Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom),
                     );
-                    p.rect_filled(sr, CornerRadius::same(2), pal.select_fill);
+                    p.rect_filled(turn.screen_rect(sr), CornerRadius::same(2), pal.select_fill);
                 }
             }
         }
@@ -6004,7 +6103,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 .find(|h| h.rects.first().is_some_and(|r| textbox::handle_rect(screen_box(r), f.mobile).contains(q)))
         };
         if resp.hovered() && !resp.dragged() {
-            let pos = resp.hover_pos();
+            let pos = resp.hover_pos().map(at);
             let on_handle = pos.and_then(handle_at).is_some();
             let on = pos.and_then(box_at).is_some();
             ui.ctx().set_cursor_icon(if on_handle {
@@ -6018,7 +6117,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             });
         }
         if resp.drag_started() {
-            let from = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+            let from = ui.input(|i| i.pointer.press_origin().map(at)).or(resp.interact_pointer_pos().map(at));
             if let Some(h) = from.and_then(handle_at) {
                 reader.text_resize = Some(textbox::TextResize { id: h.id.clone(), w: h.rects[0].w });
             } else if let Some((h, q)) = from.and_then(|q| box_at(q).map(|h| (h, q))) {
@@ -6027,7 +6126,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 reader.text_drag = Some(TextDrag { id: h.id.clone(), grab: Vec2::new(n.x - r.x, n.y - r.y), at: Pos2::new(r.x, r.y) });
             }
         }
-        if let (Some(d), Some(q)) = (reader.text_drag.as_mut(), resp.interact_pointer_pos()) {
+        if let (Some(d), Some(q)) = (reader.text_drag.as_mut(), resp.interact_pointer_pos().map(at)) {
             if resp.dragged() {
                 if let Some(h) = highlights.iter().find(|h| h.id == d.id && h.page == idx + 1) {
                     let r = h.rects[0];
@@ -6037,7 +6136,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 }
             }
         }
-        if let (Some(d), Some(q)) = (reader.text_resize.as_mut(), resp.interact_pointer_pos()) {
+        if let (Some(d), Some(q)) = (reader.text_resize.as_mut(), resp.interact_pointer_pos().map(at)) {
             if resp.dragged() {
                 if let Some(h) = highlights.iter().find(|h| h.id == d.id && h.page == idx + 1) {
                     let r = h.rects[0];
@@ -6073,7 +6172,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             }
         }
         if resp.clicked() && !pin_clicked && !link_clicked {
-            if let Some(q) = resp.interact_pointer_pos() {
+            if let Some(q) = resp.interact_pointer_pos().map(at) {
                 f.open_note = Some(match box_at(q) {
                     Some(h) => OpenNote::Existing(h.id.clone()),
                     None => {
@@ -6100,11 +6199,11 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     } else if tool == ReaderTool::Note {
         // A click on a highlight writes on it; anywhere else pins a note.
         if resp.hovered() {
-            let on = hover_pin.is_some() || on_link || resp.hover_pos().and_then(over_highlight).is_some();
+            let on = hover_pin.is_some() || on_link || resp.hover_pos().map(at).and_then(over_highlight).is_some();
             ui.ctx().set_cursor_icon(if on { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Cell });
         }
         if resp.clicked() && !pin_clicked && !link_clicked {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp.interact_pointer_pos().map(at) {
                 f.open_note = Some(match over_highlight(pos) {
                     Some(id) => OpenNote::Existing(id),
                     None => {
@@ -6157,13 +6256,13 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         } else if resp.hovered() {
-            let on_hl = hover_pin.is_some() || on_link || resp.hover_pos().and_then(over_highlight).is_some();
+            let on_hl = hover_pin.is_some() || on_link || resp.hover_pos().map(at).and_then(over_highlight).is_some();
             ui.ctx().set_cursor_icon(if on_hl { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Text });
         }
 
         if resp.triple_clicked() {
             // Triple-click selects the whole line under the pointer.
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp.interact_pointer_pos().map(at) {
                 let px = (pos.x - rect.left()) / zoom;
                 let py = (pos.y - rect.top()) / zoom;
                 if let Some(ci) = char_at(chars, lines, px, py) {
@@ -6174,7 +6273,7 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
             }
         } else if resp.double_clicked() {
             // Double-click selects the whole word under the pointer.
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp.interact_pointer_pos().map(at) {
                 let px = (pos.x - rect.left()) / zoom;
                 let py = (pos.y - rect.top()) / zoom;
                 if let Some(ci) = char_at(chars, lines, px, py) {
@@ -6184,12 +6283,12 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 }
             }
         } else if resp.drag_started() {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp.interact_pointer_pos().map(at) {
                 let c = caret(pos);
                 f.new_selection = Some(Selection { page: idx + 1, start: c, end: c, text: String::new() });
             }
         } else if resp.dragged() {
-            if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos(), &reader.selection) {
+            if let (Some(pos), Some(cur)) = (resp.interact_pointer_pos().map(at), &reader.selection) {
                 if cur.page == idx + 1 {
                     f.new_selection = Some(Selection { page: idx + 1, start: cur.start, end: caret(pos), text: String::new() });
                 }
@@ -6197,9 +6296,9 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         } else if resp.clicked() && !pin_clicked {
             // Click a highlight → ask for confirmation near the
             // cursor; click empty text → clear the selection.
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = resp.interact_pointer_pos().map(at) {
                 match over_highlight(pos) {
-                    Some(id) => f.start_confirm = Some((id, pos)),
+                    Some(id) => f.start_confirm = Some((id, turn.screen(pos))),
                     None => f.deselect = true,
                 }
             }
@@ -6224,10 +6323,8 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
         if tool == ReaderTool::Select && !resp.dragged() {
             if let Some(sel) = reader.selection.as_ref().filter(|s| s.page == idx + 1 && !s.text.is_empty()) {
                 if let Some(&(_, _, x1, y1)) = selection_rects(chars, lines, sel.start, sel.end).last() {
-                    let pos = Pos2::new(
-                        (rect.left() + x1 * zoom - 14.0).clamp(rect.left(), rect.right() - 28.0),
-                        rect.top() + y1 * zoom + 6.0,
-                    );
+                    let end = turn.screen(Pos2::new(rect.left() + x1 * zoom, rect.top() + y1 * zoom));
+                    let pos = Pos2::new((end.x - 14.0).clamp(shown_rect.left(), shown_rect.right() - 28.0), end.y + 6.0);
                     if ui.clip_rect().contains(pos) && ui.clip_rect().contains(pos + Vec2::splat(28.0)) {
                         let clicked = egui::Area::new(egui::Id::new(("sel-hl", idx)))
                             .order(egui::Order::Foreground)
@@ -6410,8 +6507,9 @@ fn side_pages(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, tone: Tone) -> Vec<R
         let keep = clip.expand2(Vec2::new(0.0, clip.height() * 2.0));
         let near = clip.expand2(Vec2::new(0.0, clip.height() * 0.5));
         let [pr, pg, pb] = tone.paper();
+        let q = r.turn();
         for idx in 0..r.page_count {
-            let (w_pts, h_pts) = r.pages.get(idx as usize).and_then(|s| s.size_pts).unwrap_or(r.default_size);
+            let (w_pts, h_pts) = r.shown_size(idx as usize);
             let th = thumb_w * h_pts / w_pts.max(1.0);
             let (cell, resp) = ui.allocate_exact_size(Vec2::new(full_w, th + 30.0), Sense::click());
             let img = Rect::from_min_size(Pos2::new(cell.center().x - thumb_w / 2.0, cell.top() + 6.0), Vec2::new(thumb_w, th));
@@ -6438,7 +6536,7 @@ fn side_pages(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, tone: Tone) -> Vec<R
             p.rect_filled(img.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(50));
             p.rect_filled(img, CornerRadius::ZERO, Color32::from_rgb(pr, pg, pb));
             if let Some(tex) = r.thumbs.get(&idx) {
-                p.image(tex.id(), img, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                rotate::paint_image(p, tex.id(), img, q);
             }
             if current {
                 p.rect_stroke(img.expand(2.5), CornerRadius::same(4), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
@@ -6583,8 +6681,8 @@ fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
     }
     let (mut y_old, mut y_new) = (TOP_PAD, TOP_PAD);
     let mut mapped = None;
-    for slot in &r.pages {
-        let (_, h) = slot.size_pts.unwrap_or(r.default_size);
+    for i in 0..r.pages.len() {
+        let (_, h) = r.shown_size(i);
         let (po, pn) = (h * old, h * new);
         if target < y_old + po {
             let frac = if po > 0.0 { (target - y_old).max(0.0) / po } else { 0.0 };
@@ -6660,8 +6758,8 @@ fn fit_zoom(r: &Reader, fit: Fit, view: Vec2) -> Option<f32> {
 /// The widest and the tallest page size, in points.
 fn largest_page(r: &Reader) -> Option<(f32, f32)> {
     let (mut w, mut h) = (0.0f32, 0.0f32);
-    for slot in &r.pages {
-        let (pw, ph) = slot.size_pts.unwrap_or(r.default_size);
+    for i in 0..r.pages.len() {
+        let (pw, ph) = r.shown_size(i);
         w = w.max(pw);
         h = h.max(ph);
     }
@@ -6672,8 +6770,8 @@ fn largest_page(r: &Reader) -> Option<(f32, f32)> {
 /// as the document's default size).
 fn typical_page(r: &Reader) -> Option<(f32, f32)> {
     let mut counts: HashMap<(i32, i32), u32> = HashMap::new();
-    for slot in &r.pages {
-        let (w, h) = slot.size_pts.unwrap_or(r.default_size);
+    for i in 0..r.pages.len() {
+        let (w, h) = r.shown_size(i);
         *counts.entry((w.round() as i32, h.round() as i32)).or_default() += 1;
     }
     let ((w, h), _) = counts.into_iter().max_by_key(|&(k, c)| (c, k))?;
@@ -6752,8 +6850,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     let n = reader.page_count;
     let zoom = f.zoom;
     let two = book_two(reader, viewport.size());
-    let default_size = f.default_size;
-    let pts = |r: &Reader, p: u32| r.pages[(p - 1) as usize].size_pts.unwrap_or(default_size);
+    let pts = |r: &Reader, p: u32| r.shown_size((p - 1) as usize);
     // The size of the spread starting at `first`, on screen.
     let spread_size = |r: &Reader, first: u32| {
         let (a, b) = spread_pages(first, n, two);

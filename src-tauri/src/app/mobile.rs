@@ -20,6 +20,8 @@ pub(super) struct ReaderActions {
     pub fit: Option<Fit>,
     /// An EPUB's type a step smaller (-1) or bigger (1).
     pub type_step: i32,
+    /// Turn the pages a quarter: 1 clockwise, -1 back.
+    pub rotate: i32,
     pub tone: Option<Tone>,
     pub book: Option<bool>,
     pub share: bool,
@@ -1027,6 +1029,8 @@ impl Folio {
         let pal = self.pal;
         let Some(r) = self.reader.as_ref() else { return };
         let (can_undo, can_redo, fit, saving, flow) = (!r.undo.is_empty(), !r.redo.is_empty(), r.fit, r.saving, r.flow);
+        // Pages turn in a PDF or DjVu, not while signing.
+        let turnable = r.turnable() && r.sign.is_none();
         let writable = crate::doc::writable(&r.path);
         let in_library = self.data.pdfs.iter().find(|p| p.id == r.pdf_id).cloned();
         let book = self.data.book;
@@ -1061,6 +1065,20 @@ impl Folio {
                     }
                 }
             });
+            if turnable {
+                // Two to a row: "Girar a la izquierda" needs the room.
+                ui.add_space(8.0);
+                let half = ((ui.available_width() - 8.0) / 2.0).floor();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if sheet_tile(ui, &pal, Icon::RotateLeft, tr("Rotate left"), half, true, false).clicked() {
+                        a.rotate = -1;
+                    }
+                    if sheet_tile(ui, &pal, Icon::RotateRight, tr("Rotate right"), half, true, false).clicked() {
+                        a.rotate = 1;
+                    }
+                });
+            }
             ui.add_space(8.0);
             // Only a PDF can hold highlights and signatures.
             if writable {
