@@ -164,6 +164,10 @@ fn latest() -> Result<Release, String> {
 #[cfg(feature = "update")]
 fn net_error(e: &ureq::Error) -> String {
     use crate::i18n::tr;
+    // The cause (no permission, DNS, TLS…) goes to the log: logcat on Android,
+    // stderr on desktop.
+    log::warn!("update check failed: {e}");
+    eprintln!("Folio: update check failed: {e}");
     match e {
         ureq::Error::Status(code, _) => format!("{} ({code})", tr("The update server didn't answer")),
         ureq::Error::Transport(_) => tr("Couldn't reach the update server. Are you online?").to_string(),
@@ -269,7 +273,16 @@ pub fn clean_up() {
 /// new copy waits for it to be gone (see `instance::wait_gone`).
 pub fn restart() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    std::process::Command::new(exe).env("FOLIO_RESTARTED", "1").spawn().is_ok()
+    std::process::Command::new(live_path(exe)).env("FOLIO_RESTARTED", "1").spawn().is_ok()
+}
+
+/// Once the update has replaced the running file, Linux names it
+/// "…/folio (deleted)". The new copy sits at the plain path.
+fn live_path(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => exe,
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +296,12 @@ mod tests {
         assert!(newer("0.13.10", "0.13.9"));
         assert!(!newer("0.13.4", "0.13.4"));
         assert!(!newer("0.13.3", "0.13.4"));
+    }
+
+    #[test]
+    fn restarts_the_replaced_file() {
+        assert_eq!(live_path(PathBuf::from("/a/folio (deleted)")), PathBuf::from("/a/folio"));
+        assert_eq!(live_path(PathBuf::from("/a/folio")), PathBuf::from("/a/folio"));
     }
 
     #[test]

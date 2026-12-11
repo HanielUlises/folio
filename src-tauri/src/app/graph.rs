@@ -28,6 +28,11 @@ pub(super) struct GraphView {
     show_docs: bool,
     /// Fit the view to the graph on the next frame.
     want_fit: bool,
+    /// The canvas size the view was last fitted to, and whether the user has
+    /// moved the view since. An untouched view is fitted again when the
+    /// canvas changes size (a window resized, a phone turned).
+    fit_size: Vec2,
+    moved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -270,20 +275,30 @@ impl GraphView {
             lo = lo.min(n.pos);
             hi = hi.max(n.pos);
         }
-        let size = (hi - lo).max(Vec2::splat(80.0)) + Vec2::splat(120.0);
-        self.zoom = (canvas.width() / size.x).min(canvas.height() / size.y).clamp(0.25, 1.6);
+        // Room in screen points around the nodes for the labels beside and
+        // below them and the buttons along the top, at any zoom.
+        let size = (hi - lo).max(Vec2::splat(80.0));
+        let room = (canvas.size() - Vec2::new(160.0, 150.0)).max(Vec2::splat(60.0));
+        self.zoom = (room.x / size.x).min(room.y / size.y).clamp(0.1, 1.6);
         self.pan = -(lo + hi) / 2.0 * self.zoom;
     }
 }
 
 impl Folio {
-    /// The graph view of the library, filling the rest of `ui`.
-    pub(super) fn ui_graph(&mut self, ui: &mut egui::Ui) {
+    /// The graph view of the library: the rest of `ui`, widened by `side` on
+    /// the left and right and `below` at the bottom so it runs into the
+    /// window's margins as one open canvas, with no box around it.
+    pub(super) fn ui_graph(&mut self, ui: &mut egui::Ui, side: f32, below: f32) {
         let pal = self.pal;
         let mobile = self.mobile;
         self.graph.sync(&self.data);
-        let canvas = ui.available_rect_before_wrap();
-        let resp = ui.allocate_rect(canvas, Sense::click_and_drag());
+        let room = ui.available_rect_before_wrap();
+        ui.allocate_rect(room, Sense::hover());
+        let canvas = Rect::from_min_max(Pos2::new(room.left() - side, room.top()), room.max + Vec2::new(side, below));
+        let resp = ui.interact(canvas, ui.id().with("graph-canvas"), Sense::click_and_drag());
+        // Coming in from the grids, the graph opens out from a little
+        // smaller (drawing only; nothing is laid out again).
+        let grow = 0.94 + 0.06 * self.shelf_ease;
         // A library search lights up matching documents, and topics whose
         // name matches or that hold a match.
         let q = self.search.trim().to_lowercase();
@@ -299,12 +314,16 @@ impl Folio {
             (docs, topics)
         });
         let g = &mut self.graph;
+        if !g.moved && (canvas.size() - g.fit_size).length() > 1.0 {
+            g.want_fit = true;
+        }
         if g.zoom <= 0.0 || g.want_fit {
             g.fit(canvas);
             g.want_fit = false;
+            g.fit_size = canvas.size();
         }
-        let center = canvas.center().to_vec2() + g.pan;
-        let to_screen = |p: Vec2, zoom: f32| (p * zoom + center).to_pos2();
+        let (mid, pan) = (canvas.center().to_vec2(), g.pan);
+        let to_screen = move |p: Vec2, zoom: f32| (mid + (p * zoom + pan) * grow).to_pos2();
 
         // What's under the pointer: the nearest node within reach.
         let hover = resp.hover_pos();
@@ -326,6 +345,7 @@ impl Folio {
             g.drag = origin.and_then(|p| pick(g, p));
         }
         if resp.dragged() {
+            g.moved = true;
             let delta = resp.drag_delta();
             match g.drag {
                 Some(i) => {
@@ -346,14 +366,15 @@ impl Folio {
             let pinch = pinch * self.pinch_factor;
             let factor = pinch * (scroll * 0.0018).exp();
             if (factor - 1.0).abs() > 1e-4 {
-                let new_zoom = (g.zoom * factor).clamp(0.2, 4.0);
-                let world = (at.to_vec2() - center) / g.zoom;
+                g.moved = true;
+                let new_zoom = (g.zoom * factor).clamp(0.1, 4.0);
+                let world = ((at.to_vec2() - mid) / grow - g.pan) / g.zoom;
                 g.pan += world * (g.zoom - new_zoom);
                 g.zoom = new_zoom;
             }
         }
-        let center = canvas.center().to_vec2() + g.pan;
-        let to_screen = |p: Vec2, zoom: f32| (p * zoom + center).to_pos2();
+        let (mid, pan) = (canvas.center().to_vec2(), g.pan);
+        let to_screen = move |p: Vec2, zoom: f32| (mid + (p * zoom + pan) * grow).to_pos2();
 
         // Click selects, double-click opens, a click on nothing clears.
         let mut open: Option<(Kind, String)> = None;
@@ -408,8 +429,6 @@ impl Folio {
         let is_lit = |i: usize| lit.as_ref().is_none_or(|s| s.contains(&i));
 
         let painter = ui.painter_at(canvas);
-        painter.rect_filled(canvas, CornerRadius::same(10), pal.panel);
-        painter.rect_stroke(canvas, CornerRadius::same(10), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
 
         // Edges first, then nodes, then labels on top.
         for e in &g.edges {
@@ -491,7 +510,7 @@ impl Folio {
             let r = (n.radius() * g.zoom.sqrt()).max(2.5);
             let top = Pos2::new(c.x - galley.size().x / 2.0, c.y + r + 3.0);
             // A backing of the canvas colour keeps labels clear of lines.
-            painter.rect_filled(Rect::from_min_size(top, galley.size()).expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(3), pal.panel.gamma_multiply(0.85));
+            painter.rect_filled(Rect::from_min_size(top, galley.size()).expand2(Vec2::new(3.0, 1.0)), CornerRadius::same(3), pal.bg.gamma_multiply(0.85));
             painter.galley(top, galley, color);
         }
 
@@ -605,9 +624,11 @@ impl Folio {
         }
         if fit {
             g.want_fit = true;
+            g.moved = false;
         }
         if zoom_by != 1.0 {
-            g.zoom = (g.zoom * zoom_by).clamp(0.2, 4.0);
+            g.moved = true;
+            g.zoom = (g.zoom * zoom_by).clamp(0.1, 4.0);
             g.pan *= zoom_by;
         }
         match open {

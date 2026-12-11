@@ -117,6 +117,7 @@ impl Folio {
                     self.ui_welcome(ui, ctx);
                     return;
                 }
+                self.shelf_transition(ui);
                 if self.lib_layout == LibLayout::Graph && matches!(self.filter, Filter::All) {
                     let mut close = false;
                     ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -130,7 +131,8 @@ impl Folio {
                     ui.add_space(6.0);
                     let r = ui.available_rect_before_wrap();
                     let bottom = bottom_inset(ui.ctx());
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(r.min, Pos2::new(r.right(), r.bottom() - 12.0 - bottom))), |ui| self.ui_graph(ui));
+                    // Edge to edge across; above the system bar at the bottom.
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(r.min, Pos2::new(r.right(), r.bottom() - bottom))), |ui| self.ui_graph(ui, 14.0, 0.0));
                     if close {
                         self.lib_layout = LibLayout::Grouped;
                     }
@@ -1108,6 +1110,9 @@ impl Folio {
 /// something drawn every frame can animate in. Restarts after it has been
 /// off screen.
 pub(super) fn appear(ctx: &egui::Context, id: &str, dur: f64) -> f32 {
+    if super::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) {
+        return 1.0;
+    }
     let key = egui::Id::new((id, "appear"));
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
@@ -1125,7 +1130,7 @@ pub(super) fn appear(ctx: &egui::Context, id: &str, dur: f64) -> f32 {
 /// a little while pressed.
 pub(super) fn wide_button(ui: &mut egui::Ui, pal: &Pal, ic: Option<Icon>, label: &str, fill: Color32, ink: Color32, size: Vec2, strong: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let pressed = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08);
+    let pressed = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), super::motion(0.08));
     let p = ui.painter();
     let r = rect.shrink(pressed * 1.5);
     let radius = CornerRadius::same((r.height() / 2.0).min(255.0) as u8);

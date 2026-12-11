@@ -241,8 +241,8 @@ impl Folio {
             let active = on.as_deref() == Some(t.id.as_str());
             let hov = resp.hovered() || dragging == Some(i);
             // Animated: a tab lifts into place when it becomes the one on screen.
-            let lift = ctx.animate_bool_with_time(egui::Id::new(("tab-on", &t.id)), active, 0.16);
-            let hover = ctx.animate_bool_with_time(egui::Id::new(("tab-hov", &t.id)), hov, 0.12);
+            let lift = ctx.animate_bool_with_time(egui::Id::new(("tab-on", &t.id)), active, super::motion(0.16));
+            let hover = ctx.animate_bool_with_time(egui::Id::new(("tab-hov", &t.id)), hov, super::motion(0.12));
             // Plain text tabs, separated by hairlines. The one on screen is
             // marked by an accent rule along the bar's bottom edge, which
             // draws out from the middle when it is chosen.

@@ -65,7 +65,7 @@ impl Folio {
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
         let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
-        let mut flip_book = false;
+        let (mut flip_book, mut flip_perf) = (false, false);
         let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
         let (mut export, mut import, mut show_data) = (false, false, false);
         #[cfg(feature = "drive")]
@@ -118,6 +118,7 @@ impl Folio {
                         if let Some(i) = choice(ui, &pal, tr("Language"), None, &names, codes.iter().position(|c| *c == self.data.lang)) {
                             lang = Some(codes[i]);
                         }
+                        flip_perf = toggle(ui, &pal, tr("Performance mode"), Some(tr("No animations, for slower devices")), self.data.perf_mode);
 
                         section(ui, &pal, tr("Reading"));
                         let tones = [Tone::Normal, Tone::Sepia, Tone::Night];
@@ -260,6 +261,10 @@ impl Folio {
         }
         if flip_inertia {
             self.data.no_inertia = !self.data.no_inertia;
+            self.save();
+        }
+        if flip_perf {
+            self.data.perf_mode = !self.data.perf_mode;
             self.save();
         }
         if flip_confirm {

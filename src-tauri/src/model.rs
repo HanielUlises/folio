@@ -310,6 +310,9 @@ pub struct AppData {
     /// Turn off the glide after scrolling.
     #[serde(default)]
     pub no_inertia: bool,
+    /// Performance mode: no interface animations (fades, transitions).
+    #[serde(default)]
+    pub perf_mode: bool,
     /// "Continue reading" folded away in the library.
     #[serde(default)]
     pub hide_recent: bool,

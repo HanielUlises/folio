@@ -4,7 +4,7 @@
 
 [package]
 name = "folio-android"
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 publish = false
 
@@ -47,6 +47,11 @@ target_sdk_version = 35
 # grants it from Folio's file browser).
 [[package.metadata.android.uses_permission]]
 name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+# Update checks and Google Drive. Without it Android refuses every socket,
+# which looks like being offline.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
 
 [package.metadata.android.application]
 label = "Folio"

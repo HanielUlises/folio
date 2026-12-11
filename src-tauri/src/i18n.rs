@@ -442,6 +442,8 @@ static ES: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
         ("Restart now", "Reiniciar ahora"),
         ("Downloading the update…", "Descargando la actualización…"),
         ("Couldn't restart Folio", "No se pudo reiniciar Folio"),
+        ("Performance mode", "Modo rendimiento"),
+        ("No animations, for slower devices", "Sin animaciones, para equipos más lentos"),
         ("Close it and open it again.", "Ciérralo y vuelve a abrirlo."),
         ("Folio {v}", "Folio {v}"),
         ("Checking for updates…", "Buscando actualizaciones…"),

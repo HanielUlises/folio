@@ -274,7 +274,7 @@ pub fn draw_drive(p: &Painter, rect: Rect, colored: bool) {
 pub fn button(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32, hover_bg: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     // Hover fades in over a few frames; a press sinks the icon a little.
-    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.1);
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), crate::app::motion(0.1));
     if h > 0.01 {
         ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg.gamma_multiply(h));
     }
@@ -299,8 +299,8 @@ pub fn toggle(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     // Switching on and off eases; so does hover.
-    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, 0.14);
-    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.1);
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, crate::app::motion(0.14));
+    let h = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), crate::app::motion(0.1));
     if h > 0.01 && on < 0.99 {
         ui.painter().rect_filled(rect, egui::CornerRadius::same(6), hover_bg.gamma_multiply(h * (1.0 - on)));
     }

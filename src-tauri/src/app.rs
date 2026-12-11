@@ -136,6 +136,15 @@ const RECENT_SHOWN: usize = 5;
 /// the zoom has been still this long, then re-render once at the final size —
 /// instead of rendering every intermediate step of a pinch or wheel zoom.
 const RERENDER_DELAY: f64 = 0.16;
+/// egui's own animation length (its default), and none in performance mode.
+const ANIM_TIME: f32 = 1.0 / 12.0;
+/// Performance mode is on: helpers without the app at hand skip animations.
+pub(crate) static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An animation's length, or none in performance mode.
+pub(crate) fn motion(secs: f32) -> f32 {
+    if REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { secs }
+}
 /// The same, when the zoom follows the window being resized (fit to width or
 /// page): a hand dragging a window edge pauses often, and each pause must not
 /// set off a round of large renders the next movement throws away.
@@ -613,6 +622,10 @@ struct Reader {
     /// shift when the turn began) back to rest, starting at `book_t0`.
     book_slide0: f32,
     book_t0: f64,
+    /// How far the slide has come (0 to 1). It moves on by each frame's
+    /// time, but never more than a thirtieth of a second at once, so a slow
+    /// frame (the new page loading) can't make it jump at any refresh rate.
+    book_p: f32,
     /// Book layout: wheel travel towards the next turn, when the wheel last
     /// moved, and whether this wheel gesture already turned a page.
     book_wheel: f32,
@@ -644,8 +657,11 @@ pub struct Folio {
     tabs: Vec<tabs::Tab>,
     tabs_restored: bool,
     /// The library view last shown, and when it changed (it fades in).
-    shelf_seen: Option<Filter>,
+    /// The shelf last shown (filter, layout, card width), to animate a change.
+    shelf_seen: Option<(Filter, LibLayout, u32)>,
     shelf_at: f64,
+    /// How far the shelf transition is (1 = settled).
+    shelf_ease: f32,
 
     // simple modal state
     show_new_topic: bool,
@@ -883,6 +899,7 @@ impl Folio {
             tabs_restored: false,
             shelf_seen: None,
             shelf_at: -10.0,
+            shelf_ease: 1.0,
         }
     }
 
@@ -1616,7 +1633,7 @@ impl Folio {
         if fresh {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh || self.peek, 0.18);
+        let t = ctx.animate_bool_with_time(id.with("t"), near || fresh || self.peek, motion(0.18));
         if t <= 0.0 {
             ctx.data_mut(|d| d.remove::<Rect>(id));
             return;
@@ -2055,6 +2072,7 @@ impl Folio {
             book_vel: 0.0,
             book_slide0: 0.0,
             book_t0: -10.0,
+            book_p: 1.0,
             book_wheel: 0.0,
             book_wheel_at: -10.0,
             book_wheel_used: false,
@@ -2380,6 +2398,12 @@ impl eframe::App for Folio {
         #[cfg(debug_assertions)]
         debug_screenshot(ctx);
         let pal = self.pal;
+        // Performance mode: no animations anywhere, egui's own included.
+        REDUCED_MOTION.store(self.data.perf_mode, std::sync::atomic::Ordering::Relaxed);
+        let anim = if self.data.perf_mode { 0.0 } else { ANIM_TIME };
+        if ctx.style().animation_time != anim {
+            ctx.style_mut(|s| s.animation_time = anim);
+        }
         // A narrow desktop window (a laptop turned upright, a window tiled to a
         // third of the screen) gets the touch layout, and widening it brings the
         // desktop one back. The gap between the two widths keeps it from
@@ -2942,18 +2966,7 @@ impl Folio {
                 });
                 ui.add_space(10.0);
 
-                // A new shelf (another topic, tag or view) fades in briefly.
-                let now = ui.input(|i| i.time);
-                if self.shelf_seen.as_ref() != Some(&self.filter) {
-                    let first = self.shelf_seen.is_none();
-                    self.shelf_seen = Some(self.filter.clone());
-                    self.shelf_at = if first { -10.0 } else { now };
-                }
-                let k = ((now - self.shelf_at) / 0.16).clamp(0.0, 1.0) as f32;
-                if k < 1.0 {
-                    ui.multiply_opacity(0.35 + 0.65 * k);
-                    ui.ctx().request_repaint();
-                }
+                self.shelf_transition(ui);
 
                 let pdfs = self.filtered_pdfs();
                 if self.data.pdfs.is_empty() {
@@ -2961,7 +2974,8 @@ impl Folio {
                     return;
                 }
                 if matches!(self.filter, Filter::All) && self.lib_layout == LibLayout::Graph {
-                    self.ui_graph(ui);
+                    // The panel's own margin (16).
+                    self.ui_graph(ui, 16.0, 16.0);
                     return;
                 }
                 if pdfs.is_empty() {
@@ -3001,6 +3015,29 @@ impl Folio {
                     self.save();
                 }
             });
+    }
+
+    /// A new shelf (another topic or tag, another layout, another card size)
+    /// fades in and settles from a few points lower. Costs nothing once it
+    /// has settled, and nothing at all in performance mode. Returns how far
+    /// along it is (0 to 1, eased); the graph uses it to zoom in.
+    fn shelf_transition(&mut self, ui: &mut egui::Ui) -> f32 {
+        let now = ui.input(|i| i.time);
+        let key = (self.filter.clone(), self.lib_layout, self.card_w.round() as u32);
+        if self.shelf_seen.as_ref() != Some(&key) {
+            let first = self.shelf_seen.is_none();
+            self.shelf_seen = Some(key);
+            self.shelf_at = if first || self.data.perf_mode { -10.0 } else { now };
+        }
+        let k = ((now - self.shelf_at) / 0.18).clamp(0.0, 1.0) as f32;
+        let e = 1.0 - (1.0 - k).powi(3);
+        if k < 1.0 {
+            ui.multiply_opacity(0.3 + 0.7 * e);
+            ui.add_space((1.0 - e) * 10.0);
+            ui.ctx().request_repaint();
+        }
+        self.shelf_ease = e;
+        e
     }
 
     /// First-run screen: the wordmark, a line of welcome, and the two ways in.
@@ -3312,8 +3349,8 @@ impl Folio {
         // Hover and selection ease in and out (a few frames each; nothing
         // repaints once they settle).
         let ctx = ui.ctx().clone();
-        let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
-        let on = ctx.animate_bool_with_time(resp.id.with("on"), active, 0.18);
+        let hov = ctx.animate_bool_with_time(resp.id.with("hov"), resp.hovered(), motion(0.12));
+        let on = ctx.animate_bool_with_time(resp.id.with("on"), active, motion(0.18));
         if on > 0.01 {
             // The selected row stands a little off the panel: raised fill,
             // a hairline edge, and an accent mark at its side.
@@ -3347,7 +3384,7 @@ impl Folio {
                 Filter::Topic(id) => egui::Id::new(("fold", id.as_str())),
                 _ => resp.id.with("fold"),
             };
-            let open = ctx.animate_bool_with_time(key, !folded, 0.16);
+            let open = ctx.animate_bool_with_time(key, !folded, motion(0.16));
             icon::draw_turned(p, Icon::ChevronRight, chev, if lit { pal.txt } else { pal.txt_dim }, open * std::f32::consts::FRAC_PI_2);
         }
         let icon_rect = Rect::from_center_size(Pos2::new(left + 15.0 + nudge * 0.5, cy), Vec2::splat(16.0));
@@ -3411,7 +3448,7 @@ impl Folio {
         ui.horizontal(|ui| {
             // The chevron turns as the section opens and closes.
             let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
-            let turn = ui.ctx().animate_bool_with_time(egui::Id::new(("section", label)), open, 0.16);
+            let turn = ui.ctx().animate_bool_with_time(egui::Id::new(("section", label)), open, motion(0.16));
             if cresp.hovered() {
                 ui.painter().rect_filled(cr, CornerRadius::same(5), pal.card);
             }
@@ -3579,7 +3616,7 @@ impl Folio {
         let active = resp.hovered() || popup_open || dragging;
         // Cards rest on a soft shadow and lift a little under the pointer
         // (eased over a few frames; still once settled).
-        let lift = if self.mobile { 0.0 } else { ui.ctx().animate_bool_with_time(resp.id.with("lift"), active, 0.14) };
+        let lift = if self.mobile { 0.0 } else { ui.ctx().animate_bool_with_time(resp.id.with("lift"), active, motion(0.14)) };
         let rect = rect.translate(Vec2::new(0.0, -2.0 * lift));
         for (k, a) in [(1.0_f32, 34.0_f32), (2.5, 18.0), (4.5, 8.0)] {
             let a = a * (0.55 + 0.75 * lift);
@@ -4772,8 +4809,8 @@ impl Folio {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
                 // Icon tabs over a hairline; the chosen one is ruled in the
                 // accent, drawn out from the middle. Changes ease.
-                let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, 0.16);
-                let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.1);
+                let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), active, motion(0.16));
+                let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), motion(0.1));
                 let p = ui.painter();
                 if hov > 0.01 && on < 0.99 {
                     p.rect_filled(rect.shrink2(Vec2::new(2.0, 1.0)), CornerRadius::same(4), pal.card_hov.gamma_multiply(hov * (1.0 - on)));
@@ -4896,8 +4933,8 @@ impl Folio {
                 // Eased: hover, and the section being read (its mark grows
                 // as reading reaches it).
                 let row_id = egui::Id::new(("outline-row", idx));
-                let hov = ui.ctx().animate_bool_with_time(row_id.with("hov"), hovered && (clickable || has_children), 0.1);
-                let on = ui.ctx().animate_bool_with_time(row_id.with("on"), is_active, 0.22);
+                let hov = ui.ctx().animate_bool_with_time(row_id.with("hov"), hovered && (clickable || has_children), motion(0.1));
+                let on = ui.ctx().animate_bool_with_time(row_id.with("on"), is_active, motion(0.22));
                 if on > 0.01 {
                     ui.painter().rect_filled(rect, CornerRadius::same(5), pal.accent.gamma_multiply(0.16 * on));
                     let mark = Rect::from_center_size(Pos2::new(rect.left() + 1.25, rect.center().y), Vec2::new(2.5, rect.height() * on));
@@ -4927,7 +4964,7 @@ impl Folio {
                 let mut text_x = rect.left() + indent;
                 let chev_rect = Rect::from_center_size(Pos2::new(rect.left() + indent + 6.0, rect.center().y), Vec2::splat(14.0));
                 if has_children {
-                    let open = ui.ctx().animate_bool_with_time(row_id.with("open"), !collapsed, 0.16);
+                    let open = ui.ctx().animate_bool_with_time(row_id.with("open"), !collapsed, motion(0.16));
                     icon::draw_turned(&ui.painter().with_clip_rect(rect), Icon::ChevronRight, chev_rect, color.gamma_multiply(0.9), open * std::f32::consts::FRAC_PI_2);
                     text_x = chev_rect.right() + 3.0;
                 }
@@ -4997,6 +5034,10 @@ impl Folio {
             return None;
         }
         let hover = hover?;
+        // Not through a window in front (settings, a menu, a dialog).
+        if ctx.layer_id_at(hover).is_some_and(|l| l.order != egui::Order::Background) {
+            return None;
+        }
         let r = self.reader.as_mut()?;
         if r.page_count == 0 {
             return None;
@@ -6464,7 +6505,10 @@ fn step_zoom(zoom: f32, dir: i32) -> f32 {
 /// Zoom that fits the widest page across the viewport (and, for `Fit::Page`,
 /// the tallest page within its height too).
 fn fit_zoom(r: &Reader, fit: Fit, view: Vec2) -> Option<f32> {
-    let (w, h) = largest_page(r)?;
+    // The book layout fits the pages most of the book is made of: one
+    // odd page (a table turned sideways, a smaller cover) would otherwise
+    // shrink every spread to make room for its size.
+    let (w, h) = if r.book { typical_page(r)? } else { largest_page(r)? };
     // In the book layout, a two-page spread fits as one.
     let w = if r.book && book_two(r, view) { 2.0 * w + BOOK_GAP } else { w };
     Some(fit_size(w, h, fit, view))
@@ -6481,6 +6525,18 @@ fn largest_page(r: &Reader) -> Option<(f32, f32)> {
     (w > 0.0 && h > 0.0).then_some((w, h))
 }
 
+/// The page size most pages have, in points (pages not measured yet count
+/// as the document's default size).
+fn typical_page(r: &Reader) -> Option<(f32, f32)> {
+    let mut counts: HashMap<(i32, i32), u32> = HashMap::new();
+    for slot in &r.pages {
+        let (w, h) = slot.size_pts.unwrap_or(r.default_size);
+        *counts.entry((w.round() as i32, h.round() as i32)).or_default() += 1;
+    }
+    let ((w, h), _) = counts.into_iter().max_by_key(|&(k, c)| (c, k))?;
+    (w > 0 && h > 0).then_some((w as f32, h as f32))
+}
+
 fn fit_size(w: f32, h: f32, fit: Fit, view: Vec2) -> f32 {
     // Leave a margin either side and room for the scrollbar.
     let zw = (view.x - 40.0).max(80.0) / w;
@@ -6494,7 +6550,7 @@ fn fit_size(w: f32, h: f32, fit: Fit, view: Vec2) -> f32 {
 /// Book layout: show two pages side by side when the view is wide enough
 /// that a whole spread is nearly as big as a whole single page would be.
 fn book_two(r: &Reader, view: Vec2) -> bool {
-    let Some((w, h)) = largest_page(r) else { return false };
+    let Some((w, h)) = typical_page(r) else { return false };
     r.page_count > 2 && fit_size(2.0 * w + BOOK_GAP, h, Fit::Page, view) >= 0.9 * fit_size(w, h, Fit::Page, view)
 }
 
@@ -6537,8 +6593,8 @@ fn book_shift(r: &Reader, now: f64) -> f32 {
     if let Some(d) = r.book_drag {
         return d;
     }
-    let t = ((now - r.book_t0) / TURN_SECS).clamp(0.0, 1.0) as f32;
-    let eased = 1.0 - (1.0 - t).powi(3);
+    let _ = now;
+    let eased = 1.0 - (1.0 - r.book_p).powi(3);
     r.book_slide0 * (1.0 - eased)
 }
 
@@ -6548,6 +6604,8 @@ fn book_shift(r: &Reader, now: f64) -> f32 {
 /// view's rectangle.
 #[allow(clippy::too_many_arguments)]
 fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Nav, wheel: (Vec2, Vec2), forced_offset: Option<f32>, viewport: Rect, now: f64) -> Rect {
+    let dt = ui.input(|i| i.unstable_dt).clamp(0.0, 1.0 / 30.0);
+    reader.book_p = (reader.book_p + dt / TURN_SECS as f32).min(1.0);
     let n = reader.page_count;
     let zoom = f.zoom;
     let two = book_two(reader, viewport.size());
@@ -6613,9 +6671,18 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     // view (a page taller than the view scrolls first). Trackpad: one turn
     // per swipe of the fingers; a swipe that scrolled within a tall page
     // doesn't turn it. Neither counts the glide that follows.
-    let (notches, pad) = wheel;
-    let hover = ui.input(|i| i.pointer.hover_pos());
-    if hover.is_some_and(|p| viewport.contains(p)) {
+    let (mut notches, mut pad) = wheel;
+    // A high-resolution wheel (an MX Master, its thumb wheel) or a trackpad
+    // through X11 sends fractions of a notch, many to a gesture. Turning a
+    // page on each raced through the book; they count like trackpad travel
+    // instead: one turn per gesture. A plain wheel's whole notches still
+    // turn a page each.
+    if notches.x.fract() != 0.0 || notches.y.fract() != 0.0 {
+        pad += notches * 50.0;
+        notches = Vec2::ZERO;
+    }
+    // Only over the page itself: not through settings or a menu in front.
+    if ui.rect_contains_pointer(viewport) {
         let n = notches.y + if fits_x { notches.x } else { 0.0 };
         if n < 0.0 && at_bottom {
             turn = 1;
@@ -6701,6 +6768,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         // Slide on from where the finger left the spread.
         reader.book_slide0 = shift;
         reader.book_t0 = now;
+        reader.book_p = 0.0;
         reader.book_press = None;
     } else if let (Some(o), Some(p)) = (pressed_at.or(reader.book_press.take()), released_at) {
         // A flick so quick that no frame saw the finger move (or even down):
@@ -6729,8 +6797,9 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     if let Some(t) = target {
         let shift = book_shift(reader, now);
         reader.book_drag = None;
-        reader.book_slide0 = shift + turn as f32 * pitch;
+        reader.book_slide0 = if crate::app::REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { shift + turn as f32 * pitch };
         reader.book_t0 = now;
+        reader.book_p = 0.0;
         reader.book_stop_glide = true;
         reader.last_scroll_at = now; // shows the page number
         cur = t;
@@ -6813,7 +6882,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
                 let band = (viewport.width() * 0.2).clamp(60.0, 140.0);
                 p.y > viewport.top() && p.y < viewport.bottom() && if dir < 0 { p.x < viewport.left() + band } else { p.x > viewport.right() - band }
             });
-            let t = ctx.animate_bool_with_time(id.with("t"), ok && (near || fresh || f.peek), 0.18);
+            let t = ctx.animate_bool_with_time(id.with("t"), ok && (near || fresh || f.peek), motion(0.18));
             if t <= 0.0 {
                 continue;
             }
@@ -6851,7 +6920,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         f.turn = 0;
         ui.ctx().request_repaint();
     }
-    if reader.book_drag.is_some() || now - reader.book_t0 < TURN_SECS {
+    if reader.book_drag.is_some() || reader.book_p < 1.0 {
         ui.ctx().request_repaint();
     }
     out.inner_rect
