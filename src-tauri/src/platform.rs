@@ -597,6 +597,19 @@ pub fn set_landscape(on: bool) {
     let _ = on;
 }
 
+/// Android: give the launcher icon the accent ("", "teal" or "slate"). It
+/// changes once Folio is left, when the launcher can redraw it.
+pub fn set_launcher_icon(key: &str) {
+    #[cfg(target_os = "android")]
+    android::with_env(|env, act| {
+        let k = env.new_string(key)?;
+        env.call_method(act, "setLauncherIcon", "(Ljava/lang/String;)V", &[jni::objects::JValue::Object(&k)])?;
+        Ok(())
+    });
+    #[cfg(not(target_os = "android"))]
+    let _ = key;
+}
+
 /// Put a file on the clipboard, to paste into a chat, an email or a folder.
 /// False if the system clipboard couldn't take it.
 pub fn copy_file(path: &Path) -> bool {

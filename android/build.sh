@@ -28,7 +28,7 @@ fi
 
 # cargo-apk can't compile Java or declare a content provider, so finish
 # the APK here: build Folio's classes (java/) into classes.dex, add the share
-# provider to the manifest cargo-apk wrote, package the manifest and
+# provider and the launcher entries to the manifest cargo-apk wrote, package the manifest and
 # resources again with it, add the native libraries and the classes, then
 # align and sign.
 BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
@@ -39,8 +39,19 @@ rm -rf "$OUT" && mkdir -p "$OUT/classes"
 javac --release 11 -classpath "$JAR" -d "$OUT/classes" java/com/folio/pdf/*.java
 "$BT/d8" --release --min-api 30 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
 PROVIDER='<provider android:name="com.folio.pdf.ShareProvider" android:authorities="com.folio.pdf.share" android:exported="false" android:grantUriPermissions="true"/>'
-sed "s#</application>#$PROVIDER</application>#" "$APKDIR/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+# The launcher icon follows the accent: the activity isn't in the launcher
+# itself; one alias of it per accent is, each with its icon, and Folio
+# turns on the one matching the accent (FolioActivity.setLauncherIcon).
+LAUNCH='<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>'
+ALIASES=''
+for a in Gold:ic_launcher:true Teal:ic_launcher_teal:false Slate:ic_launcher_slate:false; do
+    n="${a%%:*}"; rest="${a#*:}"; icon="${rest%%:*}"; on="${rest#*:}"
+    ALIASES="$ALIASES<activity-alias android:name=\"com.folio.pdf.Launcher$n\" android:targetActivity=\"com.folio.pdf.FolioActivity\" android:icon=\"@mipmap/$icon\" android:roundIcon=\"@mipmap/$icon\" android:enabled=\"$on\" android:exported=\"true\">$LAUNCH</activity-alias>"
+done
+sed -e "s#$LAUNCH##" -e "s#</application>#$PROVIDER$ALIASES</application>#" "$APKDIR/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 grep -q ShareProvider "$OUT/AndroidManifest.xml"
+# Exactly the three aliases reach the launcher.
+[ "$(grep -o 'category.LAUNCHER' "$OUT/AndroidManifest.xml" | wc -l)" = 3 ]
 "$BT/aapt" package -f -M "$OUT/AndroidManifest.xml" -S res -I "$JAR" -F "$OUT/unsigned.apk"
 ROOT="$PWD"
 (cd "$APKDIR" && zip -q -r "$ROOT/$OUT/unsigned.apk" lib)

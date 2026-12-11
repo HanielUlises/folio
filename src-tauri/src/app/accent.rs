@@ -139,7 +139,8 @@ fn swatch_chip(ui: &mut egui::Ui, pal: &Pal, text: &str, color: Color32, active:
 /// Give the window and taskbar icon the accent, and the launcher's too.
 /// Best effort: the window icon shows on Windows and X11 (macOS and Wayland
 /// keep the installed one); the launcher icon follows on Linux, where Folio
-/// installs it itself (`integrate::launcher_icons`).
+/// installs it itself (`integrate::launcher_icons`), and on Android, which
+/// carries one per accent.
 fn apply_icon(ctx: &egui::Context, key: &str) {
     #[cfg(not(target_os = "android"))]
     {
@@ -168,6 +169,11 @@ pub(super) fn startup_icon(ctx: &egui::Context, key: &str) {
 
 /// Repaint the launcher icons in the accent, off the UI thread.
 fn launcher_icons(key: &str) {
+    // Android ships an icon per accent and shows the one asked for.
+    if cfg!(target_os = "android") {
+        crate::platform::set_launcher_icon(find(key).key);
+        return;
+    }
     // Only Linux has launcher icons Folio installs itself.
     if !cfg!(all(unix, not(any(target_os = "macos", target_os = "android")))) {
         return;
