@@ -26,6 +26,7 @@ pub(super) struct ReaderActions {
     pub book: Option<bool>,
     pub share: bool,
     pub sign: bool,
+    pub refresh: bool,
     /// Enter (true) or leave full screen: a desktop window only.
     pub full: Option<bool>,
 }
@@ -890,7 +891,7 @@ impl Folio {
         if self.drive.browsing {
             return true;
         }
-        self.settings_open || self.intro.is_some() || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+        self.settings_open || self.intro.is_some() || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.card_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
     }
 
     /// Library ⋮: open, add, export, import, Drive and settings.
@@ -944,6 +945,7 @@ impl Folio {
         let (mut open, mut rename, mut remove, mut new_topic, mut new_tag, mut share) = (false, false, false, false, false, false);
         let recent = self.last_read(id) > 0;
         let mut forget = false;
+        let mut refresh = false;
         let mut flip_topic: Option<String> = None;
         let mut flip_tag: Option<String> = None;
         let dismiss = bottom_sheet(ctx, &pal, "m-card-menu", |ui| {
@@ -956,6 +958,7 @@ impl Folio {
             open = sheet_row(ui, &pal, Icon::File, pal.txt, tr("Open"), true).clicked();
             rename = sheet_row(ui, &pal, Icon::Rename, pal.txt, tr("Rename"), true).clicked();
             share = sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked();
+            refresh = sheet_row(ui, &pal, Icon::Refresh, pal.txt, tr("Refresh"), true).clicked();
             if recent {
                 forget = sheet_row(ui, &pal, Icon::Recent, pal.txt, tr("Remove from Continue reading"), true).clicked();
             }
@@ -1002,6 +1005,10 @@ impl Folio {
             self.forget_recent(ctx, &pdf.id);
             close = true;
         }
+        if refresh {
+            self.refresh_docs(ctx, std::slice::from_ref(&pdf.id));
+            close = true;
+        }
         if rename {
             self.start_rename(&pdf);
             close = true;
@@ -1012,7 +1019,7 @@ impl Folio {
             if new_topic {
                 self.show_new_topic = true;
                 self.new_topic_parent = None;
-                self.pending_topic_pdf = Some(pdf.id.clone());
+                self.pending_topic_pdfs = vec![pdf.id.clone()];
             } else {
                 self.show_new_tag = true;
                 self.pending_tag_pdf = Some(pdf.id.clone());
@@ -1020,7 +1027,7 @@ impl Folio {
             close = true;
         }
         if remove {
-            self.confirm = Some(Confirm::RemovePdf(pdf.id.clone()));
+            self.confirm = Some(Confirm::RemovePdfs(vec![pdf.id.clone()]));
             close = true;
         }
         if close || dismiss {
@@ -1099,6 +1106,10 @@ impl Folio {
             }
             if sheet_row(ui, &pal, Icon::Share, pal.txt, tr("Share"), true).clicked() {
                 a.share = true;
+                close = true;
+            }
+            if sheet_row(ui, &pal, Icon::Refresh, pal.txt, tr("Refresh"), true).clicked() {
+                a.refresh = true;
                 close = true;
             }
             if writable && sheet_row(ui, &pal, Icon::Sign, pal.txt, tr("Sign…"), true).clicked() {

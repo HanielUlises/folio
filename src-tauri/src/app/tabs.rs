@@ -28,6 +28,33 @@ enum TabAct {
     Move(usize, usize),
 }
 
+/// Let go of what can be drawn again (pages, previews), stop any search, and
+/// have the reader come back to its page once its file is opened again.
+pub(super) fn rest(worker: &Worker, r: &mut Reader) {
+    if !r.find.done {
+        worker.send(Req::Search { path: r.path.clone(), query: String::new(), gen: r.find.gen + 1 });
+        r.find.sent.clear();
+        r.find.hits.clear();
+        r.find.current = None;
+    }
+    r.find.gen += 1;
+    r.restore_page = Some(r.current_page.max(1));
+    r.page_count = 0;
+    r.pages.clear();
+    r.thumbs.clear();
+    r.thumbs_requested.clear();
+    r.selection = None;
+    r.text_drag = None;
+    r.text_resize = None;
+    r.pending_delete = None;
+    r.scroll_to = None;
+    r.pending_zoom = None;
+    r.open_failed = None;
+    r.view_top = None;
+    r.book_drag = None;
+    r.lever_grab = None;
+}
+
 impl Folio {
     /// Whether the document on screen can be put aside: not while it is
     /// being saved or signed.
@@ -40,28 +67,7 @@ impl Folio {
     pub(super) fn park_reader(&mut self) {
         self.remember_position();
         let Some(mut r) = self.reader.take() else { return };
-        if !r.find.done {
-            self.worker.send(Req::Search { path: r.path.clone(), query: String::new(), gen: r.find.gen + 1 });
-            r.find.sent.clear();
-            r.find.hits.clear();
-            r.find.current = None;
-        }
-        r.find.gen += 1;
-        r.restore_page = Some(r.current_page.max(1));
-        r.page_count = 0;
-        r.pages.clear();
-        r.thumbs.clear();
-        r.thumbs_requested.clear();
-        r.selection = None;
-        r.text_drag = None;
-        r.text_resize = None;
-        r.pending_delete = None;
-        r.scroll_to = None;
-        r.pending_zoom = None;
-        r.open_failed = None;
-        r.view_top = None;
-        r.book_drag = None;
-        r.lever_grab = None;
+        rest(&self.worker, &mut r);
         let id = r.pdf_id.clone();
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.parked = Some(Box::new(r));
