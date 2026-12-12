@@ -299,7 +299,7 @@ pub struct AppData {
     /// UI theme: "dark" (default) or "light".
     #[serde(default)]
     pub theme: String,
-    /// Accent colour: "" for gold (the default), "teal" or "slate".
+    /// Accent colour: "" for gold (the default), "teal", "slate" or "lavender".
     #[serde(default)]
     pub accent: String,
     /// Last reading position per document id.

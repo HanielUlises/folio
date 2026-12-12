@@ -459,10 +459,10 @@ impl Folio {
                     p.rect_filled(rect, CornerRadius::same(12), if resp.is_pointer_button_down_on() { pal.card_hov } else { pal.card });
                     p.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
                     let cover = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(54.0, 76.0));
-                    p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                     if let Some(Cover::Ready(tex)) = self.covers.get(&pdf.id) {
                         paint_cover(p, tex, cover, 4.0, CornerRadius::same(3), &pal);
                     } else {
+                        p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                         icon::draw(p, Icon::File, cover.shrink(13.0), pal.txt_dim);
                     }
                     let x = cover.right() + 12.0;

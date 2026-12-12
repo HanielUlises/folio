@@ -41,8 +41,6 @@ struct Pal {
     txt: Color32,
     txt_dim: Color32,
     page_bg: Color32,
-    /// Lavender behind a cover that isn't shaped like its placeholder (slides).
-    matte: Color32,
     // Live text-selection ribbon (transient), distinct from saved highlight
     // annotations. A translucent Breeze-style selection blue (#3daee9),
     // premultiplied — reads like a native desktop selection, text stays legible.
@@ -65,7 +63,6 @@ impl Pal {
             txt: Color32::from_rgb(0xee, 0xeb, 0xe5),
             txt_dim: Color32::from_rgb(0x8e, 0x8b, 0x86),
             page_bg: Color32::from_rgb(0x21, 0x21, 0x25),
-            matte: Color32::from_rgb(0x7d, 0x6b, 0xae),
             select_fill: Color32::from_rgba_premultiplied(0x19, 0x48, 0x60, 0x69),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -84,7 +81,6 @@ impl Pal {
             txt: Color32::from_rgb(0x1c, 0x1e, 0x22),
             txt_dim: Color32::from_rgb(0x6b, 0x70, 0x78),
             page_bg: Color32::from_rgb(0xe4, 0xe6, 0xea),
-            matte: Color32::from_rgb(0xb3, 0xa3, 0xdb),
             select_fill: Color32::from_rgba_premultiplied(0x2c, 0x6f, 0x99, 0x55),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -103,7 +99,6 @@ impl Pal {
             txt: Color32::from_rgb(0x33, 0x2c, 0x22),
             txt_dim: Color32::from_rgb(0x78, 0x70, 0x62),
             page_bg: Color32::from_rgb(0xe7, 0xe1, 0xd4),
-            matte: Color32::from_rgb(0xb0, 0x9f, 0xd0),
             select_fill: Color32::from_rgba_premultiplied(0x2c, 0x6f, 0x99, 0x55),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -3456,10 +3451,10 @@ impl Folio {
                 p.rect_stroke(rect, CornerRadius::same(10), if chosen { Stroke::new(2.0_f32, pal.accent) } else { Stroke::new(1.0_f32, if hov { pal.accent.gamma_multiply(0.6) } else { pal.border }) }, egui::StrokeKind::Inside);
                 // small cover
                 let cover = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(51.0, 72.0));
-                p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                 if let Some(Cover::Ready(tex)) = self.covers.get(&pdf.id) {
                     paint_cover(p, tex, cover, 4.0, CornerRadius::same(3), &pal);
                 } else {
+                    p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                     icon::draw(p, Icon::File, cover.shrink(12.0), pal.txt_dim);
                 }
                 p.rect_stroke(cover, CornerRadius::same(3), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Outside);
@@ -8346,13 +8341,13 @@ fn fit_cover(size: Vec2, area: Rect, pad: f32) -> (Rect, Rect) {
     (Rect::from_center_size(area.center(), size * s), whole)
 }
 
-/// Draw a cover in its placeholder, on the lavender matte if it doesn't fill it.
+/// Draw a cover in its placeholder, on a plain background if it doesn't fill it.
 fn paint_cover(p: &egui::Painter, tex: &TextureHandle, area: Rect, pad: f32, radius: CornerRadius, pal: &Pal) {
     let (page, uv) = fit_cover(tex.size_vec2(), area, pad);
     let radius = if page == area {
         radius
     } else {
-        p.rect_filled(area, radius, pal.matte);
+        p.rect_filled(area, radius, pal.page_bg);
         CornerRadius::same(2)
     };
     p.add(egui::epaint::RectShape::filled(page, radius, Color32::WHITE).with_texture(tex.id(), uv));
@@ -8600,8 +8595,6 @@ mod book_tests {
         out
     }
 
-    /// The zoom's glide gets there, never past it, at the same pace at any
-    /// refresh rate.
     #[test]
     fn covers_keep_their_shape() {
         let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(141.4, 200.0));
@@ -8615,6 +8608,8 @@ mod book_tests {
         }
     }
 
+    /// The zoom's glide gets there, never past it, at the same pace at any
+    /// refresh rate.
     #[test]
     fn zoom_glides_evenly() {
         let run = |from: f32, to: f32, fps: f32, secs: f32| {

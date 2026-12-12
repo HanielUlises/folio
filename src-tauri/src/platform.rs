@@ -597,7 +597,7 @@ pub fn set_landscape(on: bool) {
     let _ = on;
 }
 
-/// Android: give the launcher icon the accent ("", "teal" or "slate"). It
+/// Android: give the launcher icon the accent ("", "teal", "slate" or "lavender"). It
 /// changes once Folio is left, when the launcher can redraw it.
 pub fn set_launcher_icon(key: &str) {
     #[cfg(target_os = "android")]
