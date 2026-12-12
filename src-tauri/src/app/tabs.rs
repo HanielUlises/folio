@@ -49,6 +49,7 @@ pub(super) fn rest(worker: &Worker, r: &mut Reader) {
     r.pending_delete = None;
     r.scroll_to = None;
     r.pending_zoom = None;
+    r.glide = None;
     r.open_failed = None;
     r.view_top = None;
     r.book_drag = None;

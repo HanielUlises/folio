@@ -150,6 +150,11 @@ const RECENT_SHOWN: usize = 5;
 /// the zoom has been still this long, then re-render once at the final size —
 /// instead of rendering every intermediate step of a pinch or wheel zoom.
 const RERENDER_DELAY: f64 = 0.16;
+/// How fast the zoom closes in on where it's going (1/s): after a button or
+/// a key, a wheel notch, and a trackpad pinch (which stays near the fingers).
+const GLIDE_STEP: f32 = 14.0;
+const GLIDE_WHEEL: f32 = 18.0;
+const GLIDE_PINCH: f32 = 32.0;
 /// EPUB type sizes the Aa buttons step through (1 is normal).
 const TYPE_SIZES: &[f32] = &[0.75, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0];
 /// egui's own animation length (its default), and none in performance mode.
@@ -600,6 +605,8 @@ struct Reader {
     /// Zoom requested by the toolbar or keyboard, applied (anchored at the
     /// viewport centre) on the next layout pass.
     pending_zoom: Option<f32>,
+    /// The zoom on its way somewhere (see `ZoomGlide`).
+    glide: Option<ZoomGlide>,
     zoom_changed_at: f64,
     /// Page to return to once page sizes are known (restored position).
     restore_page: Option<u32>,
@@ -1816,6 +1823,7 @@ impl Folio {
     pub(super) fn set_book(&mut self, on: bool) {
         if let Some(r) = self.reader.as_mut() {
             r.book = on;
+            r.glide = None;
             r.fit = Some(if on { Fit::Page } else { Fit::Width });
             r.scroll_to = Some((r.current_page.max(1), 0.0));
             r.book_drag = None;
@@ -2173,6 +2181,7 @@ impl Folio {
                 None
             },
             pending_zoom: None,
+            glide: None,
             zoom_changed_at: 0.0,
             restore_page: pos.map(|p| p.page).filter(|&p| p > 1),
             flow: crate::doc::Kind::by_name(std::path::Path::new(&path_for_kind)) == Some(crate::doc::Kind::Epub),
@@ -4883,7 +4892,7 @@ impl Folio {
                 fit_set = Some(Fit::Width);
             }
             if zoom_step != 0 {
-                zoom_set = Some(step_zoom(r.zoom, zoom_step));
+                zoom_set = Some(step_zoom(r.glide.map_or(r.zoom, |g| g.to), zoom_step));
             }
             if let Some(z) = zoom_set {
                 r.fit = None;
@@ -4891,6 +4900,9 @@ impl Folio {
             }
             if let Some(f) = fit_set {
                 r.fit = Some(f);
+                // Where to is worked out with the pages, from the view.
+                glide_to(r, r.zoom, Vec2::ZERO, GLIDE_STEP, now);
+                r.glide.as_mut().expect("just set").fit = true;
             }
             if rot_step != 0 {
                 r.rotate(rot_step);
@@ -5339,10 +5351,14 @@ impl Folio {
         // A pinch zooms about the point between the fingers (the pointer
         // follows only the first of them), and the page follows the fingers
         // as they move together, so what was under them stays under them.
-        let (zoom_delta, hover, pan) = ctx.input(|i| match i.multi_touch() {
-            Some(m) => (i.zoom_delta(), Some(m.center_pos), m.translation_delta),
-            None => (i.zoom_delta(), i.pointer.hover_pos(), Vec2::ZERO),
+        let (zoom_delta, hover, pan, touch) = ctx.input(|i| match i.multi_touch() {
+            Some(m) => (i.zoom_delta(), Some(m.center_pos), m.translation_delta, true),
+            None => (i.zoom_delta(), i.pointer.hover_pos(), Vec2::ZERO, false),
         });
+        // A pinch on a trackpad, as opposed to Ctrl and the wheel.
+        let pinch = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
+        #[cfg(target_os = "linux")]
+        let pinch = pinch || self.pinch_factor != 1.0;
         // On Linux, egui's zoom_delta is always 1.0 for a trackpad pinch (winit
         // never delivers the gesture), so fold in the factor our libinput reader
         // captured. On other platforms this is a no-op (field absent).
@@ -5374,6 +5390,14 @@ impl Folio {
         let anchor_x = (from.x - viewport.left()).clamp(0.0, viewport.width());
         let zoomed = if zooms {
             r.fit = None; // a manual zoom ends fit-to-window
+            if !touch {
+                // Wheel notches and pinch updates come unevenly: glide after
+                // them. (Fingers on the screen are followed exactly, below.)
+                let from = r.glide.map_or(r.zoom, |g| g.to);
+                glide_to(r, from * zoom_delta, Vec2::new(anchor_x, anchor), if pinch { GLIDE_PINCH } else { GLIDE_WHEEL }, now);
+                return None;
+            }
+            r.glide = None;
             zoom_to(r, r.zoom * zoom_delta, anchor, anchor_x, viewport.width(), now)
         } else {
             None
@@ -5471,14 +5495,18 @@ impl Folio {
 
         // Explicit zoom (toolbar / keyboard), anchored at the viewport centre.
         if let Some(z) = reader.pending_zoom.take() {
-            if let Some(off) = zoom_to(reader, z, viewport.height() * 0.5, viewport.width() * 0.5, viewport.width(), now) {
+            glide_to(reader, z, viewport.size() * 0.5, GLIDE_STEP, now);
+        }
+        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        if reader.glide.is_some_and(|g| !g.fit) {
+            if let Some(off) = glide_step(reader, viewport.width(), dt, now) {
                 forced_offset = Some(off);
             }
         }
         // A phone's book layout fits the whole page to the screen and holds
         // it there: it zooms in, never out past the fit, and a pinch back
         // to the fit (or past it) settles on the fit again.
-        if mobile && reader.book && reader.fit != Some(Fit::Page) {
+        if mobile && reader.book && reader.fit != Some(Fit::Page) && reader.glide.is_none() {
             if let Some(z) = fit_zoom(reader, Fit::Page, viewport.size()) {
                 let (pinching, dt) = ctx.input(|i| (i.multi_touch().is_some(), i.stable_dt.min(0.1)));
                 if reader.zoom < z * 1.0005 {
@@ -5497,7 +5525,13 @@ impl Folio {
         // Fit modes follow the window: re-fit whenever the viewport changes.
         if let Some(fit) = reader.fit {
             if let Some(z) = fit_zoom(reader, fit, viewport.size()) {
-                if (z - reader.zoom).abs() > 0.002 {
+                if let Some(g) = reader.glide.as_mut().filter(|g| g.fit) {
+                    g.to = z;
+                    g.at = Vec2::new(viewport.width() * 0.5, 0.0);
+                    if let Some(off) = glide_step(reader, viewport.width(), dt, now) {
+                        forced_offset = Some(off);
+                    }
+                } else if (z - reader.zoom).abs() > 0.002 {
                     if let Some(off) = zoom_to(reader, z, 0.0, viewport.width() * 0.5, viewport.width(), now) {
                         forced_offset = Some(off);
                         if resized {
@@ -5506,6 +5540,9 @@ impl Folio {
                     }
                 }
             }
+        }
+        if reader.glide.is_some() {
+            ctx.request_repaint();
         }
         // Keyboard page navigation becomes a jump target.
         if let Some(g) = nav.goto.filter(|g| !(reader.book && matches!(g, Goto::Prev | Goto::Next))) {
@@ -5557,6 +5594,7 @@ impl Folio {
             ppp,
             max_side,
             zoom,
+            goal_zoom: reader.glide.map_or(zoom, |g| g.to),
             tool,
             path: &path,
             hl_color: &hl_color,
@@ -5918,6 +5956,9 @@ struct PageFrame<'a> {
     ppp: f32,
     max_side: f32,
     zoom: f32,
+    /// Where the zoom is going (`zoom` itself once there): pages are drawn
+    /// for this one, not for the steps on the way.
+    goal_zoom: f32,
     tool: ReaderTool,
     path: &'a str,
     hl_color: &'a str,
@@ -6137,17 +6178,18 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // scale) so one bitmap pixel maps to one screen pixel.
     let ideal_scale = zoom * ppp;
     let target = page_scale(w_pts, h_pts, ideal_scale, f.max_side);
+    let goal = page_scale(w_pts, h_pts, f.goal_zoom * ppp, f.max_side);
     if visible || f.prefetch_zone.intersects(shown_rect) {
-        let stale = (slot.rendered_scale - target).abs() > 1e-3;
-        let unrequested = (slot.requested_scale - target).abs() > 1e-3;
+        let stale = (slot.rendered_scale - goal).abs() > 1e-3;
+        let unrequested = (slot.requested_scale - goal).abs() > 1e-3;
         if slot.texture.is_none() || stale {
             if !unrequested {
                 // already on its way
             } else if f.zoom_settled || (slot.texture.is_none() && visible) {
                 // (While the zoom moves, only a blank page in view is drawn
                 // straight away; pages ahead wait for the final size.)
-                f.requests.push(Req::Render { path: f.path.to_string(), page: idx, scale: target, prefetch: !visible, tone: f.tone });
-                slot.requested_scale = target;
+                f.requests.push(Req::Render { path: f.path.to_string(), page: idx, scale: goal, prefetch: !visible, tone: f.tone });
+                slot.requested_scale = goal;
             } else {
                 // Showing a stretched bitmap: re-render once the zoom settles.
                 let wait = RERENDER_DELAY - f.since_zoom;
@@ -6960,6 +7002,53 @@ const LINK_SLOP: f32 = 10.0;
 const COMPACT_IN: f32 = 700.0;
 /// …and above this one it goes back to the desktop layout.
 const COMPACT_OUT: f32 = 760.0;
+
+/// A zoom on its way: each frame covers part of what's left, the same share
+/// of the way whatever the screen's refresh rate.
+#[derive(Clone, Copy)]
+struct ZoomGlide {
+    to: f32,
+    /// The spot of the view (from its top left) that stays put.
+    at: Vec2,
+    rate: f32,
+    /// Going to what the fit asks for, which may change on the way.
+    fit: bool,
+}
+
+impl ZoomGlide {
+    /// The zoom after `dt` seconds more. Even steps in proportion, not in
+    /// percent, are what looks even.
+    fn next(&self, zoom: f32, dt: f32) -> f32 {
+        let left = (self.to / zoom).ln();
+        let now = left * (-dt.max(1e-4) * self.rate).exp();
+        if now.abs() < 0.0004 {
+            self.to
+        } else {
+            self.to * (-now).exp()
+        }
+    }
+}
+
+/// Send the zoom to `to`, gliding (at once in performance mode).
+fn glide_to(r: &mut Reader, to: f32, at: Vec2, rate: f32, now: f64) {
+    r.glide = Some(ZoomGlide { to: to.clamp(ZOOM_MIN, ZOOM_MAX), at, rate: if motion(1.0) > 0.0 { rate } else { f32::INFINITY }, fit: false });
+    r.zoom_changed_at = now;
+}
+
+/// One frame of the glide. Returns the scroll offset to force, if it moved.
+fn glide_step(r: &mut Reader, view_w: f32, dt: f32, now: f64) -> Option<f32> {
+    let g = r.glide?;
+    let next = g.next(r.zoom, dt);
+    if next == g.to {
+        r.glide = None;
+    }
+    // Pages are drawn again from when the goal last changed, not from the
+    // last frame of the way there.
+    let since = r.zoom_changed_at;
+    let off = zoom_to(r, next, g.at.y, g.at.x, view_w, now);
+    r.zoom_changed_at = since;
+    off
+}
 
 fn zoom_to(r: &mut Reader, new: f32, anchor: f32, anchor_x: f32, view_w: f32, now: f64) -> Option<f32> {
     let new = new.clamp(ZOOM_MIN, ZOOM_MAX);
@@ -8451,6 +8540,27 @@ mod book_tests {
         assert_eq!(back, 1);
         assert_eq!(steps, out.len(), "back and forth visit the same spreads");
         out
+    }
+
+    /// The zoom's glide gets there, never past it, at the same pace at any
+    /// refresh rate.
+    #[test]
+    fn zoom_glides_evenly() {
+        let run = |from: f32, to: f32, fps: f32, secs: f32| {
+            let g = ZoomGlide { to, at: Vec2::ZERO, rate: GLIDE_STEP, fit: false };
+            let mut z = from;
+            for _ in 0..(secs * fps).round() as usize {
+                let n = g.next(z, 1.0 / fps);
+                assert!((n - z) * (to - from) >= 0.0 && (to - n) * (to - from) >= 0.0);
+                z = n;
+            }
+            z
+        };
+        assert!((run(1.0, 2.0, 60.0, 0.1) - run(1.0, 2.0, 120.0, 0.1)).abs() < 1e-3);
+        assert_eq!(run(1.0, 2.0, 60.0, 0.6), 2.0);
+        assert_eq!(run(4.0, 0.5, 60.0, 0.8), 0.5);
+        let g = ZoomGlide { to: 2.0, at: Vec2::ZERO, rate: f32::INFINITY, fit: false };
+        assert_eq!(g.next(1.0, 1.0 / 60.0), 2.0);
     }
 
     #[test]
