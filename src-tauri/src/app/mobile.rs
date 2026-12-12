@@ -461,7 +461,7 @@ impl Folio {
                     let cover = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(54.0, 76.0));
                     p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                     if let Some(Cover::Ready(tex)) = self.covers.get(&pdf.id) {
-                        p.image(tex.id(), cover, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        paint_cover(p, tex, cover, 4.0, CornerRadius::same(3), &pal);
                     } else {
                         icon::draw(p, Icon::File, cover.shrink(13.0), pal.txt_dim);
                     }

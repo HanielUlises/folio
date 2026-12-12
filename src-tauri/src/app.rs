@@ -41,6 +41,8 @@ struct Pal {
     txt: Color32,
     txt_dim: Color32,
     page_bg: Color32,
+    /// Lavender behind a cover that isn't shaped like its placeholder (slides).
+    matte: Color32,
     // Live text-selection ribbon (transient), distinct from saved highlight
     // annotations. A translucent Breeze-style selection blue (#3daee9),
     // premultiplied — reads like a native desktop selection, text stays legible.
@@ -63,6 +65,7 @@ impl Pal {
             txt: Color32::from_rgb(0xee, 0xeb, 0xe5),
             txt_dim: Color32::from_rgb(0x8e, 0x8b, 0x86),
             page_bg: Color32::from_rgb(0x21, 0x21, 0x25),
+            matte: Color32::from_rgb(0x7d, 0x6b, 0xae),
             select_fill: Color32::from_rgba_premultiplied(0x19, 0x48, 0x60, 0x69),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -81,6 +84,7 @@ impl Pal {
             txt: Color32::from_rgb(0x1c, 0x1e, 0x22),
             txt_dim: Color32::from_rgb(0x6b, 0x70, 0x78),
             page_bg: Color32::from_rgb(0xe4, 0xe6, 0xea),
+            matte: Color32::from_rgb(0xb3, 0xa3, 0xdb),
             select_fill: Color32::from_rgba_premultiplied(0x2c, 0x6f, 0x99, 0x55),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -99,6 +103,7 @@ impl Pal {
             txt: Color32::from_rgb(0x33, 0x2c, 0x22),
             txt_dim: Color32::from_rgb(0x78, 0x70, 0x62),
             page_bg: Color32::from_rgb(0xe7, 0xe1, 0xd4),
+            matte: Color32::from_rgb(0xb0, 0x9f, 0xd0),
             select_fill: Color32::from_rgba_premultiplied(0x2c, 0x6f, 0x99, 0x55),
             on_accent: Color32::BLACK,
             swatch: "#d4a843",
@@ -3453,7 +3458,7 @@ impl Folio {
                 let cover = Rect::from_min_size(rect.min + Vec2::new(10.0, 10.0), Vec2::new(51.0, 72.0));
                 p.rect_filled(cover, CornerRadius::same(3), Color32::WHITE);
                 if let Some(Cover::Ready(tex)) = self.covers.get(&pdf.id) {
-                    p.image(tex.id(), cover, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    paint_cover(p, tex, cover, 4.0, CornerRadius::same(3), &pal);
                 } else {
                     icon::draw(p, Icon::File, cover.shrink(12.0), pal.txt_dim);
                 }
@@ -3890,7 +3895,7 @@ impl Folio {
             Some(Cover::Ready(tex)) => {
                 // Rounded at the top to sit inside the card's corners.
                 let r = CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 };
-                egui::Image::from_texture(egui::load::SizedTexture::from_handle(tex)).corner_radius(r).paint_at(ui, cover_rect.shrink(1.0));
+                paint_cover(&p, tex, cover_rect.shrink(1.0), w * 0.07, r, &pal);
             }
             Some(Cover::Failed) => {
                 icon::draw(&p, Icon::File, Rect::from_center_size(cover_rect.center(), Vec2::splat(34.0)), pal.txt_dim.gamma_multiply(0.7));
@@ -8323,6 +8328,36 @@ fn dialog_buttons_ex(ui: &mut egui::Ui, pal: &Pal, primary: &str, enabled: bool,
     (ok, cancel)
 }
 
+/// Where a cover of `size` goes in its placeholder, and which part of it
+/// shows, never stretched. A page about the placeholder's shape (A4, Letter)
+/// fills it, losing a sliver of margin; any other (slides, square or very tall
+/// pages) is shown whole, centred, at least `pad` from every edge.
+fn fit_cover(size: Vec2, area: Rect, pad: f32) -> (Rect, Rect) {
+    let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    let size = size.max(Vec2::splat(1.0));
+    // Over 1: the page is wider than the placeholder.
+    let k = (size.x / size.y) / (area.width() / area.height());
+    if (0.88..=1.14).contains(&k) {
+        let shown = Vec2::new((1.0 / k).min(1.0), k.min(1.0));
+        return (area, Rect::from_center_size(whole.center(), shown));
+    }
+    let room = area.shrink(pad);
+    let s = (room.width() / size.x).min(room.height() / size.y);
+    (Rect::from_center_size(area.center(), size * s), whole)
+}
+
+/// Draw a cover in its placeholder, on the lavender matte if it doesn't fill it.
+fn paint_cover(p: &egui::Painter, tex: &TextureHandle, area: Rect, pad: f32, radius: CornerRadius, pal: &Pal) {
+    let (page, uv) = fit_cover(tex.size_vec2(), area, pad);
+    let radius = if page == area {
+        radius
+    } else {
+        p.rect_filled(area, radius, pal.matte);
+        CornerRadius::same(2)
+    };
+    p.add(egui::epaint::RectShape::filled(page, radius, Color32::WHITE).with_texture(tex.id(), uv));
+}
+
 /// Shorten `s` with a trailing "…" so it fits in `max_w` points when drawn in
 /// `font` — measured, unlike a character count, so wide letters or CJK text
 /// never spill out of their box. Layouts are cached by egui, so repeating this
@@ -8567,6 +8602,19 @@ mod book_tests {
 
     /// The zoom's glide gets there, never past it, at the same pace at any
     /// refresh rate.
+    #[test]
+    fn covers_keep_their_shape() {
+        let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(141.4, 200.0));
+        for size in [(595.0, 842.0), (612.0, 792.0), (1600.0, 900.0), (400.0, 300.0), (500.0, 500.0), (200.0, 900.0)] {
+            let (page, uv) = fit_cover(Vec2::new(size.0, size.1), area, 10.0);
+            let shown = (uv.width() * size.0) / (uv.height() * size.1);
+            assert!((page.width() / page.height() - shown).abs() < 0.01, "{size:?} is stretched");
+            let fills = size.0 < 620.0 && size.1 > 790.0 && size.1 < 850.0;
+            assert_eq!(page == area, fills, "{size:?}");
+            assert!(fills || area.shrink(9.9).contains_rect(page), "{size:?} has no padding");
+        }
+    }
+
     #[test]
     fn zoom_glides_evenly() {
         let run = |from: f32, to: f32, fps: f32, secs: f32| {
