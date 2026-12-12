@@ -992,7 +992,7 @@ impl Folio {
                         let (sw, sh) = super::rotate::shown_size((tw as f32, th as f32), turn);
                         let s = (area.width() / sw).min(area.height() / sh);
                         let pr = Rect::from_center_size(area.center(), Vec2::new(sw * s, sh * s));
-                        super::rotate::paint_image(p, tex.id(), pr, turn);
+                        super::rotate::paint_image(p, tex.id(), pr, turn, true);
                         p.rect_stroke(pr, CornerRadius::ZERO, Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Outside);
                     } else {
                         p.rect_filled(area.shrink(10.0), CornerRadius::same(2), pal.panel);

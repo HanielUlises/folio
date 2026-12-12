@@ -2530,6 +2530,11 @@ impl eframe::App for Folio {
                 ctx.request_repaint();
             }
         } else {
+            // Fingers pinching a trackpad also slide a little: that's not a
+            // scroll.
+            if self.reader.as_ref().and_then(|r| r.glide).is_some_and(|g| g.rate == GLIDE_PINCH) {
+                raw_input.events.retain(|e| !matches!(e, egui::Event::MouseWheel { modifiers, .. } if !modifiers.command && !modifiers.ctrl));
+            }
             // Note the wheel before the glide turns notches into a stream
             // of small steps.
             let (mut notches, mut pad) = (Vec2::ZERO, Vec2::ZERO);
@@ -5380,6 +5385,10 @@ impl Folio {
         if ctx.layer_id_at(hover).is_some_and(|l| l.order != egui::Order::Background) {
             return None;
         }
+        if zooms && !touch {
+            // A scroll still gliding would drag the page off the spot.
+            self.kinetic.stop();
+        }
         let r = self.reader.as_mut()?;
         if r.page_count == 0 {
             return None;
@@ -5638,10 +5647,11 @@ impl Folio {
             // The book layout handles its own jumps.
         } else if let Some((target, y_pts)) = reader.scroll_to.take() {
             let n = (target.saturating_sub(1) as usize).min(reader.pages.len());
-            let mut y = TOP_PAD; // matches the top padding added before the first page
+            let mut y = TOP_PAD as f64; // matches the top padding added before the first page
             for i in 0..n {
-                y += reader.shown_size(i).1 * zoom + PAGE_GAP;
+                y += reader.shown_size(i).1 as f64 * zoom as f64 + PAGE_GAP as f64;
             }
+            let y = y as f32;
             // The spot is on the page as it is: upside down it's measured
             // from the bottom; on its side, the page's top will do.
             let y_pts = match reader.turn() {
@@ -5704,24 +5714,32 @@ impl Folio {
                 f.prefetch_zone = clip.expand2(Vec2::new(0.0, clip.height()));
                 f.keep_zone = clip.expand2(Vec2::new(0.0, clip.height() * 3.0));
                 let col_w = ui.available_width().max(widest);
+                let column_id = ui.id().with("page");
                 ui.allocate_ui_with_layout(Vec2::new(col_w, ui.available_height()), egui::Layout::top_down(egui::Align::Center), |ui| {
                     ui.set_min_width(col_w);
                     // Zero egui's automatic item-spacing so the page column's
                     // layout advance is exactly `height*zoom + PAGE_GAP` per page —
                     // matching the jump-to-page and zoom-anchor math.
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.add_space(TOP_PAD);
+                    // Each page is put exactly where the math says. Laid out
+                    // one after another, egui rounds every page's place a
+                    // little, differently at each zoom; hundreds of pages in
+                    // that adds up to several points, and a zoom shook.
+                    let total = TOP_PAD as f64 + (0..page_count as usize).map(|i| reader.shown_size(i).1 as f64 * zoom as f64 + PAGE_GAP as f64).sum::<f64>();
+                    let (column, _) = ui.allocate_exact_size(Vec2::new(col_w, total as f32), Sense::hover());
+                    let mut y = TOP_PAD as f64;
                     for idx in 0..page_count {
                         let (w_pts, h_pts) = reader.shown_size(idx as usize);
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w_pts * zoom, h_pts * zoom), page_sense(tool));
+                        let size = Vec2::new(w_pts * zoom, h_pts * zoom);
+                        let rect = Rect::from_min_size(Pos2::new(column.center().x - size.x / 2.0, (column.top() as f64 + y) as f32), size);
+                        y += h_pts as f64 * zoom as f64 + PAGE_GAP as f64;
+                        let resp = ui.interact(rect, column_id.with(idx), page_sense(tool));
                         // Current page = the first one reaching past the reading line.
                         if !first_visible_set && rect.bottom() > ref_line {
                             top_visible_page = idx + 1;
                             first_visible_set = true;
                         }
                         draw_page(ui, &mut f, reader, idx, rect, resp);
-
-                        ui.add_space(PAGE_GAP);
                     }
                 });
             });
@@ -6214,7 +6232,9 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     // at a fractional position is resampled by the GPU, which
     // smears thin text strokes — the main source of blur at
     // ordinary zoom levels (smooth scrolling ends on fractions).
-    let min = Pos2::new((shown_rect.min.x * ppp).round() / ppp, (shown_rect.min.y * ppp).round() / ppp);
+    // Not while the zoom moves: stepping from pixel to pixel would shake.
+    let moving = f.goal_zoom != zoom || !f.zoom_settled;
+    let min = if moving { shown_rect.min } else { Pos2::new((shown_rect.min.x * ppp).round() / ppp, (shown_rect.min.y * ppp).round() / ppp) };
     let exact = slot.texture.as_ref().filter(|_| {
         (slot.rendered_scale - target).abs() <= 1e-3 && (target - ideal_scale).abs() <= 1e-3
     });
@@ -6232,9 +6252,9 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
     if f.page_shadow {
         p.rect_filled(page_rect.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(46));
     }
-    p.rect_filled(page_rect, CornerRadius::ZERO, f.paper);
+    p.add(egui::epaint::RectShape::filled(page_rect, CornerRadius::ZERO, f.paper).with_round_to_pixels(!moving));
     if let Some(tex) = &slot.texture {
-        rotate::paint_image(&p, tex.id(), page_rect, q);
+        rotate::paint_image(&p, tex.id(), page_rect, q, !moving);
     } else {
         p.text(page_rect.center(), egui::Align2::CENTER_CENTER, "…", egui::FontId::proportional(18.0), pal.txt_dim);
     }
@@ -6827,7 +6847,7 @@ fn side_pages(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, tone: Tone) -> Vec<R
             p.rect_filled(img.translate(Vec2::new(0.0, 1.5)).expand(1.0), CornerRadius::same(3), Color32::from_black_alpha(50));
             p.rect_filled(img, CornerRadius::ZERO, Color32::from_rgb(pr, pg, pb));
             if let Some(tex) = r.thumbs.get(&idx) {
-                rotate::paint_image(p, tex.id(), img, q);
+                rotate::paint_image(p, tex.id(), img, q, true);
             }
             if current {
                 p.rect_stroke(img.expand(2.5), CornerRadius::same(4), Stroke::new(2.0_f32, pal.accent), egui::StrokeKind::Middle);
@@ -6966,29 +6986,32 @@ fn page_scale(w_pts: f32, h_pts: f32, ideal: f32, max_side: f32) -> f32 {
 /// the same height in the viewport. Pages scale with zoom but the top pad and
 /// inter-page gaps do not, so a flat multiply would drift deep in a long book.
 fn remap_offset(r: &Reader, old: f32, new: f32, anchor: f32) -> f32 {
-    let target = r.scroll_offset + anchor;
     if r.book {
-        return (target * (new / old) - anchor).max(0.0);
+        return ((r.scroll_offset + anchor) * (new / old) - anchor).max(0.0);
     }
-    let (mut y_old, mut y_new) = (TOP_PAD, TOP_PAD);
+    // In f64: hundreds of pages of f32 sums would be off by a point or so.
+    let (old, new, anchor) = (old as f64, new as f64, anchor as f64);
+    let (pad, gap) = (TOP_PAD as f64, PAGE_GAP as f64);
+    let target = r.scroll_offset as f64 + anchor;
+    let (mut y_old, mut y_new) = (pad, pad);
     let mut mapped = None;
     for i in 0..r.pages.len() {
-        let (_, h) = r.shown_size(i);
+        let h = r.shown_size(i).1 as f64;
         let (po, pn) = (h * old, h * new);
         if target < y_old + po {
             let frac = if po > 0.0 { (target - y_old).max(0.0) / po } else { 0.0 };
             mapped = Some(y_new + frac * pn);
             break;
         }
-        if target < y_old + po + PAGE_GAP {
+        if target < y_old + po + gap {
             mapped = Some(y_new + pn + (target - y_old - po)); // inside a fixed gap
             break;
         }
-        y_old += po + PAGE_GAP;
-        y_new += pn + PAGE_GAP;
+        y_old += po + gap;
+        y_new += pn + gap;
     }
     let content_new = mapped.unwrap_or_else(|| target * (new / old));
-    (content_new - anchor).max(0.0)
+    (content_new - anchor).max(0.0) as f32
 }
 
 /// Change the zoom keeping the content at `anchor` (px below the viewport

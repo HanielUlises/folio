@@ -98,9 +98,10 @@ impl Turn {
 }
 
 /// Paint a page bitmap into `rect` (the page on screen) turned by `q`.
-pub(super) fn paint_image(p: &egui::Painter, tex: egui::TextureId, rect: Rect, q: Quarter) {
+/// `snap` puts its edges on whole pixels (sharp at rest, shaky in motion).
+pub(super) fn paint_image(p: &egui::Painter, tex: egui::TextureId, rect: Rect, q: Quarter, snap: bool) {
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    if q.is_multiple_of(4) {
+    if q.is_multiple_of(4) && snap {
         p.image(tex, rect, uv, Color32::WHITE);
         return;
     }
