@@ -74,6 +74,9 @@ fn extracted_pdfium_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// Files this big are read from disk as needed, not held in memory.
+const LAZY_FROM: u64 = 24 << 20;
+
 /// One rendered page as RGBA8, ready to upload as an egui texture.
 pub struct PageImage {
     pub width: usize,
@@ -190,15 +193,19 @@ impl Engine {
         Ok(Self { pdfium })
     }
 
-    /// Open a document. The file is read fully into memory rather than handed
-    /// to pdfium by path: pdfium would otherwise keep reading the file lazily,
-    /// so saving over it (or, on Windows, even renaming it) while it is open
-    /// would corrupt the document or fail outright.
     /// The library itself, for the PDF Lab's whole-file tools.
     pub(crate) fn pdfium(&self) -> &'static Pdfium {
         self.pdfium
     }
 
+    /// Open a document. A file of ordinary size is read fully into memory
+    /// rather than handed to pdfium by path: pdfium would otherwise keep
+    /// reading it lazily, so another program writing over it (or, on Windows,
+    /// anything even renaming it) while it is open would corrupt the document
+    /// or fail outright. A big book is worth reading lazily: its pages come
+    /// from disk as they are needed. Folio's own saves replace the file
+    /// instead of writing over it, so an open one keeps its old contents
+    /// (except on Windows, where everything is read into memory).
     pub fn open(&self, path: &str) -> Result<Doc, String> {
         self.open_checked(path).map(|(d, _)| d)
     }
@@ -206,12 +213,16 @@ impl Engine {
     /// `open`, also telling whether the file may hold highlights Folio saved
     /// into it (see `may_hold_folio_marks`).
     pub fn open_checked(&self, path: &str) -> Result<(Doc, bool), String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let marks = may_hold_folio_marks(&bytes);
-        let inner = self
-            .pdfium
-            .load_pdf_from_byte_vec(bytes, None)
-            .map_err(|e| match e {
+        let lazy = cfg!(unix) && std::fs::metadata(path).is_ok_and(|m| m.len() >= LAZY_FROM);
+        let (loaded, marks) = if lazy {
+            let marks = file_may_hold_folio_marks(path).map_err(|e| e.to_string())?;
+            (self.pdfium.load_pdf_from_file(path, None), marks)
+        } else {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let marks = may_hold_folio_marks(&bytes);
+            (self.pdfium.load_pdf_from_byte_vec(bytes, None), marks)
+        };
+        let inner = loaded.map_err(|e| match e {
                 PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError) => {
                     crate::i18n::tr("This document has a password. Folio can't open those yet.").to_string()
                 }
@@ -305,6 +316,7 @@ impl Doc {
         let width = bitmap.width() as usize;
         let height = bitmap.height() as usize;
         let mut rgba = bitmap.as_rgba_bytes();
+        drop(bitmap);
 
         // Composite over white so transparent PDF backgrounds read as paper.
         for px in rgba.chunks_exact_mut(4) {
@@ -847,6 +859,25 @@ pub fn may_hold_folio_marks(bytes: &[u8]) -> bool {
         needles.push(hex(&utf16, upper));
     }
     needles.iter().any(|n| find(bytes, n).is_some())
+}
+
+/// `may_hold_folio_marks` for a file too big to hold in memory, a piece at a
+/// time (each carrying the end of the one before, where a name may be cut).
+fn file_may_hold_folio_marks(path: &str) -> std::io::Result<bool> {
+    use std::io::Read;
+    const PIECE: u64 = 4 << 20;
+    const CARRY: usize = 64;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if file.by_ref().take(PIECE).read_to_end(&mut buf)? == 0 {
+            return Ok(false);
+        }
+        if may_hold_folio_marks(&buf) {
+            return Ok(true);
+        }
+        buf.drain(..buf.len().saturating_sub(CARRY));
+    }
 }
 
 /// An annotation's colour as `#rrggbb`. pdfium-render's `stroke_color()`

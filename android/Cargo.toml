@@ -4,7 +4,7 @@
 
 [package]
 name = "folio-android"
-version = "0.21.4"
+version = "0.21.5"
 edition = "2021"
 publish = false
 

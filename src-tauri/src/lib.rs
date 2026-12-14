@@ -42,6 +42,14 @@ fn window_icon() -> Option<egui::IconData> {
 /// Folio") opens the file straight away.
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> eframe::Result<()> {
+    // Page bitmaps go straight back to the system when freed. Left alone,
+    // glibc starts keeping them once it has seen a few, and Folio's memory
+    // only ever grew.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: sets one allocator parameter, before any other thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
     let startup_open = instance::file_arg();
     // Already open? Hand it the file (or just bring it forward) and stop.
     // Screenshot runs are separate on purpose.

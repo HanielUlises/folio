@@ -499,6 +499,8 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
                     search = None;
                     import = None;
                     open = None;
+                    LAB_DOC.with(|c| c.borrow_mut().take());
+                    give_back_memory();
                 }
                 other => {
                     match (&other, &mut import) {
@@ -555,6 +557,16 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
             }
             ctx.request_repaint();
         }
+    }
+}
+
+/// Hand freed memory back to the system. A closed document leaves many
+/// small freed blocks that glibc would otherwise keep for itself.
+fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no arguments to get wrong; it only releases free heap pages.
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -714,6 +726,7 @@ fn handle(
             // saved) since it was last open.
             *open = None;
             *import = None;
+            give_back_memory();
             let is_pdf = !matches!(crate::doc::Kind::of(std::path::Path::new(&path)), Some(crate::doc::Kind::Epub | crate::doc::Kind::Djvu));
             let checked = if is_pdf { engine.open_checked(&path).map(|(d, marks)| (AnyDoc::Pdf(d), marks)) } else { AnyDoc::open(engine, &path).map(|d| (d, false)) };
             let opened = checked.map(|(d, marks)| {

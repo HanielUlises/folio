@@ -545,7 +545,8 @@ impl Folio {
         let has_sel = r.selection.as_ref().is_some_and(|s| !s.text.is_empty());
         let signing = r.sign.is_some();
         let colors = matches!(r.tool, ReaderTool::Highlight | ReaderTool::Note | ReaderTool::Text);
-        if !signing && (colors || has_sel) {
+        // (Text selected with the other tools has its own bar, on the page.)
+        if !signing && colors {
             egui::TopBottomPanel::bottom("m-reader-sub")
                 .exact_height(48.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(16, 0)))

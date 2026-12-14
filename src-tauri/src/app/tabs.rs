@@ -54,6 +54,7 @@ pub(super) fn rest(worker: &Worker, r: &mut Reader) {
     r.view_top = None;
     r.book_drag = None;
     r.lever_grab = None;
+    r.touch_sel = None;
 }
 
 impl Folio {
@@ -223,18 +224,32 @@ impl Folio {
 
     /// The tabs, in the title bar: each the document's name, a mark when it
     /// has unsaved highlights, and a close button. Drag one to reorder;
-    /// middle-click closes. `room` is the width they may take.
-    pub(super) fn ui_tab_strip(&mut self, ui: &mut egui::Ui, room: f32) {
-        if self.tabs.is_empty() || room < 80.0 {
+    /// middle-click closes. They share the width there is; when it's too
+    /// little for all of them, the strip scrolls.
+    pub(super) fn ui_tab_strip(&mut self, ui: &mut egui::Ui) {
+        let room = ui.available_width();
+        if self.tabs.is_empty() || room < 40.0 {
             return;
         }
+        egui::ScrollArea::horizontal()
+            .id_salt("tab-strip")
+            .max_width(room)
+            .auto_shrink([true, false])
+            // Dragging a tab moves it; the wheel scrolls.
+            .drag_to_scroll(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.ui_tab_row(ui, room)));
+    }
+
+    fn ui_tab_row(&mut self, ui: &mut egui::Ui, room: f32) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         let on = if matches!(self.view, View::Reader) { self.reader.as_ref().map(|r| r.pdf_id.clone()) } else { None };
         let n = self.tabs.len();
         let gap = 2.0;
-        let w = ((room - gap * n as f32) / n as f32).clamp(64.0, 210.0);
+        ui.spacing_mut().item_spacing.x = gap;
+        let w = ((room - gap * (n - 1) as f32) / n as f32).floor().clamp(84.0, 210.0);
         let h = ui.available_height().clamp(30.0, 44.0);
         let drag_id = egui::Id::new("tab-drag");
         let dragging: Option<usize> = ctx.data(|d| d.get_temp(drag_id));
@@ -247,6 +262,12 @@ impl Folio {
             let t = &self.tabs[i];
             let active = on.as_deref() == Some(t.id.as_str());
             let hov = resp.hovered() || dragging == Some(i);
+            // The one just chosen comes into view.
+            let chosen = egui::Id::new("tab-shown");
+            if active && ctx.data(|d| d.get_temp::<(String, usize)>(chosen)).is_none_or(|(id, k)| id != t.id || k != n) {
+                ctx.data_mut(|d| d.insert_temp(chosen, (t.id.clone(), n)));
+                ui.scroll_to_rect(rect, None);
+            }
             // Animated: a tab lifts into place when it becomes the one on screen.
             let lift = ctx.animate_bool_with_time(egui::Id::new(("tab-on", &t.id)), active, super::motion(0.16));
             let hover = ctx.animate_bool_with_time(egui::Id::new(("tab-hov", &t.id)), hov, super::motion(0.12));
