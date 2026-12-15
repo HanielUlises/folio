@@ -185,6 +185,10 @@ impl Folio {
                 self.open_reader(pdf);
                 close = true;
             }
+            if self.can_pop_out() && pdf.exists && menu_item(ui, &pal, Icon::Window, tr("Open in new window"), None).clicked() {
+                self.open_window(&ctx, pdf.id.clone(), pdf.path.clone(), pdf.name.clone());
+                close = true;
+            }
             if menu_item(ui, &pal, Icon::Rename, tr("Rename"), None).clicked() {
                 self.start_rename(pdf);
                 close = true;

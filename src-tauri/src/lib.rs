@@ -31,7 +31,7 @@ use eframe::egui;
 
 /// Decode the bundled PNG into an eframe window icon (used for the title bar,
 /// taskbar and window-switcher thumbnail on every platform).
-fn window_icon() -> Option<egui::IconData> {
+pub(crate) fn window_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../icons/128x128.png")).ok()?;
     let rgba = img.to_rgba8();
     let (width, height) = rgba.dimensions();

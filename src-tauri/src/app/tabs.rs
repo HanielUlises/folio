@@ -26,7 +26,13 @@ enum TabAct {
     Show(usize),
     Close(usize),
     Move(usize, usize),
+    /// Into a window of its own.
+    PopOut(usize),
 }
+
+/// How far below the strip a dragged tab must be let go to get a window of
+/// its own.
+const POP_OUT_DROP: f32 = 48.0;
 
 /// Let go of what can be drawn again (pages, previews), stop any search, and
 /// have the reader come back to its page once its file is opened again.
@@ -315,6 +321,17 @@ impl Folio {
             if resp.drag_started() {
                 ctx.data_mut(|d| d.insert_temp(drag_id, i));
             }
+            let pop = self.can_pop_out();
+            resp.context_menu(|ui| {
+                if pop && menu_item(ui, &pal, Icon::Window, tr("Open in new window"), None).clicked() {
+                    act = Some(TabAct::PopOut(i));
+                    ui.close_menu();
+                }
+                if menu_item(ui, &pal, Icon::Close, tr("Close tab"), Some("Ctrl+W")).clicked() {
+                    act = Some(TabAct::Close(i));
+                    ui.close_menu();
+                }
+            });
             let resp = resp.on_hover_cursor(if dragging.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
             if dragging.is_none() && shown != one_line(&t.name) || unsaved {
                 resp.on_hover_text(tip);
@@ -322,8 +339,34 @@ impl Folio {
             let _ = now;
         }
         // Reorder while dragging: a tab takes the place it is held over.
+        // Pulled well below the strip (or out of the window), it is let go
+        // into a window of its own, as in a browser.
         if let Some(from) = dragging {
-            if let Some(px) = ui.input(|i| i.pointer.interact_pos()).map(|p| p.x) {
+            let strip_bottom = rects.first().map_or(0.0, |r| r.bottom());
+            let last_id = egui::Id::new("tab-drag-at");
+            let at = ui.input(|i| i.pointer.latest_pos());
+            if let Some(at) = at {
+                ctx.data_mut(|d| d.insert_temp(last_id, at));
+            }
+            let last: Option<Pos2> = at.or_else(|| ctx.data(|d| d.get_temp(last_id)));
+            let off = last.is_none_or(|p| p.y > strip_bottom + POP_OUT_DROP || !ctx.screen_rect().contains(p));
+            let pop = self.can_pop_out() && off;
+            if let (true, Some(p)) = (pop, at) {
+                // Say what letting go will do.
+                let name = &self.tabs[from].name;
+                let font = egui::FontId::proportional(12.5);
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab-pop-hint")));
+                let text = fit_text(&painter, name, &font, 220.0);
+                let hint = tr("Release to open in a new window");
+                let hint_font = egui::FontId::proportional(11.5);
+                let w = painter.layout_no_wrap(text.clone(), font.clone(), pal.txt).size().x.max(painter.layout_no_wrap(hint.to_string(), hint_font.clone(), pal.txt_dim).size().x) + 44.0;
+                let card = Rect::from_min_size(p + Vec2::new(14.0, 10.0), Vec2::new(w, 46.0));
+                painter.rect_filled(card, CornerRadius::same(6), pal.card);
+                painter.rect_stroke(card, CornerRadius::same(6), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+                icon::draw(&painter, Icon::Window, Rect::from_center_size(Pos2::new(card.left() + 18.0, card.center().y), Vec2::splat(16.0)), pal.accent);
+                painter.text(Pos2::new(card.left() + 34.0, card.top() + 15.0), egui::Align2::LEFT_CENTER, text, font, pal.txt);
+                painter.text(Pos2::new(card.left() + 34.0, card.top() + 32.0), egui::Align2::LEFT_CENTER, hint, hint_font, pal.txt_dim);
+            } else if let Some(px) = at.map(|p| p.x) {
                 if let Some(to) = rects.iter().position(|r| px >= r.left() && px <= r.right()) {
                     if to != from {
                         act = Some(TabAct::Move(from, to));
@@ -331,13 +374,20 @@ impl Folio {
                 }
             }
             if ui.input(|i| !i.pointer.any_down()) {
-                ctx.data_mut(|d| d.remove::<usize>(drag_id));
+                ctx.data_mut(|d| {
+                    d.remove::<usize>(drag_id);
+                    d.remove::<Pos2>(last_id);
+                });
+                if pop {
+                    act = Some(TabAct::PopOut(from));
+                }
                 self.remember_tabs();
             }
         }
         match act {
             Some(TabAct::Show(i)) => self.show_tab(&ctx, i),
             Some(TabAct::Close(i)) => self.close_tab(&ctx, i),
+            Some(TabAct::PopOut(i)) => self.pop_out_tab(&ctx, i),
             Some(TabAct::Move(from, to)) => {
                 let t = self.tabs.remove(from);
                 self.tabs.insert(to, t);

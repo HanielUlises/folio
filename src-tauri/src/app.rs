@@ -22,6 +22,7 @@ mod lab;
 mod topics;
 mod touchsel;
 mod updates;
+mod window;
 mod intro;
 use browser::{FileBrowser, PickFor};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
@@ -790,6 +791,12 @@ pub struct Folio {
     reader: Option<Reader>,
     /// Open documents, the one on screen included (see `tabs.rs`).
     tabs: Vec<tabs::Tab>,
+    /// Documents shown in windows of their own (see `window.rs`), and the
+    /// last handle given to one.
+    windows: Vec<window::DocWindow>,
+    window_key: u64,
+    /// The main window on the screen, as last seen.
+    main_rect: std::cell::Cell<Option<Rect>>,
     /// The page geometry EPUBs are being laid out for (as last sent to the
     /// engine), and a new one waiting for the window to stop changing size.
     flow_sent: Option<crate::epub::Geom>,
@@ -1053,6 +1060,9 @@ impl Folio {
             facts_cache: std::cell::RefCell::new((u64::MAX, HashMap::new())),
             corpus_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
             tabs: Vec::new(),
+            windows: Vec::new(),
+            window_key: 0,
+            main_rect: Default::default(),
             flow_sent: None,
             flow_view: None,
             flow_wait: None,
@@ -1705,6 +1715,12 @@ impl Folio {
     /// Open a PDF file in the reader, adding it to the library first if it is
     /// not there yet (so its highlights and reading position are kept).
     fn open_path(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        self.open_path_in(ctx, path, false);
+    }
+
+    /// `open_path`; with `window`, a document that isn't open in a tab
+    /// already goes into a window of its own (see `window.rs`).
+    fn open_path_in(&mut self, ctx: &egui::Context, path: std::path::PathBuf, window: bool) {
         if !path.is_file() {
             self.notify(ctx, ToastKind::Error, tr("File not found"), Some(path.display().to_string()));
             return;
@@ -1726,7 +1742,11 @@ impl Folio {
                 e
             }
         };
-        self.open_reader(&entry);
+        if window && entry.exists && !self.tabs.iter().any(|t| t.id == entry.id) {
+            self.open_window(ctx, entry.id.clone(), entry.path.clone(), entry.name.clone());
+        } else {
+            self.open_reader(&entry);
+        }
     }
 
     /// File → Open: pick a PDF and read it.
@@ -2431,6 +2451,7 @@ impl Folio {
                 }
             }
             Res::Signed { path, dest, result } => self.signed_result(ctx, path, dest, result),
+            res @ (Res::ViewOpened { .. } | Res::ViewFailed { .. } | Res::ViewPage { .. }) => self.window_res(ctx, res),
             Res::Profile { id, profile } => self.got_profile(id, profile),
             Res::Saved { path, dest, result } => {
                 if let Some(r) = &mut self.reader {
@@ -2713,10 +2734,15 @@ impl eframe::App for Folio {
         // open what it was given.
         #[cfg(not(target_os = "android"))]
         while let Some(file) = crate::instance::take() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            // While a document is being read, another one opened from the
+            // file manager comes up in a window of its own beside it.
+            let beside = file.is_some() && self.can_pop_out() && matches!(self.view, View::Reader) && self.reader.is_some();
+            if !beside {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             if let Some(path) = file {
-                self.open_path(ctx, path);
+                self.open_path_in(ctx, path, beside);
             }
         }
         // Ctrl/⌘+, opens the settings.
@@ -3078,6 +3104,9 @@ impl eframe::App for Folio {
                 pal.accent,
             );
         }
+
+        // Documents in windows of their own.
+        self.ui_windows(ctx);
     }
 }
 

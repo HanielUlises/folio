@@ -170,6 +170,14 @@ pub enum Req {
     LabInfo { path: String },
     /// A page of a file in the Lab, `width_px` wide.
     LabThumb { path: String, page: u32, width_px: u32 },
+    /// Open `path` for the window `key` (a document in a window of its own,
+    /// beside the main one). Each window holds its own copy, so the main
+    /// window's document stays open as it is.
+    ViewOpen { key: u64, path: String },
+    /// Draw `page` (0-based) for the window `key`.
+    ViewRender { key: u64, page: u32, scale: f32, tone: Tone, prefetch: bool },
+    /// The window `key` was closed: let go of its document.
+    ViewClose { key: u64 },
 }
 
 pub enum Res {
@@ -256,6 +264,22 @@ pub enum Res {
         dest: String,
         result: Result<(), String>,
     },
+    /// The window `key`'s document is open: the size of each page, in points.
+    ViewOpened { key: u64, sizes: Vec<(f32, f32)>, flow: bool },
+    ViewFailed { key: u64, err: String },
+    /// A page for the window `key`, with the marks Folio had saved into it
+    /// (taken out of the bitmap, to be drawn over it).
+    ViewPage { key: u64, page: u32, scale: f32, tone: Tone, img: ColorImage, marks: Vec<SaveHighlight> },
+}
+
+/// A document open in a window of its own.
+struct ViewDoc {
+    key: u64,
+    doc: AnyDoc,
+    /// The file may hold marks Folio saved into it: they are taken out of
+    /// each page before it is first drawn (see `Import`).
+    marks: bool,
+    stripped: Vec<bool>,
 }
 
 /// A search in progress, advanced a few pages at a time between other work so
@@ -406,8 +430,13 @@ fn take_frame(held: &mut VecDeque<Res>, budget: usize) -> Vec<Res> {
     let mut seen = std::collections::HashSet::new();
     let mut newest: Vec<Res> = Vec::with_capacity(held.len());
     for res in held.drain(..).rev() {
-        if let Res::Page { path, page, .. } = &res {
-            if !seen.insert((path.clone(), *page)) {
+        let key = match &res {
+            Res::Page { path, page, .. } => Some((path.clone(), *page)),
+            Res::ViewPage { key, page, .. } => Some((format!("\0view{key}"), *page)),
+            _ => None,
+        };
+        if let Some(k) = key {
+            if !seen.insert(k) {
                 continue;
             }
         }
@@ -416,7 +445,7 @@ fn take_frame(held: &mut VecDeque<Res>, budget: usize) -> Vec<Res> {
     newest.reverse();
     let (mut out, mut pixels) = (Vec::new(), 0usize);
     for res in newest {
-        if let Res::Page { img, .. } = &res {
+        if let Res::Page { img, .. } | Res::ViewPage { img, .. } = &res {
             if pixels > 0 && pixels + img.pixels.len() > budget {
                 held.push_back(res);
                 continue;
@@ -447,6 +476,8 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
     let mut open: Option<(String, AnyDoc)> = None;
     let mut search: Option<SearchJob> = None;
     let mut import: Option<Import> = None;
+    // Documents shown in windows of their own.
+    let mut views: Vec<ViewDoc> = Vec::new();
     let mut queue: VecDeque<Req> = VecDeque::new();
     // When the reader last asked for something (a page, its text).
     let mut reader_at = Instant::now();
@@ -502,6 +533,7 @@ fn worker_loop(rx: Receiver<Req>, tx: Sender<Res>, ctx: egui::Context) {
                     LAB_DOC.with(|c| c.borrow_mut().take());
                     give_back_memory();
                 }
+                req @ (Req::ViewOpen { .. } | Req::ViewRender { .. } | Req::ViewClose { .. }) => view_request(req, &engine, &mut views, &tx, &ctx),
                 other => {
                     match (&other, &mut import) {
                         // A page about to be drawn has Folio's highlights
@@ -573,7 +605,7 @@ fn give_back_memory() {
 /// Note a request as it arrives: the reader is busy (the import holds off),
 /// and has asked for a page of the document being imported.
 fn arrived(req: &Req, reader_at: &mut Instant, import: &mut Option<Import>) {
-    if matches!(req, Req::Render { .. } | Req::Chars { .. } | Req::Thumb { .. }) {
+    if matches!(req, Req::Render { .. } | Req::Chars { .. } | Req::Thumb { .. } | Req::ViewRender { .. }) {
         *reader_at = Instant::now();
     }
     if let (Req::Render { path, .. }, Some(job)) = (req, import) {
@@ -633,6 +665,13 @@ fn enqueue(queue: &mut VecDeque<Req>, req: Req) {
         Req::Thumb { path, page, .. } => {
             queue.retain(|q| !matches!(q, Req::Thumb { path: p, page: n, .. } if p == path && n == page));
         }
+        Req::ViewRender { key, page, .. } => {
+            queue.retain(|q| !matches!(q, Req::ViewRender { key: k, page: n, .. } if k == key && n == page));
+        }
+        // Closed: nothing more is wanted for it.
+        Req::ViewClose { key } => {
+            queue.retain(|q| !matches!(q, Req::ViewRender { key: k, .. } | Req::ViewOpen { key: k, .. } if k == key));
+        }
         // Only the newest layout of a flowing book is worth making (type
         // size stepped several times, a window being resized).
         Req::Flow(_) => queue.retain(|q| !matches!(q, Req::Flow(_))),
@@ -652,7 +691,9 @@ fn next_request(queue: &VecDeque<Req>, importing: bool) -> Option<usize> {
 
 fn priority(req: &Req) -> u8 {
     match req {
-        Req::Close => 0,
+        Req::Close | Req::ViewClose { .. } => 0,
+        Req::ViewOpen { .. } | Req::ViewRender { prefetch: false, .. } => 1,
+        Req::ViewRender { prefetch: true, .. } => 3,
         Req::Open(_) | Req::Flow(_) | Req::Save { .. } | Req::SaveSigned { .. } | Req::Search { .. } => 1,
         Req::Render { prefetch: false, .. } => 1,
         Req::Chars { .. } => 2,
@@ -673,7 +714,8 @@ fn handle(
     ctx: &egui::Context,
 ) {
     match req {
-        Req::Close | Req::Search { .. } => {} // handled by the loop
+        // Handled by the loop.
+        Req::Close | Req::Search { .. } | Req::ViewOpen { .. } | Req::ViewRender { .. } | Req::ViewClose { .. } => {}
         Req::Lab { id, job } => {
             let mut last = 0.0f32;
             let result = crate::lab::run(engine, &job, &mut |done| {
@@ -824,6 +866,52 @@ fn handle(
             let _ = tx.send(Res::Cover { id, img });
             ctx.request_repaint();
         }
+    }
+}
+
+/// A request for a document shown in a window of its own.
+fn view_request(req: Req, engine: &Engine, views: &mut Vec<ViewDoc>, tx: &Sender<Res>, ctx: &egui::Context) {
+    match req {
+        Req::ViewOpen { key, path } => {
+            views.retain(|v| v.key != key);
+            let is_pdf = !matches!(crate::doc::Kind::of(std::path::Path::new(&path)), Some(crate::doc::Kind::Epub | crate::doc::Kind::Djvu));
+            let opened = if is_pdf { engine.open_checked(&path).map(|(d, marks)| (AnyDoc::Pdf(d), marks)) } else { AnyDoc::open(engine, &path).map(|d| (d, false)) };
+            match opened {
+                Ok((doc, marks)) => {
+                    let n = doc.page_count();
+                    let size = |i: u32| doc.quick_page_size(i).or_else(|| doc.page_size(i));
+                    let first = size(0).unwrap_or((595.0, 842.0));
+                    let sizes = (0..n).map(|i| size(i).unwrap_or(first)).collect();
+                    let flow = doc.flow().is_some();
+                    let _ = tx.send(Res::ViewOpened { key, sizes, flow });
+                    views.push(ViewDoc { key, doc, marks, stripped: vec![false; n as usize] });
+                }
+                Err(err) => {
+                    let _ = tx.send(Res::ViewFailed { key, err });
+                }
+            }
+            ctx.request_repaint();
+        }
+        Req::ViewRender { key, page, scale, tone, .. } => {
+            let Some(v) = views.iter_mut().find(|v| v.key == key) else { return };
+            let mut marks = Vec::new();
+            if let (true, Some(done), AnyDoc::Pdf(d)) = (v.marks, v.stripped.get_mut(page as usize), &v.doc) {
+                if !*done {
+                    marks = d.take_folio_highlights_on(page);
+                    *done = true;
+                }
+            }
+            if let Ok(img) = toned(&v.doc, page, scale, tone) {
+                let img = ColorImage::from_rgba_unmultiplied([img.width, img.height], &img.rgba);
+                let _ = tx.send(Res::ViewPage { key, page, scale, tone, img, marks });
+                ctx.request_repaint();
+            }
+        }
+        Req::ViewClose { key } => {
+            views.retain(|v| v.key != key);
+            give_back_memory();
+        }
+        _ => {}
     }
 }
 
