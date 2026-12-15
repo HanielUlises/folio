@@ -138,7 +138,7 @@ impl Folio {
         let (mut cancel, mut save, mut remove, mut redraw) = (false, false, false, false);
         let mut set_tool: Option<ReaderTool> = None;
         let h = if mobile { 120.0 } else { 50.0 };
-        egui::TopBottomPanel::bottom("sign-bar")
+        egui::TopBottomPanel::bottom(sid("sign-bar"))
             .exact_height(h)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(if mobile { 12 } else { 12 }, 0)).stroke(Stroke::new(1.0_f32, pal.border)))
             .show(ctx, |ui| {

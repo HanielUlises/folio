@@ -176,6 +176,10 @@ impl Folio {
 
     /// Keep the open tabs for next time.
     pub(super) fn remember_tabs(&mut self) {
+        // A window's one tab is not among the main window's.
+        if DRAWING.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return;
+        }
         let ids: Vec<String> = self.tabs.iter().map(|t| t.id.clone()).collect();
         if self.data.open_tabs != ids {
             self.data.open_tabs = ids;

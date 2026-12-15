@@ -168,6 +168,21 @@ const ANIM_TIME: f32 = 1.0 / 12.0;
 /// Performance mode is on: helpers without the app at hand skip animations.
 pub(crate) static REDUCED_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The window being drawn: 0 for the main one, else a document's window of
+/// its own (see `window.rs`).
+static DRAWING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An id for something the reader keeps state under (a panel, a scroll
+/// position, an animation). egui keeps that state by id for every window
+/// alike, so a document's own window gets ids of its own; the main
+/// window's stay as they always were.
+fn sid(v: impl std::hash::Hash) -> egui::Id {
+    match DRAWING.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => egui::Id::new(v),
+        w => egui::Id::new((v, "window", w)),
+    }
+}
+
 /// An animation's length, or none in performance mode.
 pub(crate) fn motion(secs: f32) -> f32 {
     if REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { secs }
@@ -795,6 +810,8 @@ pub struct Folio {
     /// last handle given to one.
     windows: Vec<window::DocWindow>,
     window_key: u64,
+    /// A window to bring forward (its document was opened again).
+    focus_window: Option<u64>,
     /// The main window on the screen, as last seen.
     main_rect: std::cell::Cell<Option<Rect>>,
     /// The page geometry EPUBs are being laid out for (as last sent to the
@@ -1062,6 +1079,7 @@ impl Folio {
             tabs: Vec::new(),
             windows: Vec::new(),
             window_key: 0,
+            focus_window: None,
             main_rect: Default::default(),
             flow_sent: None,
             flow_view: None,
@@ -1807,7 +1825,7 @@ impl Folio {
     /// top edge) opens it and it stays until the next tap.
     fn ui_full_bar(&mut self, ctx: &egui::Context, now: f64, want_full: &mut Option<bool>, toggle_outline: &mut bool, book_set: &mut Option<bool>) {
         let pal = self.pal;
-        let id = egui::Id::new("full-bar");
+        let id = sid("full-bar");
         let screen = ctx.screen_rect();
         let last = ctx.data(|d| d.get_temp::<Rect>(id));
         let near = if self.touch {
@@ -1905,6 +1923,74 @@ impl Folio {
     fn close_reader_view(&mut self) {
         self.remember_position();
         self.view = View::Library;
+    }
+
+    /// The notification at the bottom of the window, while it lasts.
+    fn ui_toast(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        if let Some(t) = self.toast.clone() {
+            let now = ctx.input(|i| i.time);
+            if now < t.until {
+                let (ic, accent) = match t.kind {
+                    ToastKind::Info => (Icon::Info, pal.txt_dim),
+                    ToastKind::Success => (Icon::Success, Color32::from_rgb(0x4c, 0xb7, 0x82)),
+                    ToastKind::Error => (Icon::Error, Color32::from_rgb(0xe0, 0x5d, 0x5d)),
+                };
+                // Wrap instead of running off-screen: at most 460pt wide, and
+                // never wider than the window allows.
+                let max_w = (ctx.screen_rect().width() - 48.0).clamp(160.0, 460.0);
+                // In over 0.2 s, out over the last 0.25 s, eased.
+                let k_in = ((now - t.born) / 0.2).clamp(0.0, 1.0) as f32;
+                let k_out = ((t.until - now) / 0.25).clamp(0.0, 1.0) as f32;
+                let k = k_in.min(k_out);
+                let k = 1.0 - (1.0 - k) * (1.0 - k);
+                let area = egui::Area::new(egui::Id::new("toast"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -20.0 + 14.0 * (1.0 - k)])
+                    .show(ctx, |ui| {
+                        ui.multiply_opacity(k);
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0_f32, if t.kind == ToastKind::Error { accent.gamma_multiply(0.7) } else { pal.border }))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin { left: 12, right: 14, top: 10, bottom: 10 })
+                            .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
+                            .show(ui, |ui| {
+                                ui.set_max_width(max_w);
+                                ui.horizontal_top(|ui| {
+                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                    icon::draw(ui.painter(), ic, ir, accent);
+                                    ui.add_space(4.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.add(egui::Label::new(egui::RichText::new(&t.title).color(pal.txt).size(13.0).strong()).wrap());
+                                        if let Some(d) = &t.detail {
+                                            ui.add(egui::Label::new(egui::RichText::new(d).color(pal.txt_dim).size(12.0)).wrap());
+                                        }
+                                    });
+                                });
+                            });
+                    });
+                let resp = area.response.interact(Sense::click());
+                if resp.clicked() {
+                    self.toast = None;
+                } else {
+                    if resp.hovered() {
+                        // Hold it open while the pointer is on it.
+                        if let Some(t) = &mut self.toast {
+                            t.until = t.until.max(now + 1.5);
+                        }
+                    }
+                    if k < 1.0 || t.until - now < 0.3 {
+                        ctx.request_repaint();
+                    } else {
+                        ctx.request_repaint_after(std::time::Duration::from_secs_f64((t.until - now - 0.25).max(0.02)));
+                    }
+                }
+            } else {
+                self.toast = None;
+            }
+        }
     }
 
     /// Whether the open document has highlights not yet saved into its file.
@@ -2175,6 +2261,10 @@ impl Folio {
     /// Open the reader on an explicit local path. `id` keys the document's
     /// highlights, so a stable id (e.g. a Drive file id) keeps them across runs.
     fn open_reader_path(&mut self, id: String, path: String, name: String) {
+        // In a window of its own already: that window comes forward.
+        if self.focus_window_of(&id) {
+            return;
+        }
         // Already open in another tab: go back to it, where it was.
         if self.reader.as_ref().is_none_or(|r| r.pdf_id != id) {
             if let Some(i) = self.tabs.iter().position(|t| t.id == id && t.path == path && t.parked.is_some()) {
@@ -2451,7 +2541,6 @@ impl Folio {
                 }
             }
             Res::Signed { path, dest, result } => self.signed_result(ctx, path, dest, result),
-            res @ (Res::ViewOpened { .. } | Res::ViewFailed { .. } | Res::ViewPage { .. }) => self.window_res(ctx, res),
             Res::Profile { id, profile } => self.got_profile(id, profile),
             Res::Saved { path, dest, result } => {
                 if let Some(r) = &mut self.reader {
@@ -2638,6 +2727,7 @@ impl eframe::App for Folio {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.remember_position();
+        self.remember_windows();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2696,8 +2786,14 @@ impl eframe::App for Folio {
             self.pinch_factor = self.pinch.take_factor();
         }
         // absorb everything the worker produced since the last frame
-        for res in self.worker.drain() {
-            self.handle_res(ctx, res);
+        for (seat, res) in self.worker.drain() {
+            match res {
+                // The library's and the Lab's, whoever asked.
+                Res::EngineError(_) | Res::Cover { .. } | Res::Profile { .. } | Res::LabProgress { .. } | Res::LabDone { .. } | Res::LabInfo { .. } | Res::LabThumb { .. } => self.handle_res(ctx, res),
+                res if seat == 0 => self.handle_res(ctx, res),
+                // A document's own window's.
+                res => self.window_res(ctx, seat, res),
+            }
         }
         self.trim_covers();
         // At startup, a newer Folio is offered before the app shows.
@@ -3015,70 +3111,7 @@ impl eframe::App for Folio {
             ctx.request_repaint();
         }
 
-        // toast
-        if let Some(t) = self.toast.clone() {
-            let now = ctx.input(|i| i.time);
-            if now < t.until {
-                let (ic, accent) = match t.kind {
-                    ToastKind::Info => (Icon::Info, pal.txt_dim),
-                    ToastKind::Success => (Icon::Success, Color32::from_rgb(0x4c, 0xb7, 0x82)),
-                    ToastKind::Error => (Icon::Error, Color32::from_rgb(0xe0, 0x5d, 0x5d)),
-                };
-                // Wrap instead of running off-screen: at most 460pt wide, and
-                // never wider than the window allows.
-                let max_w = (ctx.screen_rect().width() - 48.0).clamp(160.0, 460.0);
-                // In over 0.2 s, out over the last 0.25 s, eased.
-                let k_in = ((now - t.born) / 0.2).clamp(0.0, 1.0) as f32;
-                let k_out = ((t.until - now) / 0.25).clamp(0.0, 1.0) as f32;
-                let k = k_in.min(k_out);
-                let k = 1.0 - (1.0 - k) * (1.0 - k);
-                let area = egui::Area::new(egui::Id::new("toast"))
-                    .order(egui::Order::Tooltip)
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -20.0 + 14.0 * (1.0 - k)])
-                    .show(ctx, |ui| {
-                        ui.multiply_opacity(k);
-                        egui::Frame::new()
-                            .fill(pal.card)
-                            .stroke(Stroke::new(1.0_f32, if t.kind == ToastKind::Error { accent.gamma_multiply(0.7) } else { pal.border }))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin { left: 12, right: 14, top: 10, bottom: 10 })
-                            .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(60) })
-                            .show(ui, |ui| {
-                                ui.set_max_width(max_w);
-                                ui.horizontal_top(|ui| {
-                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                    icon::draw(ui.painter(), ic, ir, accent);
-                                    ui.add_space(4.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.add(egui::Label::new(egui::RichText::new(&t.title).color(pal.txt).size(13.0).strong()).wrap());
-                                        if let Some(d) = &t.detail {
-                                            ui.add(egui::Label::new(egui::RichText::new(d).color(pal.txt_dim).size(12.0)).wrap());
-                                        }
-                                    });
-                                });
-                            });
-                    });
-                let resp = area.response.interact(Sense::click());
-                if resp.clicked() {
-                    self.toast = None;
-                } else {
-                    if resp.hovered() {
-                        // Hold it open while the pointer is on it.
-                        if let Some(t) = &mut self.toast {
-                            t.until = t.until.max(now + 1.5);
-                        }
-                    }
-                    if k < 1.0 || t.until - now < 0.3 {
-                        ctx.request_repaint();
-                    } else {
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f64((t.until - now - 0.25).max(0.02)));
-                    }
-                }
-            } else {
-                self.toast = None;
-            }
-        }
+        self.ui_toast(ctx);
 
         // Window title: the open document, flagged while it has unsaved highlights.
         let title = match (&self.view, &self.reader) {
@@ -4650,10 +4683,10 @@ impl Folio {
         // What doesn't fit goes elsewhere, in this order: the fit buttons
         // (also in the zoom menu), the tool's colours (to a strip below),
         // then the paper swatches (to the ⋮ menu).
-        let widths_id = egui::Id::new("reader-tb-widths");
+        let widths_id = sid("reader-tb-widths");
         let mut wd = ctx.data(|d| d.get_temp::<TbWidths>(widths_id)).unwrap_or_default();
         let mut palette_below = false;
-        egui::TopBottomPanel::top("reader-tb")
+        egui::TopBottomPanel::top(sid("reader-tb"))
             .exact_height(40.0)
             .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)))
             .show_animated(ctx, bars, |ui| {
@@ -4919,7 +4952,7 @@ impl Folio {
         ctx.data_mut(|d| d.insert_temp(widths_id, wd));
         // The tool's colours, when the bar has no room for them.
         if palette_below {
-            egui::TopBottomPanel::top("reader-tb-palette")
+            egui::TopBottomPanel::top(sid("reader-tb-palette"))
                 .exact_height(36.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)))
                 .show_animated(ctx, bars, |ui| {
@@ -5062,7 +5095,7 @@ impl Folio {
 
         // ── Find bar ─────────────────────────────────────────────────────────
         if self.reader.as_ref().is_some_and(|r| r.find.open) {
-            egui::TopBottomPanel::top("find-bar")
+            egui::TopBottomPanel::top(sid("find-bar"))
                 .exact_height(36.0)
                 .frame(egui::Frame::new().fill(pal.panel).inner_margin(egui::Margin::symmetric(10, 0)).stroke(Stroke::new(1.0_f32, pal.border)))
                 .show(ctx, |ui| {
@@ -5072,7 +5105,7 @@ impl Folio {
                         icon::draw(ui.painter(), Icon::Search, sr, pal.txt_dim);
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut r.find.query)
-                                .id(egui::Id::new("find-input"))
+                                .id(sid("find-input"))
                                 .desired_width(260.0)
                                 .hint_text(egui::RichText::new(tr("Find in document")).color(pal.txt_dim.gamma_multiply(0.55))),
                         );
@@ -5140,7 +5173,7 @@ impl Folio {
         if self.mobile {
             self.ui_mobile_sheet(ctx);
         } else if self.show_outline {
-            let side = egui::SidePanel::left("outline")
+            let side = egui::SidePanel::left(sid("outline"))
                 .default_width(240.0)
                 .width_range(170.0..=440.0)
                 .resizable(true)
@@ -5333,7 +5366,7 @@ impl Folio {
                 let hovered = resp.hovered();
                 // Eased: hover, and the section being read (its mark grows
                 // as reading reaches it).
-                let row_id = egui::Id::new(("outline-row", idx));
+                let row_id = sid(("outline-row", idx));
                 let hov = ui.ctx().animate_bool_with_time(row_id.with("hov"), hovered && (clickable || has_children), motion(0.1));
                 let on = ui.ctx().animate_bool_with_time(row_id.with("on"), is_active, motion(0.22));
                 if on > 0.01 {
@@ -5811,7 +5844,7 @@ impl Folio {
             }
             let mut area = egui::ScrollArea::both()
                 // Its own place: the library's shelves must not move it.
-                .id_salt("reader-pages")
+                .id_salt(sid("reader-pages"))
                 .auto_shrink([false, false])
                 // In Pan mode a drag moves the page; otherwise drags select text.
                 .drag_to_scroll(tool == ReaderTool::Pan && !lock && !selecting);
@@ -7086,7 +7119,7 @@ fn side_highlights(ui: &mut egui::Ui, pal: &Pal, r: &mut Reader, hls: &[PdfHighl
                 CornerRadius::same(2),
                 col,
             );
-            let resp = ui.interact(resp.rect, egui::Id::new(("hl-item", &h.id)), Sense::click());
+            let resp = ui.interact(resp.rect, sid(("hl-item", &h.id)), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_stroke(resp.rect, CornerRadius::same(8), Stroke::new(1.0_f32, col.gamma_multiply(0.8)), egui::StrokeKind::Inside);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
