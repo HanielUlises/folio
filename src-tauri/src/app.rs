@@ -5286,10 +5286,21 @@ impl Folio {
                 }
                 let has_children = r.outline.get(idx + 1).map(|n| n.level > it.level).unwrap_or(false);
                 let collapsed = r.collapsed.contains(&idx);
+                // A row out of view only takes its space. Laying out every
+                // title of a long contents (and its dotted leader) each frame
+                // made scrolling a big book cost a whole core.
+                let size = Vec2::new(avail, row_h);
+                if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+                    ui.allocate_space(size);
+                    if collapsed {
+                        hide_below = Some(it.level);
+                    }
+                    continue;
+                }
                 let is_active = active == Some(idx);
                 let clickable = it.page.is_some();
                 let sense = if clickable || has_children { Sense::click() } else { Sense::hover() };
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail, row_h), sense);
+                let (rect, resp) = ui.allocate_exact_size(size, sense);
                 let hovered = resp.hovered();
                 // Eased: hover, and the section being read (its mark grows
                 // as reading reaches it).
