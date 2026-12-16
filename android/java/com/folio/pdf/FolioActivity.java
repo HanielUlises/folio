@@ -24,11 +24,11 @@ import java.io.File;
 public class FolioActivity extends NativeActivity {
     /** The launcher entries, one per accent (aliases of this activity in the
      *  manifest, each with its icon); only one is enabled at a time. */
-    private static final String[] ICONS = {"Gold", "Teal", "Slate", "Lavender"};
+    private static final String[] ICONS = {"Gold", "Teal", "Slate", "Lavender", "Terracotta"};
     /** The one wanted, once Rust has said; applied when Folio is left. */
     private volatile String wantIcon;
 
-    /** The accent's key: "" (gold), "teal", "slate" or "lavender". */
+    /** The accent's key: "" (gold), "teal", "slate", "lavender" or "terracotta". */
     public void setLauncherIcon(String key) {
         wantIcon = key == null || key.isEmpty() ? "Gold" : Character.toUpperCase(key.charAt(0)) + key.substring(1);
     }

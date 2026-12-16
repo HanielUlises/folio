@@ -1,4 +1,4 @@
-//! The accent colour: Folio's gold, or one of three quieter alternatives. It
+//! The accent colour: Folio's gold, or one of four quieter alternatives. It
 //! colours the interface's chrome (tabs, primary buttons, checks, the
 //! wordmark, the window icon) and the default colour of a new topic. Colours
 //! the user picked (topics, tags, highlights) keep theirs.
@@ -19,11 +19,13 @@ struct Accent {
     ink: (Color32, Color32),
 }
 
-/// Gold first. Teal, slate and lavender are muted, like the gold, so they sit with the
-/// greys. On the dark theme all four are light and take black ink. On the
+/// Gold first. Teal, slate, lavender and terracotta are muted, like the gold,
+/// so they sit with the greys. Terracotta is the second warm one, an orange
+/// clay clear of the red of errors. On the dark theme all five are light and
+/// take black ink. On the
 /// pale themes the gold stays light enough for black, while the deeper
 /// others take white (black would fall under 4.5:1 on them).
-const ACCENTS: [Accent; 4] = [
+const ACCENTS: [Accent; 5] = [
     Accent {
         key: "",
         dark: Color32::from_rgb(0xd4, 0xa8, 0x43),
@@ -52,6 +54,13 @@ const ACCENTS: [Accent; 4] = [
         light: Color32::from_rgb(0x72, 0x5a, 0xa8),
         ink: (Color32::BLACK, Color32::WHITE),
     },
+    Accent {
+        key: "terracotta",
+        dark: Color32::from_rgb(0xd0, 0x8a, 0x6e),
+        hex: "#d08a6e",
+        light: Color32::from_rgb(0xa4, 0x55, 0x3a),
+        ink: (Color32::BLACK, Color32::WHITE),
+    },
 ];
 
 /// The accent stored under `key` (gold for anything unknown).
@@ -64,6 +73,7 @@ fn label(key: &str) -> &'static str {
         "teal" => tr("Teal"),
         "slate" => tr("Slate"),
         "lavender" => tr("Lavender"),
+        "terracotta" => tr("Terracotta"),
         _ => tr("Gold"),
     }
 }
@@ -82,7 +92,8 @@ impl Pal {
 }
 
 impl Folio {
-    /// Switch the accent ("", "teal", "slate" or "lavender") and keep it.
+    /// Switch the accent ("", "teal", "slate", "lavender" or "terracotta")
+    /// and keep it.
     pub(super) fn set_accent(&mut self, ctx: &egui::Context, key: &str) {
         if self.data.accent == key {
             return;

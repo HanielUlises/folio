@@ -49,15 +49,15 @@ LAUNCH='<intent-filter><action android:name="android.intent.action.MAIN"/><categ
 LIB='<meta-data android:name="android.app.lib_name" android:value="folio_android"/>'
 grep -q "$LIB" "$APKDIR/AndroidManifest.xml"
 ALIASES=''
-for a in Gold:ic_launcher:true Teal:ic_launcher_teal:false Slate:ic_launcher_slate:false Lavender:ic_launcher_lavender:false; do
+for a in Gold:ic_launcher:true Teal:ic_launcher_teal:false Slate:ic_launcher_slate:false Lavender:ic_launcher_lavender:false Terracotta:ic_launcher_terracotta:false; do
     n="${a%%:*}"; rest="${a#*:}"; icon="${rest%%:*}"; on="${rest#*:}"
     ALIASES="$ALIASES<activity-alias android:name=\"com.folio.pdf.Launcher$n\" android:targetActivity=\"com.folio.pdf.FolioActivity\" android:icon=\"@mipmap/$icon\" android:roundIcon=\"@mipmap/$icon\" android:enabled=\"$on\" android:exported=\"true\">$LIB$LAUNCH</activity-alias>"
 done
 sed -e "s#$LAUNCH##" -e "s#</application>#$PROVIDER$ALIASES</application>#" "$APKDIR/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
 grep -q ShareProvider "$OUT/AndroidManifest.xml"
-# Exactly the four aliases reach the launcher, and each knows its library.
-[ "$(grep -o 'category.LAUNCHER' "$OUT/AndroidManifest.xml" | wc -l)" = 4 ]
-[ "$(grep -o 'android.app.lib_name' "$OUT/AndroidManifest.xml" | wc -l)" = 5 ]
+# Exactly the five aliases reach the launcher, and each knows its library.
+[ "$(grep -o 'category.LAUNCHER' "$OUT/AndroidManifest.xml" | wc -l)" = 5 ]
+[ "$(grep -o 'android.app.lib_name' "$OUT/AndroidManifest.xml" | wc -l)" = 6 ]
 "$BT/aapt" package -f -M "$OUT/AndroidManifest.xml" -S res -I "$JAR" -F "$OUT/unsigned.apk"
 ROOT="$PWD"
 (cd "$APKDIR" && zip -q -r "$ROOT/$OUT/unsigned.apk" lib)

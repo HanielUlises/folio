@@ -32,7 +32,7 @@ The same library and reader, made for touch. Pinch to zoom; in book layout, tap 
 
 ## Looks
 
-Dark, light and sepia themes with a gold, teal, slate or lavender accent, set up on first start and changed any time in Settings. On Android the launcher icon follows the accent. English, Spanish and Portuguese.
+Dark, light and sepia themes with a gold, teal, slate, lavender or terracotta accent, set up on first start and changed any time in Settings. On Android the launcher icon follows the accent. English, Spanish and Portuguese.
 
 ![Light theme](docs/screenshots/library-light.png)
 
