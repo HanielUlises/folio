@@ -272,11 +272,74 @@ pub fn clean_up() {
     }
 }
 
-/// Start the newly installed Folio. The caller then closes this one; the
-/// new copy waits for it to be gone (see `instance::wait_gone`).
-pub fn restart() -> bool {
+/// What a restart brings back: where the main window was and how, and the
+/// documents that were in windows of their own (id, path, name).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Comeback {
+    /// The main window's place on the screen and its inside size, in points:
+    /// `[x, y, width, height]`.
+    pub rect: Option<[f32; 4]>,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub windows: Vec<(String, String, String)>,
+}
+
+/// A restart waiting for this copy to close.
+static RESTART: Mutex<Option<Comeback>> = Mutex::new(None);
+
+/// Start the newly installed Folio once this copy has closed, bringing back
+/// `back`. False (and nothing is closed) when there is nothing to start.
+pub fn restart_after_exit(back: Comeback) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    std::process::Command::new(live_path(exe)).env("FOLIO_RESTARTED", "1").spawn().is_ok()
+    if !live_path(exe).is_file() {
+        return false;
+    }
+    // Windows lets only the window in front give the front to another
+    // program: this one is in front now, and the new copy will need it.
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn AllowSetForegroundWindow(process: u32) -> i32;
+        }
+        // SAFETY: a plain Win32 call; ASFW_ANY (all bits set) lets whichever
+        // process comes next take the front.
+        unsafe {
+            AllowSetForegroundWindow(u32::MAX);
+        }
+    }
+    if let Ok(mut r) = RESTART.lock() {
+        *r = Some(back);
+    }
+    true
+}
+
+/// This copy has closed (its window, its library saved): start the new one,
+/// if a restart is waiting. The new copy waits for this one to be gone (see
+/// `instance::wait_gone`), then comes back where this one was.
+pub fn finish_restart() {
+    let Some(back) = RESTART.lock().ok().and_then(|mut r| r.take()) else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mut cmd = std::process::Command::new(live_path(exe));
+    cmd.env("FOLIO_RESTARTED", "1").env("FOLIO_COMEBACK", serde_json::to_string(&back).unwrap_or_default());
+    // The launch tokens this copy was started with are spent; a stale one
+    // can keep the new window from coming forward.
+    cmd.env_remove("DESKTOP_STARTUP_ID").env_remove("XDG_ACTIVATION_TOKEN");
+    if let Err(e) = cmd.spawn() {
+        log::error!("restart failed: {e}");
+    }
+}
+
+/// What the copy before this one asked to bring back, if this copy was
+/// started by a restart. Read once; later launches don't inherit it.
+pub fn comeback() -> Option<Comeback> {
+    static BACK: std::sync::OnceLock<Option<Comeback>> = std::sync::OnceLock::new();
+    BACK.get_or_init(|| {
+        let v = std::env::var("FOLIO_COMEBACK").ok()?;
+        std::env::remove_var("FOLIO_COMEBACK");
+        serde_json::from_str(&v).ok()
+    })
+    .clone()
 }
 
 /// Once the update has replaced the running file, Linux names it
@@ -299,6 +362,13 @@ mod tests {
         assert!(newer("0.13.10", "0.13.9"));
         assert!(!newer("0.13.4", "0.13.4"));
         assert!(!newer("0.13.3", "0.13.4"));
+    }
+
+    #[test]
+    fn comeback_survives_the_trip() {
+        let b = Comeback { rect: Some([10.0, 20.0, 1200.0, 800.0]), maximized: true, fullscreen: false, windows: vec![("a".into(), "/x/a b.pdf".into(), "A “b”".into())] };
+        let s = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<Comeback>(&s).unwrap(), b);
     }
 
     #[test]

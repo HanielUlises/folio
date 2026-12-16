@@ -48,6 +48,17 @@ impl LibinputInterface for Interface {
     }
 }
 
+/// The window a pinch goes to: the one with the keyboard focus (the main
+/// window, or a document's window of its own). Only it is woken.
+static TARGET: std::sync::Mutex<eframe::egui::ViewportId> = std::sync::Mutex::new(eframe::egui::ViewportId::ROOT);
+
+/// Send pinches to `id` from now on.
+pub fn set_target(id: eframe::egui::ViewportId) {
+    if let Ok(mut t) = TARGET.lock() {
+        *t = id;
+    }
+}
+
 /// Handle to the background pinch reader. Drained once per frame by the UI.
 pub struct PinchListener {
     rx: Receiver<f32>,
@@ -149,7 +160,8 @@ fn run(tx: Sender<f32>, ctx: egui::Context) {
                         if tx.send(factor).is_err() {
                             return;
                         }
-                        ctx.request_repaint();
+                        let to = TARGET.lock().map_or(eframe::egui::ViewportId::ROOT, |t| *t);
+                        ctx.request_repaint_of(to);
                     }
                 }
                 _ => {} // GesturePinchEvent is #[non_exhaustive]

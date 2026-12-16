@@ -147,13 +147,59 @@ impl Folio {
         }
     }
 
+    /// "Restart now": asked anywhere (Settings may be open in a document's
+    /// window of its own), done by the main window, which closes Folio as a
+    /// whole. See `do_restart`.
     pub(super) fn restart_for_update(&mut self, ctx: &egui::Context) {
+        self.restart_pending = true;
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// Close Folio and start the new copy once it's closed, back where this
+    /// one was: the window's place and size, the tabs (as always), and the
+    /// documents in windows of their own.
+    pub(super) fn do_restart(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.restart_pending) {
+            return;
+        }
+        let main = ctx.input(|i| i.raw.viewports.get(&egui::ViewportId::ROOT).cloned()).unwrap_or_default();
+        let maximized = main.maximized.unwrap_or(false);
+        let fullscreen = main.fullscreen.unwrap_or(false);
+        // The place to come back to when neither maximised nor full screen.
+        let rect = match (main.outer_rect, main.inner_rect) {
+            (Some(o), Some(i)) if !maximized && !fullscreen => Some([o.min.x, o.min.y, i.width(), i.height()]),
+            _ => None,
+        };
+        let back = crate::update::Comeback { rect, maximized, fullscreen, windows: self.window_docs() };
         self.remember_position();
+        self.remember_windows();
+        self.remember_tabs();
         self.save();
-        if crate::update::restart() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if crate::update::restart_after_exit(back) {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
         } else {
             self.notify(ctx, ToastKind::Error, tr("Couldn't restart Folio"), Some(tr("Close it and open it again.").to_string()));
+        }
+    }
+
+    /// Restarted after an update: open again the documents that were in
+    /// windows of their own, and bring the main window forward (the new
+    /// copy was started by the old one, not by a click, and desktops keep
+    /// such windows behind).
+    pub(super) fn come_back(&mut self, ctx: &egui::Context) {
+        for (id, path, name) in std::mem::take(&mut self.comeback_windows) {
+            if std::path::Path::new(&path).is_file() && !self.tabs.iter().any(|t| t.id == id) {
+                self.open_window(ctx, id, path, name);
+            }
+        }
+        if self.comeback_focus < 2 {
+            let t = ctx.input(|i| i.time);
+            // Once the window shows, and once more when it has settled.
+            if t > [0.2, 1.0][self.comeback_focus as usize] {
+                self.comeback_focus += 1;
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
 

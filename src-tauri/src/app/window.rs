@@ -15,6 +15,12 @@
 //! `engine::Seat`): its document stays open there beside the main window's,
 //! and a tab taken into a window is handed over as it is, not read again.
 //!
+//! Each window is drawn on its own (an egui "deferred" viewport): only when
+//! something in it changes, never because another window did. A document
+//! being scrolled in one window costs nothing in the others, however many
+//! are open. Its input goes through the same wheel glide as the main
+//! window's.
+//!
 //! The window's name in its bar is its tab: dragged onto the main window
 //! (or with the button beside it) the document goes back among the tabs,
 //! again without being read anew.
@@ -57,6 +63,8 @@ pub(super) struct Desk {
     flow_wait: Option<(crate::epub::Geom, f64)>,
     last_title: String,
     wheel_raw: (Vec2, Vec2),
+    /// The wheel's glide, its own (each window is scrolled on its own).
+    kinetic: crate::kinetic::Kinetic,
     #[cfg(target_os = "linux")]
     pinch_factor: f32,
     modal_was: bool,
@@ -78,6 +86,43 @@ pub(super) struct DocWindow {
 
 fn viewport_of(key: u64) -> egui::ViewportId {
     egui::ViewportId::from_hash_of(("folio-window", key))
+}
+
+impl DocWindow {
+    pub(super) fn viewport(&self) -> egui::ViewportId {
+        viewport_of(self.key)
+    }
+}
+
+thread_local! {
+    /// The app, while one of its windows is drawn. A window is drawn by
+    /// eframe on its own, outside `Folio::update`, through a callback that
+    /// can't hold the app; eframe hands the app to `raw_input_hook` just
+    /// before it, which leaves it here.
+    static HOST: std::cell::Cell<*mut Folio> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// Leave the app for the window about to be drawn (or none: the main
+/// window is being drawn, and holds the app itself).
+pub(super) fn host(app: Option<&mut Folio>) {
+    HOST.with(|h| h.set(app.map_or(std::ptr::null_mut(), |a| a as *mut Folio)));
+}
+
+/// Draw window `key`, with the app left by `raw_input_hook`.
+fn draw(ctx: &egui::Context, key: u64, class: egui::ViewportClass) {
+    let app = HOST.with(|h| h.get());
+    if app.is_null() {
+        // Inside the main window's own drawing (a window embedded in it,
+        // which a desktop never asks for): it sends the window back.
+        return;
+    }
+    // SAFETY: the pointer was taken from the `&mut Folio` eframe passed to
+    // `raw_input_hook` right before this viewport's frame, on this thread.
+    // eframe does not touch the app again until the frame ends, so nothing
+    // else holds it while this runs. It is cleared when the main window's
+    // frame starts, and only ever set from a live `&mut Folio`.
+    let app = unsafe { &mut *app };
+    app.draw_window(ctx, key, class);
 }
 
 /// The window icon, decoded once.
@@ -136,6 +181,7 @@ impl Folio {
             flow_wait: None,
             last_title: String::new(),
             wheel_raw: (Vec2::ZERO, Vec2::ZERO),
+            kinetic: Default::default(),
             #[cfg(target_os = "linux")]
             pinch_factor: 1.0,
             modal_was: false,
@@ -174,6 +220,7 @@ impl Folio {
         swap(&mut self.flow_wait, &mut d.flow_wait);
         swap(&mut self.last_title, &mut d.last_title);
         swap(&mut self.wheel_raw, &mut d.wheel_raw);
+        swap(&mut self.kinetic, &mut d.kinetic);
         #[cfg(target_os = "linux")]
         swap(&mut self.pinch_factor, &mut d.pinch_factor);
         swap(&mut self.modal_was, &mut d.modal_was);
@@ -293,12 +340,57 @@ impl Folio {
         ctx.request_repaint();
     }
 
-    /// What the engine sent for window `seat`, heard as that window.
+    /// What the engine sent for window `seat`, heard as that window, which
+    /// then draws it (on its own: the main window isn't drawn again).
     pub(super) fn window_res(&mut self, ctx: &egui::Context, seat: u64, res: Res) {
         let Some(i) = self.windows.iter().position(|w| w.key == seat) else { return };
         let mut w = self.windows.remove(i);
         self.as_window(&mut w, |f| f.handle_res(ctx, res));
         self.windows.insert(i, w);
+        ctx.request_repaint_of(viewport_of(seat));
+    }
+
+    /// A window's input, before it is drawn: the wheel as it came (for
+    /// turning pages), then the same glide as the main window's.
+    pub(super) fn window_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        host(Some(self));
+        let speed = self.scroll_speed();
+        let plain = self.data.no_inertia;
+        let Some(w) = self.windows.iter_mut().find(|w| viewport_of(w.key) == raw.viewport_id) else { return };
+        let d = &mut w.desk;
+        // Fingers pinching a trackpad also slide a little: that's not a
+        // scroll.
+        if d.reader.as_ref().and_then(|r| r.glide).is_some_and(|g| g.rate == GLIDE_PINCH) {
+            raw.events.retain(|e| !matches!(e, egui::Event::MouseWheel { modifiers, .. } if !modifiers.command && !modifiers.ctrl));
+        }
+        let (mut notches, mut pad) = (Vec2::ZERO, Vec2::ZERO);
+        for e in &raw.events {
+            if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
+                if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
+                    continue;
+                }
+                match unit {
+                    egui::MouseWheelUnit::Point => pad += *delta,
+                    _ => notches += *delta,
+                }
+            }
+        }
+        d.wheel_raw = (notches, pad);
+        if let Some(r) = d.reader.as_mut() {
+            if std::mem::take(&mut r.book_stop_glide) {
+                d.kinetic.stop();
+            }
+        }
+        if plain {
+            d.kinetic.plain(raw, speed);
+        } else if d.kinetic.process(raw, speed) {
+            ctx.request_repaint_of(raw.viewport_id);
+        }
+    }
+
+    /// The documents in windows of their own: id, path, name.
+    pub(super) fn window_docs(&self) -> Vec<(String, String, String)> {
+        self.windows.iter().filter(|w| !w.closed).filter_map(|w| w.desk.reader.as_ref().map(|r| (r.pdf_id.clone(), r.path.clone(), r.name.clone()))).collect()
     }
 
     /// Where each window's document was, for next time (Folio is closing).
@@ -310,7 +402,8 @@ impl Folio {
         self.windows = wins;
     }
 
-    /// Draw every window, and act on the ones closed or sent back.
+    /// Keep every window open (each draws itself, see `draw_window`), and
+    /// act on the ones closed or sent back.
     pub(super) fn ui_windows(&mut self, ctx: &egui::Context) {
         if let Some(key) = self.focus_window.take() {
             ctx.send_viewport_cmd_to(viewport_of(key), egui::ViewportCommand::Focus);
@@ -321,48 +414,7 @@ impl Folio {
         // Where the main window is on the screen, for a window's tab
         // dragged onto it.
         self.main_rect.set(ctx.input(|i| i.viewport().inner_rect));
-        let mut wins = std::mem::take(&mut self.windows);
-        for w in &mut wins {
-            let key = w.key;
-            let mut flags = (false, false);
-            self.as_window(w, |f| {
-                let title = if f.last_title.is_empty() { "Folio".to_string() } else { f.last_title.clone() };
-                let mut b = egui::ViewportBuilder::default().with_title(title).with_inner_size([1000.0, 1100.0]).with_min_inner_size([480.0, 420.0]).with_app_id("folio");
-                if let Some(icon) = icon() {
-                    b = b.with_icon(icon);
-                }
-                ctx.show_viewport_immediate(viewport_of(key), b, |ctx, class| {
-                    if class == egui::ViewportClass::Embedded {
-                        // No second window here (shouldn't happen on a
-                        // desktop): back among the tabs.
-                        flags.1 = true;
-                        return;
-                    }
-                    if ctx.input(|i| i.viewport().close_requested()) {
-                        if f.can_switch_tab() {
-                            flags.0 = true;
-                        } else {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                            f.toast(ctx, tr("Finish saving or signing first"));
-                        }
-                    }
-                    flags.1 |= f.ui_window_frame(ctx);
-                });
-                // Ctrl+W, or the reader closed its document.
-                if !matches!(f.view, View::Reader) || f.reader.is_none() {
-                    flags.0 = true;
-                }
-                if flags.0 || flags.1 {
-                    f.remember_position();
-                }
-            });
-            w.closed |= flags.0;
-            w.back |= flags.1;
-            if let Some(r) = &w.desk.reader {
-                w.id = r.pdf_id.clone();
-            }
-        }
-        for mut w in wins {
+        for mut w in std::mem::take(&mut self.windows) {
             if w.back && !self.can_switch_tab() {
                 // The main window is saving or signing: in a moment.
                 w.back = false;
@@ -393,6 +445,73 @@ impl Folio {
                 }
             }
         }
+        // A window left out here would close: each is named every time the
+        // main window is drawn. That costs nothing; it is drawn only when
+        // something in it changes.
+        for w in &self.windows {
+            let key = w.key;
+            let title = if w.desk.last_title.is_empty() { "Folio".to_string() } else { w.desk.last_title.clone() };
+            let mut b = egui::ViewportBuilder::default().with_title(title).with_inner_size([1000.0, 1100.0]).with_min_inner_size([480.0, 420.0]).with_app_id("folio");
+            if let Some(icon) = icon() {
+                b = b.with_icon(icon);
+            }
+            ctx.show_viewport_deferred(viewport_of(key), b, move |ctx, class| draw(ctx, key, class));
+        }
+    }
+
+    /// Draw window `key` (eframe calls for it when something in it changed).
+    fn draw_window(&mut self, ctx: &egui::Context, key: u64, class: egui::ViewportClass) {
+        let Some(i) = self.windows.iter().position(|w| w.key == key) else { return };
+        let mut w = self.windows.remove(i);
+        let mut flags = (false, false);
+        if class == egui::ViewportClass::Embedded {
+            // No second window here (shouldn't happen on a desktop): back
+            // among the tabs.
+            flags.1 = true;
+        } else {
+            let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+            self.as_window(&mut w, |f| {
+                #[cfg(target_os = "linux")]
+                {
+                    // The trackpad's pinch, while this window has the focus.
+                    f.pinch_factor = 1.0;
+                    if focused {
+                        crate::pinch::set_target(viewport_of(key));
+                        f.pinch_factor = f.pinch.take_factor();
+                    }
+                }
+                let _ = focused;
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if f.can_switch_tab() {
+                        flags.0 = true;
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        f.toast(ctx, tr("Finish saving or signing first"));
+                    }
+                }
+                flags.1 |= f.ui_window_frame(ctx);
+                // Ctrl+W, or the reader closed its document.
+                if !matches!(f.view, View::Reader) || f.reader.is_none() {
+                    flags.0 = true;
+                }
+                if flags.0 || flags.1 {
+                    f.remember_position();
+                }
+            });
+        }
+        w.closed |= flags.0;
+        w.back |= flags.1;
+        if let Some(r) = &w.desk.reader {
+            w.id = r.pdf_id.clone();
+        }
+        // The main window acts on a window closed or sent back, and shows
+        // what a click or a key here changed in what both share (the
+        // library, a highlight's colour). Scrolling alone leaves it be.
+        let acted = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. } | egui::Event::Key { pressed: true, .. })));
+        if w.closed || w.back || acted {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        self.windows.insert(i, w);
     }
 
     /// A window's contents: the bar with its name, then the reader and
@@ -400,23 +519,6 @@ impl Folio {
     /// main window's tabs.
     fn ui_window_frame(&mut self, ctx: &egui::Context) -> bool {
         let pal = self.pal;
-        // The wheel as it came, for turning pages (the main window has it
-        // from `raw_input_hook`, which only sees its own input).
-        self.wheel_raw = ctx.input(|i| {
-            let (mut notches, mut pad) = (Vec2::ZERO, Vec2::ZERO);
-            for e in &i.raw.events {
-                if let egui::Event::MouseWheel { unit, delta, modifiers } = e {
-                    if modifiers.ctrl || modifiers.command || modifiers.mac_cmd {
-                        continue;
-                    }
-                    match unit {
-                        egui::MouseWheelUnit::Point => pad += *delta,
-                        _ => notches += *delta,
-                    }
-                }
-            }
-            (notches, pad)
-        });
         let mut back = false;
         egui::TopBottomPanel::top(sid("window-bar"))
             .exact_height(BAR_H)

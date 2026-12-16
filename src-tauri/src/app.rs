@@ -909,6 +909,12 @@ pub struct Folio {
     m_immersive: bool,
     /// Momentum for wheel and trackpad scrolling.
     kinetic: crate::kinetic::Kinetic,
+    /// "Restart now" was asked for (the main window does it).
+    restart_pending: bool,
+    /// Restarted after an update: the documents to open in windows of their
+    /// own again, and how many times the window was brought forward.
+    comeback_windows: Vec<(String, String, String)>,
+    comeback_focus: u8,
     /// PDFs just added (id → when): their cards shine for a few seconds so
     /// they're easy to spot.
     fresh: HashMap<String, f64>,
@@ -1052,6 +1058,9 @@ impl Folio {
             m_search_focus: false,
             m_immersive: false,
             kinetic: Default::default(),
+            restart_pending: false,
+            comeback_windows: crate::update::comeback().map(|b| b.windows).unwrap_or_default(),
+            comeback_focus: if crate::update::comeback().is_some() { 0 } else { 2 },
             fresh: HashMap::new(),
             scroll_to_fresh: false,
             settings_open: false,
@@ -1733,12 +1742,6 @@ impl Folio {
     /// Open a PDF file in the reader, adding it to the library first if it is
     /// not there yet (so its highlights and reading position are kept).
     fn open_path(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
-        self.open_path_in(ctx, path, false);
-    }
-
-    /// `open_path`; with `window`, a document that isn't open in a tab
-    /// already goes into a window of its own (see `window.rs`).
-    fn open_path_in(&mut self, ctx: &egui::Context, path: std::path::PathBuf, window: bool) {
         if !path.is_file() {
             self.notify(ctx, ToastKind::Error, tr("File not found"), Some(path.display().to_string()));
             return;
@@ -1760,11 +1763,7 @@ impl Folio {
                 e
             }
         };
-        if window && entry.exists && !self.tabs.iter().any(|t| t.id == entry.id) {
-            self.open_window(ctx, entry.id.clone(), entry.path.clone(), entry.name.clone());
-        } else {
-            self.open_reader(&entry);
-        }
+        self.open_reader(&entry);
     }
 
     /// File → Open: pick a PDF and read it.
@@ -2666,6 +2665,13 @@ impl Folio {
 
 impl eframe::App for Folio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // A document's window of its own is about to be drawn (see
+        // `window.rs`): its input, and the app, for it.
+        if raw_input.viewport_id != egui::ViewportId::ROOT {
+            self.window_input(ctx, raw_input);
+            return;
+        }
+        window::host(None);
         // Wheel and trackpad scrolling with momentum, a bit faster than
         // egui's default (touch screens already have their own).
         if self.mobile {
@@ -2781,9 +2787,22 @@ impl eframe::App for Folio {
         // Drain any trackpad pinch that arrived since the last frame. Done every
         // frame (not only in the reader) so factors never pile up in the channel
         // and fire late; `apply_scroll_zoom` consumes this when a doc is open.
+        // It goes to the window with the focus: this one, or a document's
+        // window of its own (which takes it as it draws).
         #[cfg(target_os = "linux")]
         {
-            self.pinch_factor = self.pinch.take_factor();
+            let focused = |id: egui::ViewportId| ctx.input(|i| i.raw.viewports.get(&id).and_then(|v| v.focused)).unwrap_or(false);
+            let main = focused(egui::ViewportId::ROOT) || self.windows.is_empty();
+            let window = self.windows.iter().any(|w| focused(w.viewport()));
+            self.pinch_factor = 1.0;
+            if main {
+                crate::pinch::set_target(egui::ViewportId::ROOT);
+                self.pinch_factor = self.pinch.take_factor();
+            } else if !window {
+                // No window of Folio's has the focus: dropped, so it
+                // doesn't fire late.
+                self.pinch.take_factor();
+            }
         }
         // absorb everything the worker produced since the last frame
         for (seat, res) in self.worker.drain() {
@@ -2804,6 +2823,9 @@ impl eframe::App for Folio {
             self.tabs_restored = true;
             self.restore_tabs();
         }
+        // After an update: Folio restarting, or just restarted.
+        self.come_back(ctx);
+        self.do_restart(ctx);
         self.tab_keys(ctx);
         self.step_keys(ctx);
         self.track_steps();
@@ -2830,15 +2852,13 @@ impl eframe::App for Folio {
         // open what it was given.
         #[cfg(not(target_os = "android"))]
         while let Some(file) = crate::instance::take() {
-            // While a document is being read, another one opened from the
-            // file manager comes up in a window of its own beside it.
-            let beside = file.is_some() && self.can_pop_out() && matches!(self.view, View::Reader) && self.reader.is_some();
-            if !beside {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            }
+            // It opens in a tab here, like any other (a tab can be dragged
+            // off into a window of its own). One already in a window of its
+            // own brings that window forward instead.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if let Some(path) = file {
-                self.open_path_in(ctx, path, beside);
+                self.open_path(ctx, path);
             }
         }
         // Ctrl/⌘+, opens the settings.

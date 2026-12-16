@@ -50,6 +50,9 @@ pub fn run_desktop() -> eframe::Result<()> {
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
     }
+    // Read before any other thread starts (it is taken out of the
+    // environment, so nothing started later inherits it).
+    let _ = update::comeback();
     let startup_open = instance::file_arg();
     // Already open? Hand it the file (or just bring it forward) and stop.
     // Screenshot runs are separate on purpose.
@@ -73,6 +76,13 @@ pub fn run_desktop() -> eframe::Result<()> {
     // switches to the touch layout (see `Folio::update`).
     let (size, min) = if platform::is_phone() { ([412.0, 880.0], [320.0, 480.0]) } else { ([1440.0, 900.0], [360.0, 480.0]) };
     let mut viewport = egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size(min).with_title("Folio");
+    // Restarted after an update: back where the window was, as it was.
+    if let Some(back) = update::comeback() {
+        if let Some([x, y, w, h]) = back.rect {
+            viewport = viewport.with_position([x, y]).with_inner_size([w.max(min[0]), h.max(min[1])]);
+        }
+        viewport = viewport.with_maximized(back.maximized).with_fullscreen(back.fullscreen);
+    }
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -95,7 +105,11 @@ pub fn run_desktop() -> eframe::Result<()> {
         }));
     }
 
-    eframe::run_native("Folio", native_options, Box::new(move |cc| Ok(Box::new(app::Folio::new(cc, startup_open)))))
+    let out = eframe::run_native("Folio", native_options, Box::new(move |cc| Ok(Box::new(app::Folio::new(cc, startup_open)))));
+    // "Restart now" after an update: this copy is closed and its library
+    // saved, so the new one starts clean.
+    update::finish_restart();
+    out
 }
 
 /// Run the Android app (called from the `android` crate's `android_main`).
