@@ -670,6 +670,9 @@ struct Reader {
     selection: Option<Selection>,
     open_failed: Option<String>,
     scroll_offset: f32, // last vertical scroll offset, for zoom-to-cursor
+    /// How far the pages could be scrolled last frame (both ways), and at
+    /// which zoom.
+    scroll_max: Option<(f32, Vec2)>,
     scroll_x: f32,      // last horizontal scroll offset, same purpose
     /// Horizontal offset to apply next frame (a zoom keeps the spot under the
     /// pointer or fingers in place sideways too).
@@ -2472,6 +2475,7 @@ impl Folio {
             selection: None,
             open_failed: None,
             scroll_offset: 0.0,
+            scroll_max: None,
             scroll_x: 0.0,
             force_x: None,
             pending_delete: None,
@@ -2564,6 +2568,7 @@ impl Folio {
                         r.page_count = page_count;
                         r.default_size = first_size;
                         r.pages = (0..page_count).map(|_| PageSlot::default()).collect();
+                        r.scroll_max = None;
                         // Mark it as just opened, for "Continue reading".
                         let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None, rot: r.rot, book: Some(r.book) });
                         pos.pages = page_count;
@@ -2587,6 +2592,7 @@ impl Folio {
                             slot.size_pts = Some(size);
                         }
                         r.anchors = anchors;
+                        r.scroll_max = None; // the pages end elsewhere now
                         // Marks pinned to words move to the pages those
                         // words are on now (for the Highlights list).
                         if !r.anchors.is_empty() {
@@ -6038,10 +6044,30 @@ impl Folio {
                 // A grabbable handle stands in for the scroll bar (below).
                 area = area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
             }
+            // egui draws the pages at the offset asked for and only then keeps
+            // it within the pages, so one past the end drew them past it for
+            // a frame. A glide into the end did that every frame, by less
+            // each time: the page shook at the bottom of the document. It
+            // stops at the end instead.
+            let end = held_max(reader);
             if let Some(off) = forced_offset {
+                let off = match end {
+                    Some(m) if off > m.y => {
+                        reader.pan_vel.y = 0.0;
+                        m.y
+                    }
+                    _ => off,
+                };
                 area = area.vertical_scroll_offset(off);
             }
             if let Some(x) = reader.force_x.take() {
+                let x = match end {
+                    Some(m) if x > m.x => {
+                        reader.pan_vel.x = 0.0;
+                        m.x
+                    }
+                    _ => x,
+                };
                 area = area.horizontal_scroll_offset(x);
             }
             // The page column is as wide as the widest page at this zoom, so a
@@ -6097,6 +6123,7 @@ impl Folio {
                 });
             });
 
+            reader.scroll_max = Some((reader.zoom, (area_out.content_size - area_out.inner_rect.size()).max(Vec2::ZERO)));
             reader.scroll_offset = area_out.state.offset.y;
             reader.scroll_x = area_out.state.offset.x;
             let max_off = (area_out.content_size.y - area_out.inner_rect.height()).max(1.0);
@@ -7429,6 +7456,12 @@ impl ZoomGlide {
 fn glide_to(r: &mut Reader, to: f32, at: Vec2, rate: f32, now: f64) {
     r.glide = Some(ZoomGlide { to: to.clamp(ZOOM_MIN, ZOOM_MAX), at, rate: if motion(1.0) > 0.0 { rate } else { f32::INFINITY }, fit: false });
     r.zoom_changed_at = now;
+}
+
+/// How far the pages could be scrolled last frame, if they're still drawn
+/// the same size (a zoom moves the end).
+fn held_max(r: &Reader) -> Option<Vec2> {
+    r.scroll_max.filter(|(z, _)| (*z - r.zoom).abs() < 1e-4).map(|(_, m)| m)
 }
 
 /// One frame of the glide. Returns the scroll offset to force, if it moved.
