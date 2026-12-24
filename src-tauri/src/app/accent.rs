@@ -246,6 +246,19 @@ mod tests {
     }
 
     #[test]
+    fn each_theme_has_its_own_look() {
+        let themes = Pal::themes();
+        let bgs: std::collections::HashSet<_> = themes.iter().map(|(n, _)| Pal::themed(n, "").bg).collect();
+        assert_eq!(bgs.len(), themes.len());
+        // Text stands out from the background: light text on dark themes.
+        for (n, _) in themes {
+            let p = Pal::themed(n, "");
+            let lum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+            assert_eq!(Pal::is_dark(n), lum(p.txt) > lum(p.bg), "{n}");
+        }
+    }
+
+    #[test]
     fn icon_gold_takes_the_accent() {
         let mut px = [255, 194, 14, 255, 30, 30, 34, 255];
         recolour(&mut px, Color32::from_rgb(0x5b, 0xa8, 0x9f));

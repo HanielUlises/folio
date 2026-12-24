@@ -597,6 +597,57 @@ pub fn set_landscape(on: bool) {
     let _ = on;
 }
 
+/// Page turns asked for with the volume buttons, not yet taken (+ forward).
+static VOLUME_TURNS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The UI's context, to wake it when a volume button is pressed while idle.
+static WAKE: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+/// Remember the UI's context, so input from Java can wake it.
+pub fn set_wake(ctx: &egui::Context) {
+    let _ = WAKE.set(ctx.clone());
+}
+
+/// Android: a volume button was pressed in the reader (`dir` 1 for down,
+/// the next page; -1 for up). Called from Java on its own thread.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn volume_key(dir: i32) {
+    VOLUME_TURNS.fetch_add(dir.signum(), std::sync::atomic::Ordering::Relaxed);
+    if let Some(ctx) = WAKE.get() {
+        ctx.request_repaint();
+    }
+}
+
+/// The page turns asked for with the volume buttons since last asked.
+pub fn take_volume_turns() -> i32 {
+    VOLUME_TURNS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Android: whether the volume buttons turn pages (only while reading; the
+/// rest of the time they change the volume, as everywhere).
+pub fn set_volume_paging(on: bool) {
+    #[cfg(target_os = "android")]
+    android::with_env(|env, act| {
+        env.call_method(act, "setVolumePaging", "(Z)V", &[jni::objects::JValue::Bool(on as u8)])?;
+        Ok(())
+    });
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+    if !on {
+        take_volume_turns();
+    }
+}
+
+/// Android: keep the screen from dimming and locking (while reading).
+pub fn set_keep_screen_on(on: bool) {
+    #[cfg(target_os = "android")]
+    android::with_env(|env, act| {
+        env.call_method(act, "setKeepScreenOn", "(Z)V", &[jni::objects::JValue::Bool(on as u8)])?;
+        Ok(())
+    });
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
 /// Android: give the launcher icon the accent ("", "teal", "slate", "lavender" or "terracotta"). It
 /// changes once Folio is left, when the launcher can redraw it.
 pub fn set_launcher_icon(key: &str) {
@@ -700,4 +751,21 @@ pub fn set_keyboard(show: bool) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = show;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn volume_buttons_add_up_and_are_taken_once() {
+        super::take_volume_turns();
+        super::volume_key(1);
+        super::volume_key(1);
+        super::volume_key(-1);
+        assert_eq!(super::take_volume_turns(), 1);
+        assert_eq!(super::take_volume_turns(), 0);
+        // Leaving the reader forgets presses not yet used.
+        super::volume_key(-1);
+        super::set_volume_paging(false);
+        assert_eq!(super::take_volume_turns(), 0);
+    }
 }

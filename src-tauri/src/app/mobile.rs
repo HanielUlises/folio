@@ -188,19 +188,30 @@ impl Folio {
                         self.start_topic_rename(&id);
                     }
                     ui.add_space(10.0);
-                    let gap = 12.0;
-                    let avail = ui.available_width();
-                    let cols = (((avail + gap) / (150.0 + gap)).floor() as usize).max(2);
-                    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-                    let cover_h = card_w / 0.707;
-                    for row in pdfs.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for pdf in row {
-                                self.ui_card(ui, ctx, pdf, card_w, cover_h, "m");
-                            }
-                        });
-                        ui.add_space(gap);
+                    if self.data.m_layout == 2 {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for pdf in &pdfs {
+                            self.ui_list_row(ui, pdf);
+                        }
+                    } else {
+                        // Two columns, or three smaller ones (more on a
+                        // tablet), all the same width.
+                        let compact = self.data.m_layout == 1;
+                        let gap = if compact { 8.0 } else { 12.0 };
+                        let avail = ui.available_width();
+                        let (least, want) = if compact { (3, 104.0) } else { (2, 150.0) };
+                        let cols = (((avail + gap) / (want + gap)).floor() as usize).max(least);
+                        let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                        let cover_h = card_w / 0.707;
+                        for row in pdfs.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for pdf in row {
+                                    self.ui_card(ui, ctx, pdf, card_w, cover_h, "m");
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
                     }
                     ui.add_space(90.0); // room above the floating button
                 });
@@ -284,15 +295,43 @@ impl Folio {
         let pal = self.pal;
         let mut set = None;
         let mut rename: Option<String> = None;
-        egui::ScrollArea::horizontal().id_salt("m-chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+        // The filter changed since last drawn (here or elsewhere): bring its
+        // chip into view, so a topic far along the strip isn't left hidden.
+        let seen_id = egui::Id::new("m-chips-filter");
+        // Asked for over a few passes: the first may only measure the strip
+        // (egui discards it), and a request made then is lost.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let since = match ui.ctx().data(|d| d.get_temp::<(Filter, u64)>(seen_id)) {
+            Some((f, at)) if f == self.filter => at,
+            _ => pass,
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(seen_id, (self.filter.clone(), since)));
+        let changed = pass - since < 4;
+        if changed {
+            ui.ctx().request_repaint();
+        }
+        let reveal = |r: &egui::Response, active: bool| {
+            if active && changed {
+                r.scroll_to_me(Some(egui::Align::Center));
+            }
+        };
+        let out = egui::ScrollArea::horizontal().id_salt("m-chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if browser::chip(ui, &pal, tr("All"), matches!(self.filter, Filter::All), None).clicked() {
+                let all = matches!(self.filter, Filter::All);
+                let c = browser::chip(ui, &pal, tr("All"), all, None);
+                reveal(&c, all);
+                if c.clicked() {
                     set = Some(Filter::All);
                 }
                 let unsorted = self.data.pdfs.iter().any(|p| p.topic_ids.is_empty());
-                if unsorted && browser::chip(ui, &pal, tr("Unsorted"), matches!(self.filter, Filter::Unsorted), None).clicked() {
-                    set = Some(Filter::Unsorted);
+                if unsorted {
+                    let on = matches!(self.filter, Filter::Unsorted);
+                    let c = browser::chip(ui, &pal, tr("Unsorted"), on, None);
+                    reveal(&c, on);
+                    if c.clicked() {
+                        set = Some(Filter::Unsorted);
+                    }
                 }
                 // Top-level topics, and the subtopics of the one open (and of
                 // the topics it sits in), each after its parent.
@@ -319,6 +358,7 @@ impl Folio {
                     }
                     let active = matches!(&self.filter, Filter::Topic(id) if id == &t.id);
                     let chip = browser::chip(ui, &pal, &t.name, active, Some(parse_hex(&t.color)));
+                    reveal(&chip, active);
                     // Hold a topic for its actions.
                     if chip.long_touched() || chip.secondary_clicked() {
                         rename = Some(t.id.clone());
@@ -329,17 +369,98 @@ impl Folio {
                 }
                 for t in &self.data.tags {
                     let active = matches!(&self.filter, Filter::Tag(id) if id == &t.id);
-                    if browser::chip(ui, &pal, &format!("#{}", t.name), active, Some(parse_hex(&t.color))).clicked() {
+                    let chip = browser::chip(ui, &pal, &format!("#{}", t.name), active, Some(parse_hex(&t.color)));
+                    reveal(&chip, active);
+                    if chip.clicked() {
                         set = Some(if active { Filter::All } else { Filter::Tag(t.id.clone()) });
                     }
                 }
             });
         });
+        // More chips past the right edge: a chevron there says the strip
+        // slides (it was cut off mid-word with nothing to show for it).
+        // (The scroll area's rect runs down the whole panel; the strip is
+        // only as tall as its chips.)
+        let view = Rect::from_min_size(out.inner_rect.min, Vec2::new(out.inner_rect.width(), out.content_size.y)).intersect(ui.clip_rect());
+        if out.state.offset.x + view.width() < out.content_size.x - 1.0 {
+            // Past the strip's own edge too: egui lets its content show a few
+            // points beyond it (room for focus outlines).
+            let edge = Rect::from_min_max(Pos2::new(view.right() - 28.0, view.top()), view.right_bottom() + Vec2::new(ui.visuals().clip_rect_margin + 1.0, 0.0));
+            let p = ui.painter().with_clip_rect(edge.intersect(ui.clip_rect()));
+            p.rect_filled(edge, CornerRadius::ZERO, ui.visuals().panel_fill);
+            icon::draw(&p, Icon::ChevronRight, Rect::from_center_size(edge.center() - Vec2::new(0.0, 1.0), Vec2::splat(18.0)), pal.txt_dim);
+        }
         if let Some(f) = set {
             self.filter = f;
         }
         if let Some(id) = rename {
             self.m_menu = Some(MMenu::Topic(id));
+        }
+    }
+
+    /// One document as a list row: its cover small, its name, size, topics
+    /// and how far it has been read, and its ⋮. A tap opens it; holding it
+    /// (or the ⋮) gives its actions.
+    fn ui_list_row(&mut self, ui: &mut egui::Ui, pdf: &PdfEntry) {
+        let pal = self.pal;
+        const H: f32 = 76.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), H), Sense::click());
+        let clip = ui.clip_rect();
+        if !clip.expand2(Vec2::new(0.0, clip.height() * 0.5)).intersects(rect) {
+            return;
+        }
+        let p = ui.painter().clone();
+        if resp.is_pointer_button_down_on() {
+            p.rect_filled(rect, CornerRadius::same(10), pal.card_hov.gamma_multiply(0.7));
+        }
+        // The cover, as on a card but small.
+        let thumb = Rect::from_min_size(rect.left_top() + Vec2::new(4.0, 8.0), Vec2::new((H - 16.0) * 0.707, H - 16.0));
+        p.rect_filled(thumb, CornerRadius::same(5), pal.card);
+        self.ensure_cover(pdf);
+        match self.covers.get(&pdf.id) {
+            Some(super::Cover::Ready(tex)) => super::paint_cover(&p, tex, thumb, 0.0, CornerRadius::same(5), &pal),
+            _ => icon::draw(&p, Icon::File, Rect::from_center_size(thumb.center(), Vec2::splat(20.0)), pal.txt_dim.gamma_multiply(0.5)),
+        }
+        p.rect_stroke(thumb, CornerRadius::same(5), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+        let progress = self.data.positions.get(&pdf.id).filter(|r| r.pages > 0 && r.page > 1).map(|r| r.progress());
+        if let Some(f) = progress {
+            let bar = Rect::from_min_size(Pos2::new(thumb.left() + 1.0, thumb.bottom() - 3.0), Vec2::new(thumb.width() - 2.0, 2.5));
+            p.rect_filled(bar, CornerRadius::ZERO, Color32::from_black_alpha(80));
+            p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * f, 2.5)), CornerRadius::ZERO, pal.accent);
+        }
+        // The ⋮, finger-sized, at the right.
+        let dots = Rect::from_center_size(Pos2::new(rect.right() - 22.0, rect.center().y), Vec2::splat(44.0));
+        let dots_resp = ui.interact(dots, egui::Id::new(("m-row-dots", pdf.id.as_str())), Sense::click());
+        icon::draw(&p, Icon::DotsV, Rect::from_center_size(dots.center(), Vec2::splat(20.0)), pal.txt_dim);
+        // Name and what it holds, between the two.
+        let x = thumb.right() + 14.0;
+        let text_w = (dots.left() - 4.0 - x).max(20.0);
+        let name_font = egui::FontId::proportional(15.0);
+        let name = fit_text(&p, &pdf.name, &name_font, text_w);
+        p.text(Pos2::new(x, rect.center().y - 11.0), egui::Align2::LEFT_CENTER, &name, name_font, if pdf.exists { pal.txt } else { pal.txt_dim });
+        let topics: Vec<&str> = pdf.topic_ids.iter().filter_map(|id| self.data.topic(id)).map(|t| t.name.as_str()).collect();
+        let mut meta = vec![super::fmt_size(pdf.size)];
+        match topics.len() {
+            0 => {}
+            1 => meta.push(topics[0].to_string()),
+            n => meta.push(trf!("{n} topics", n = n)),
+        }
+        if let Some(f) = progress {
+            meta.push(format!("{}%", (f * 100.0).round() as u32));
+        }
+        if !pdf.exists {
+            meta.insert(0, tr("missing").to_string());
+        }
+        let meta_font = egui::FontId::proportional(12.5);
+        let meta = fit_text(&p, &meta.join(" · "), &meta_font, text_w);
+        p.text(Pos2::new(x, rect.center().y + 12.0), egui::Align2::LEFT_CENTER, meta, meta_font, if pdf.exists { pal.txt_dim } else { Color32::from_rgb(0xe0, 0x5d, 0x5d) });
+        // A hairline between rows, under the text only.
+        p.hline(x..=rect.right(), rect.bottom() - 0.5, Stroke::new(1.0_f32, pal.border.gamma_multiply(0.6)));
+        if dots_resp.clicked() || resp.long_touched() || resp.secondary_clicked() {
+            self.m_menu = Some(MMenu::Card(pdf.id.clone()));
+        } else if resp.clicked() && !dots_resp.hovered() {
+            self.selected.clear();
+            self.open_reader(pdf);
         }
     }
 
@@ -899,7 +1020,20 @@ impl Folio {
     fn ui_mobile_lib_menu(&mut self, ctx: &egui::Context) -> (bool, Option<LibAction>) {
         let pal = self.pal;
         let mut act = None;
+        let layout = self.data.m_layout;
+        let mut pick = None;
         let dismiss = bottom_sheet(ctx, &pal, "m-lib-menu", |ui| {
+            // How the documents are shown.
+            let w = ((ui.available_width() - 2.0 * 8.0) / 3.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (k, ic, label) in [(0, Icon::Grid2, tr("Grid")), (1, Icon::Grid3, tr("Compact")), (2, Icon::List, tr("List"))] {
+                    if sheet_tile(ui, &pal, ic, label, w, true, layout == k).clicked() {
+                        pick = Some(k);
+                    }
+                }
+            });
+            ui.add_space(6.0);
             if sheet_row(ui, &pal, Icon::Open, pal.txt, tr("Open a document"), true).clicked() {
                 act = Some(LibAction::Open);
             }
@@ -930,6 +1064,10 @@ impl Folio {
             }
             ui.add_space(6.0);
         });
+        if let Some(k) = pick.filter(|k| *k != self.data.m_layout) {
+            self.data.m_layout = k;
+            self.save();
+        }
         (dismiss, act)
     }
 

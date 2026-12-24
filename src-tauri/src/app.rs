@@ -71,6 +71,43 @@ impl Pal {
         }
     }
 
+    /// Graphite: a dimmed dark theme, mid greys instead of near black, for
+    /// those who find the dark one too deep.
+    const fn graphite() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x2b, 0x2d, 0x31),
+            panel: Color32::from_rgb(0x31, 0x33, 0x38),
+            card: Color32::from_rgb(0x38, 0x3a, 0x40),
+            card_hov: Color32::from_rgb(0x42, 0x44, 0x4b),
+            border: Color32::from_rgb(0x4b, 0x4e, 0x56),
+            accent: Color32::from_rgb(0xd4, 0xa8, 0x43),
+            txt: Color32::from_rgb(0xe8, 0xe8, 0xea),
+            txt_dim: Color32::from_rgb(0xa3, 0xa5, 0xab),
+            page_bg: Color32::from_rgb(0x36, 0x38, 0x3d),
+            select_fill: Color32::from_rgba_premultiplied(0x19, 0x48, 0x60, 0x69),
+            on_accent: Color32::BLACK,
+            swatch: "#d4a843",
+        }
+    }
+
+    /// Fog: a soft light grey, dark text, less glare than the light theme.
+    const fn fog() -> Self {
+        Self {
+            bg: Color32::from_rgb(0xd6, 0xd8, 0xdb),
+            panel: Color32::from_rgb(0xcc, 0xce, 0xd2),
+            card: Color32::from_rgb(0xe3, 0xe4, 0xe7),
+            card_hov: Color32::from_rgb(0xc4, 0xc7, 0xcc),
+            border: Color32::from_rgb(0xb5, 0xb8, 0xbe),
+            accent: Color32::from_rgb(0xb8, 0x8a, 0x2a),
+            txt: Color32::from_rgb(0x1d, 0x1f, 0x23),
+            txt_dim: Color32::from_rgb(0x58, 0x5c, 0x64),
+            page_bg: Color32::from_rgb(0xc6, 0xc9, 0xce),
+            select_fill: Color32::from_rgba_premultiplied(0x2c, 0x6f, 0x99, 0x55),
+            on_accent: Color32::BLACK,
+            swatch: "#d4a843",
+        }
+    }
+
     /// True light theme: near-white surfaces, neutral greys.
     const fn light() -> Self {
         Self {
@@ -111,13 +148,20 @@ impl Pal {
         match name {
             "light" => Self::light(),
             "sepia" => Self::sepia(),
+            "graphite" => Self::graphite(),
+            "fog" => Self::fog(),
             _ => Self::dark(),
         }
     }
 
     /// Whether a theme name wants egui's dark base visuals.
     fn is_dark(name: &str) -> bool {
-        !matches!(name, "light" | "sepia")
+        !matches!(name, "light" | "sepia" | "fog")
+    }
+
+    /// The themes offered, darkest first, with their names.
+    fn themes() -> [(&'static str, &'static str); 5] {
+        [("dark", tr("Dark")), ("graphite", tr("Graphite")), ("fog", tr("Fog")), ("light", tr("Light")), ("sepia", tr("Sepia"))]
     }
 }
 
@@ -152,6 +196,12 @@ const TURN_SECS: f64 = 0.3;
 const FRESH_SECS: f64 = 5.0;
 /// How many documents "Continue reading" shows before "See all".
 const RECENT_SHOWN: usize = 5;
+/// How long the library waits for changes to settle before it is written.
+const SAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+/// How long the screen stays on in the reader after the last touch (s).
+const SCREEN_ON_FOR: f64 = 10.0 * 60.0;
+/// How long a page stays on screen before it is remembered as the place.
+const PLACE_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 /// After a zoom change, pages keep showing their (stretched) old bitmap until
 /// the zoom has been still this long, then re-render once at the final size —
 /// instead of rendering every intermediate step of a pinch or wheel zoom.
@@ -961,6 +1011,18 @@ pub struct Folio {
     index_seen: u64,
     /// Goes up whenever the library is saved (see `search_hits`).
     data_gen: std::cell::Cell<u64>,
+    /// Since when the library has changes not yet handed to the writer
+    /// (see `write_library`).
+    library_dirty: std::cell::Cell<Option<std::time::Instant>>,
+    /// The page on screen and since when (see `keep_place`).
+    page_seen: Option<(String, u32, std::time::Instant)>,
+    /// Whether Folio had the focus last frame.
+    had_focus: bool,
+    /// What the phone was last told (see `phone_reading`): volume buttons
+    /// turn pages; the screen stays on. And when it was last touched.
+    volume_paging: bool,
+    screen_kept_on: bool,
+    last_touch: f64,
     /// The last search's results: (search, generations) and the matches.
     search_cache: std::cell::RefCell<Option<((String, u64, u64), HashMap<String, crate::search::Hit>)>>,
     /// See `doc_facts`: (index generation, by id: (file size, facts)).
@@ -973,6 +1035,7 @@ impl Folio {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_open: Option<std::path::PathBuf>) -> Self {
         #[cfg(not(target_os = "android"))]
         crate::instance::set_ctx(&cc.egui_ctx);
+        platform::set_wake(&cc.egui_ctx);
         textbox::install_fonts(&cc.egui_ctx);
         let mut data = AppData::load();
         // Getting started, once: not over a document asked to open.
@@ -1082,6 +1145,12 @@ impl Folio {
             index_checked: -10.0,
             index_seen: 0,
             data_gen: Default::default(),
+            library_dirty: Default::default(),
+            page_seen: None,
+            had_focus: true,
+            volume_paging: false,
+            screen_kept_on: false,
+            last_touch: 0.0,
             search_cache: Default::default(),
             facts_cache: std::cell::RefCell::new((u64::MAX, HashMap::new())),
             corpus_cache: std::cell::RefCell::new((u64::MAX, Default::default())),
@@ -1101,7 +1170,7 @@ impl Folio {
         }
     }
 
-    /// Switch to a named theme ("dark" | "light" | "sepia") and persist it.
+    /// Switch to a named theme (see `Pal::themes`) and persist it.
     fn set_theme(&mut self, ctx: &egui::Context, name: &str) {
         if self.data.theme == name {
             return;
@@ -1113,8 +1182,98 @@ impl Folio {
     }
 
     fn save(&self) {
-        self.data.save();
+        self.mark_unsaved();
         self.data_gen.set(self.data_gen.get() + 1);
+    }
+
+    /// The library changed: it is written shortly (`write_library`), so a
+    /// burst of changes (pages turned, a slider dragged) is one write.
+    fn mark_unsaved(&self) {
+        if self.library_dirty.get().is_none() {
+            self.library_dirty.set(Some(std::time::Instant::now()));
+        }
+    }
+
+    /// Hand the library to the writer thread once changes have settled, or
+    /// at once with `now` (closing, leaving the app).
+    /// Keep the place in the open document without waiting for it to be
+    /// closed: a phone can end Folio at any time once it is out of sight, and
+    /// then nothing else would. A page is remembered once it has stayed on
+    /// screen a moment (not every page scrolled past), and everything is
+    /// written at once when Folio loses the focus.
+    fn keep_place(&mut self, ctx: &egui::Context) {
+        let focus = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        if self.had_focus && !focus {
+            self.remember_position();
+            self.write_library(true);
+        }
+        self.had_focus = focus;
+        let Some(r) = &self.reader else {
+            self.page_seen = None;
+            return;
+        };
+        if r.page_count == 0 {
+            return;
+        }
+        let page = r.current_page;
+        match &self.page_seen {
+            Some((id, p, _)) if *id == r.pdf_id && *p == page => {}
+            _ => {
+                self.page_seen = Some((r.pdf_id.clone(), page, std::time::Instant::now()));
+                ctx.request_repaint_after(PLACE_AFTER);
+                return;
+            }
+        }
+        let since = self.page_seen.as_ref().map_or(PLACE_AFTER, |s| s.2.elapsed());
+        let kept = self.data.positions.get(&r.pdf_id).map(|p| p.page);
+        if kept != Some(page) {
+            if since >= PLACE_AFTER {
+                self.remember_position();
+            } else {
+                ctx.request_repaint_after(PLACE_AFTER - since);
+            }
+        }
+    }
+
+    /// On a phone, while a document is open: the volume buttons turn its
+    /// pages (unless turned off in Settings), and the screen stays on, so it
+    /// doesn't dim halfway down a page. A phone left untouched for a while
+    /// may sleep again, so a reader who walks away doesn't drain the battery.
+    fn phone_reading(&mut self, ctx: &egui::Context) {
+        if !platform::is_phone() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_down() || i.any_touches()) {
+            self.last_touch = now;
+        }
+        let reading = matches!(self.view, View::Reader) && self.reader.as_ref().is_some_and(|r| r.open_failed.is_none()) && self.had_focus;
+        let volume = reading && !self.data.no_volume_pages;
+        if volume != self.volume_paging {
+            self.volume_paging = volume;
+            platform::set_volume_paging(volume);
+        }
+        let idle = now - self.last_touch;
+        let awake = reading && idle < SCREEN_ON_FOR;
+        if awake != self.screen_kept_on {
+            self.screen_kept_on = awake;
+            platform::set_keep_screen_on(awake);
+        }
+        if awake {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(SCREEN_ON_FOR - idle + 0.5));
+        }
+    }
+
+    /// Returns how long until it is due, when it is still waiting.
+    fn write_library(&self, now: bool) -> Option<std::time::Duration> {
+        let waited = self.library_dirty.get()?.elapsed();
+        if now || waited >= SAVE_AFTER {
+            self.library_dirty.set(None);
+            self.data.save();
+            None
+        } else {
+            Some(SAVE_AFTER - waited)
+        }
     }
 
     /// Read files the search index doesn't have yet, two at a time, in the
@@ -2409,7 +2568,7 @@ impl Folio {
                         let pos = self.data.positions.entry(r.pdf_id.clone()).or_insert(ReadPos { page: 1, zoom: r.zoom, pages: 0, opened: 0, anchor: None, rot: r.rot, book: Some(r.book) });
                         pos.pages = page_count;
                         pos.opened = now_ms();
-                        self.data.save();
+                        self.mark_unsaved();
                     }
                 }
             }
@@ -2734,6 +2893,8 @@ impl eframe::App for Folio {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.remember_position();
         self.remember_windows();
+        self.write_library(true);
+        AppData::flush();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2742,6 +2903,11 @@ impl eframe::App for Folio {
         let pal = self.pal;
         // Performance mode: no animations anywhere, egui's own included.
         REDUCED_MOTION.store(self.data.perf_mode, std::sync::atomic::Ordering::Relaxed);
+        self.keep_place(ctx);
+        self.phone_reading(ctx);
+        if let Some(wait) = self.write_library(false) {
+            ctx.request_repaint_after(wait);
+        }
         let anim = if self.data.perf_mode { 0.0 } else { ANIM_TIME };
         if ctx.style().animation_time != anim {
             ctx.style_mut(|s| s.animation_time = anim);
@@ -7355,9 +7521,19 @@ fn typical_page(r: &Reader) -> Option<(f32, f32)> {
     (w > 0 && h > 0).then_some((w as f32, h as f32))
 }
 
+/// The room left either side of a page that fits the view. A phone gives
+/// its narrow screen to the page; a desktop window keeps a margin.
+fn side_pad() -> f32 {
+    if platform::is_mobile() {
+        4.0
+    } else {
+        20.0
+    }
+}
+
 fn fit_size(w: f32, h: f32, fit: Fit, view: Vec2) -> f32 {
-    // Leave a margin either side and room for the scrollbar.
-    let zw = (view.x - 40.0).max(80.0) / w;
+    // Leave a margin either side (and room for the scrollbar).
+    let zw = (view.x - 2.0 * side_pad()).max(80.0) / w;
     let z = match fit {
         Fit::Width => zw,
         Fit::Page => zw.min((view.y - 2.0 * TOP_PAD).max(80.0) / h),
@@ -7447,10 +7623,10 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
 
     let mut cur = spread_start(reader.current_page.clamp(1, n), two);
     let size = spread_size(reader, cur);
-    let fits_x = size.x + 40.0 <= viewport.width() + 0.5;
+    let fits_x = size.x + 2.0 * side_pad() <= viewport.width() + 0.5;
     let fits_y = size.y + 2.0 * TOP_PAD <= viewport.height() + 0.5;
     // How far apart neighbouring spreads sit while sliding.
-    let pitch = viewport.width().max(size.x + 40.0) + 24.0;
+    let pitch = viewport.width().max(size.x + 2.0 * side_pad()) + 24.0;
     let mut forced = forced_offset;
     let mut turn = 0i32;
 
@@ -7464,9 +7640,9 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         let edge = |view: f32, len: f32, pad: f32| ((view - len) / 2.0).max(pad);
         let (vw, vh) = (viewport.width(), viewport.height());
         let k = zoom / old;
-        let x = edge(vw, size.x, 20.0) + (reader.scroll_x + at.x - edge(vw, before.x, 20.0)) * k - at.x - pan.x;
+        let x = edge(vw, size.x, side_pad()) + (reader.scroll_x + at.x - edge(vw, before.x, side_pad())) * k - at.x - pan.x;
         let y = edge(vh, size.y, TOP_PAD) + (reader.scroll_offset + at.y - edge(vh, before.y, TOP_PAD)) * k - at.y - pan.y;
-        force_x = Some(x.clamp(0.0, (size.x + 40.0 - vw).max(0.0)));
+        force_x = Some(x.clamp(0.0, (size.x + 2.0 * side_pad() - vw).max(0.0)));
         forced = Some(y.clamp(0.0, (size.y + 2.0 * TOP_PAD - vh).max(0.0)));
     }
 
@@ -7574,7 +7750,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     // Zoomed in, a sideways drag moves about the page; one that starts with
     // the page's edge already in view swipes on to the next page (or back).
     // Not zoomed, both edges are always in view.
-    let max_x = (size.x + 40.0 - viewport.width()).max(0.0);
+    let max_x = (size.x + 2.0 * side_pad() - viewport.width()).max(0.0);
     if pressed_at.is_some() {
         reader.book_edge = (reader.scroll_x <= 1.0, reader.scroll_x >= max_x - 1.0);
     }
@@ -7660,7 +7836,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
         // Zoomed in, the next page shows from its left edge and the one
         // before from its right, as they sat beside this one; the slide
         // makes up for the view moving there, so nothing jumps.
-        let wide = spread_size(reader, t).x + 40.0 - viewport.width();
+        let wide = spread_size(reader, t).x + 2.0 * side_pad() - viewport.width();
         let x = if wide <= 0.0 || turn > 0 { 0.0 } else { wide };
         turn_x = Some(x);
         let moved = x - reader.scroll_x;
@@ -7683,7 +7859,7 @@ fn book_view(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, nav: &Na
     if turned && back_to_bottom {
         forced = Some((size.y + 2.0 * TOP_PAD - viewport.height()).max(0.0));
     }
-    let content = Vec2::new(viewport.width().max(size.x + 40.0), viewport.height().max(size.y + 2.0 * TOP_PAD));
+    let content = Vec2::new(viewport.width().max(size.x + 2.0 * side_pad()), viewport.height().max(size.y + 2.0 * TOP_PAD));
     let mut area = egui::ScrollArea::both()
         .id_salt("book-pages")
         .auto_shrink([false, false])
@@ -7852,6 +8028,20 @@ fn read_nav(ctx: &egui::Context, view_h: f32) -> Nav {
         }
         nav
     })
+    .with_volume_buttons()
+}
+
+impl Nav {
+    /// The phone's volume buttons, when they turn pages (down is forward).
+    fn with_volume_buttons(mut self) -> Self {
+        if self.goto.is_none() {
+            let turns = platform::take_volume_turns();
+            if turns != 0 {
+                self.goto = Some(if turns > 0 { Goto::Next } else { Goto::Prev });
+            }
+        }
+        self
+    }
 }
 
 /// Send the find box's text to the worker as a new search.

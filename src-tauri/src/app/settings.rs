@@ -64,7 +64,7 @@ impl Folio {
         let mut scale: Option<f32> = None;
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
-        let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page) = (false, false, false, false);
+        let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page, mut flip_volume) = (false, false, false, false, false);
         let (mut flip_book, mut flip_perf, mut flip_pan, mut flip_paper) = (false, false, false, false);
         let mut margins: Option<u8> = None;
         let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
@@ -107,9 +107,9 @@ impl Folio {
                         let cur = self.data.theme.as_str();
                         // Each choice seen as it looks, as in Getting started.
                         ui.label(egui::RichText::new(tr("Theme")).color(pal.txt).size(15.0));
-                        let themes = [("dark", tr("Dark")), ("light", tr("Light")), ("sepia", tr("Sepia"))];
+                        let themes = Pal::themes();
                         let accent_now = self.data.accent.clone();
-                        intro::tile_row(ui, 3, 0.5, |ui, i, size| {
+                        intro::tile_grid(ui, themes.len(), 3, 0.5, |ui, i, size| {
                             let (name, label) = themes[i];
                             if intro::tile(ui, &pal, size, cur == name, label, |p, r| intro::paint_theme(p, r, &Pal::themed(name, &accent_now))).clicked() && cur != name {
                                 theme = Some(name);
@@ -176,6 +176,9 @@ impl Folio {
                         }
                         if mobile {
                             flip_pan = toggle(ui, &pal, tr("Keep pages centred"), Some(tr("Scrolling down never moves a zoomed-in page sideways; swipe sideways to see its edges")), !self.data.free_pan);
+                        }
+                        if crate::platform::is_phone() {
+                            flip_volume = toggle(ui, &pal, tr("Volume buttons"), Some(tr("Turn the page while reading")), !self.data.no_volume_pages);
                         }
                         flip_lever = toggle(ui, &pal, tr("Scroll handle"), None, !self.data.no_lever);
                         if !self.data.no_lever {
@@ -315,6 +318,10 @@ impl Folio {
         }
         if flip_lever_page {
             self.data.no_lever_page = !self.data.no_lever_page;
+            self.save();
+        }
+        if flip_volume {
+            self.data.no_volume_pages = !self.data.no_volume_pages;
             self.save();
         }
         if flip_inertia {

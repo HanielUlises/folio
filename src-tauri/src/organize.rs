@@ -322,14 +322,18 @@ fn subjects(docs: &[Input], existing: &[(String, String)], opts: &Options, min: 
         Detail::Detailed => (30, 18),
     };
 
-    // ── Fields ──
+    // ── Fields, and their branches ──
     let table = fields();
+    let doc_grams: Vec<HashMap<String, f32>> = docs.iter().map(|d| grams(d.profile, d.file_name)).collect();
     let mut field_members: Vec<Vec<usize>> = vec![Vec::new(); table.len()];
-    for (i, d) in docs.iter().enumerate() {
-        for f in doc_fields(&table, d.profile, d.file_name) {
+    for (i, g) in doc_grams.iter().enumerate() {
+        for f in best_fields(&table, g, 6.0) {
             field_members[f].push(i);
         }
     }
+    // Every curated topic placed, as (suggestion index, members, depth):
+    // subjects go inside the deepest one that holds most of their documents.
+    let mut nodes: Vec<(usize, Vec<usize>, usize)> = Vec::new();
     let mut field_index: Vec<(usize, Vec<usize>)> = Vec::new(); // (suggestion index, members)
     if opts.detail != Detail::Detailed || opts.nest {
         let mut ranked: Vec<(usize, &Vec<usize>)> = field_members.iter().enumerate().filter(|(_, m)| m.len() >= min).collect();
@@ -338,86 +342,251 @@ fn subjects(docs: &[Input], existing: &[(String, String)], opts: &Options, min: 
         ranked.retain(|(_, m)| n < 6 || m.len() * 10 < n * 9);
         ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         for (f, members) in ranked.into_iter().take(max_fields) {
-            field_index.push((out.len(), members.clone()));
+            let idx = out.len();
+            field_index.push((idx, members.clone()));
+            nodes.push((idx, members.clone(), 1));
             out.push(Suggestion { name: table[f].name.to_string(), existing: None, docs: members.iter().map(|&i| docs[i].id.to_string()).collect(), parent: None, also: Vec::new(), facet: Facet::Field });
+            // Its branches, among its own documents ("Robotics" →
+            // "Mobile robots"), unless only broad fields were asked for.
+            if opts.detail == Detail::Broad || !opts.nest || table[f].subs.is_empty() {
+                continue;
+            }
+            let subs = &table[f].subs;
+            let mut sub_members: Vec<Vec<usize>> = vec![Vec::new(); subs.len()];
+            for &i in members {
+                for s in best_fields(subs, &doc_grams[i], 4.0) {
+                    sub_members[s].push(i);
+                }
+            }
+            let mut ranked: Vec<(usize, Vec<usize>)> = sub_members.into_iter().enumerate().filter(|(_, m)| m.len() >= min).collect();
+            ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            for (s, m) in ranked.into_iter().take(8) {
+                let sidx = out.len();
+                nodes.push((sidx, m.clone(), 2));
+                out.push(Suggestion { name: subs[s].name.to_string(), existing: None, docs: m.iter().map(|&i| docs[i].id.to_string()).collect(), parent: Some(idx), also: Vec::new(), facet: Facet::Field });
+            }
         }
     }
     let in_field: HashSet<usize> = field_index.iter().flat_map(|(_, m)| m.iter().copied()).collect();
-    let field_names: HashSet<String> = table.iter().map(|f| f.name.to_lowercase()).collect();
+    let mut curated_names: HashSet<String> = HashSet::new();
+    for f in &table {
+        curated_names.insert(f.name.to_lowercase());
+        for s in &f.subs {
+            curated_names.insert(s.name.to_lowercase());
+        }
+    }
 
     // ── Subjects ──
     // Broad: subjects only for what no field took, so nothing is left out.
     let max_subjects = if opts.detail == Detail::Broad { 8 } else { max_subjects };
     let pool: Vec<usize> = if opts.detail == Detail::Broad { (0..n).filter(|i| !in_field.contains(i)).collect() } else { (0..n).collect() };
     if pool.len() < min {
+        let ordered = tree_order(std::mem::take(out));
+        *out = ordered;
         return;
     }
-    let mut bags: Vec<HashMap<String, f32>> = vec![HashMap::new(); n];
-    let mut heads: Vec<HashSet<String>> = vec![HashSet::new(); n];
-    let mut surface: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut words = Words { bags: vec![HashMap::new(); n], heads: vec![HashSet::new(); n], surface: HashMap::new() };
     for &i in &pool {
         let d = &docs[i];
-        let bag = &mut bags[i];
+        let bag = &mut words.bags[i];
         let labels = format!("{}\n{}\n{}\n{}", d.profile.title, d.profile.subject, d.profile.keywords, clean_file_name(d.file_name));
         for (term, shown) in terms(&labels) {
             *bag.entry(term.clone()).or_default() += HEAD_WEIGHT;
-            *surface.entry(term.clone()).or_default().entry(shown).or_default() += 2;
-            heads[i].insert(term);
+            *words.surface.entry(term.clone()).or_default().entry(shown).or_default() += 2;
+            words.heads[i].insert(term);
         }
         for (term, shown) in terms(&d.profile.outline) {
             *bag.entry(term.clone()).or_default() += OUTLINE_WEIGHT;
-            *surface.entry(term).or_default().entry(shown).or_default() += 1;
+            *words.surface.entry(term).or_default().entry(shown).or_default() += 1;
         }
         for (term, shown) in terms(&d.profile.text) {
             *bag.entry(term.clone()).or_default() += 1.0;
-            *surface.entry(term).or_default().entry(shown).or_default() += 1;
+            *words.surface.entry(term).or_default().entry(shown).or_default() += 1;
         }
     }
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for &i in &pool {
-        for t in bags[i].keys() {
-            *df.entry(t.as_str()).or_default() += 1;
-        }
-    }
-    let np = pool.len();
-    let idf = |t: &str| ((np as f32 + 1.0) / (df.get(t).copied().unwrap_or(1) as f32 + 0.5)).ln();
-    let mut weights: Vec<HashMap<String, f32>> = vec![HashMap::new(); n];
-    let mut strongest: Vec<HashSet<String>> = vec![HashSet::new(); n];
-    for &i in &pool {
-        let w: HashMap<String, f32> = bags[i].iter().filter(|(t, _)| !vague(t)).map(|(t, c)| (t.clone(), (1.0 + c).ln() * idf(t))).collect();
-        let mut ranked: Vec<(&String, &f32)> = w.iter().collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        strongest[i] = ranked.iter().take(TOP_TERMS).map(|(t, _)| (*t).clone()).collect();
-        weights[i] = w;
-    }
-    let about = |i: usize, term: &str| -> bool { heads[i].contains(term) || (strongest[i].contains(term) && bags[i].get(term).copied().unwrap_or(0.0) >= 3.0) };
+    let stats = Stats::new(&pool, &words);
 
     let mut taken: Vec<HashSet<usize>> = Vec::new();
     // The user's own topics first: a document about the topic's name goes in.
     for (tid, tname) in existing {
         let key: Vec<String> = terms(tname).into_iter().map(|(t, _)| t).collect();
         let Some(term) = key.iter().max_by_key(|t| t.split(' ').count()) else { continue };
-        let members: Vec<usize> = pool.iter().copied().filter(|&i| about(i, term)).collect();
+        let members: Vec<usize> = pool.iter().copied().filter(|&i| stats.about(&words, i, term)).collect();
         let add: Vec<String> = members.iter().filter(|&&i| !docs[i].topics.contains(tid)).map(|&i| docs[i].id.to_string()).collect();
         taken.push(members.iter().copied().collect());
         if !add.is_empty() && !out.iter().any(|s| s.name.eq_ignore_ascii_case(tname)) {
             out.push(Suggestion { name: tname.clone(), existing: Some(tid.clone()), docs: add, parent: None, also: Vec::new(), facet: Facet::Subject });
         }
     }
-    let existing_terms: HashSet<String> = existing.iter().flat_map(|(_, name)| terms(name).into_iter().map(|(t, _)| t)).collect();
+    let mut skip: HashSet<String> = existing.iter().flat_map(|(_, name)| terms(name).into_iter().map(|(t, _)| t)).collect();
+    skip.extend(curated_names.iter().cloned());
+    let found = pick_subjects(&pool, &words, &stats, min, max_subjects, &skip, &mut taken);
+
+    let field_ids: Vec<usize> = field_index.iter().map(|(i, _)| *i).collect();
+    let mut subject_nodes: Vec<usize> = Vec::new();
+    for (_, name, members) in found {
+        // Inside the deepest curated topic most of its documents are in
+        // ("Kinematics" in "Robotics › Kinematics and dynamics"), and shown
+        // in any other field that holds a good part of them too
+        // ("Planning" in both "Artificial intelligence" and "Robotics").
+        let (parent, also) = if opts.nest {
+            let cover = |m: &Vec<usize>| members.iter().filter(|i| m.contains(i)).count();
+            let parent = nodes.iter().filter(|(_, m, _)| cover(m) * 10 >= members.len() * 6).max_by_key(|(idx, m, depth)| (*depth, cover(m), std::cmp::Reverse(*idx))).map(|(idx, _, _)| *idx);
+            let top = parent.map(|p| top_of(out, p));
+            let mut by: Vec<(usize, usize)> = field_index.iter().filter(|(idx, _)| Some(*idx) != top).map(|(idx, m)| (*idx, cover(m))).collect();
+            by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let also = if parent.is_some() { by.iter().filter(|(_, k)| *k >= min && *k * 10 >= members.len() * 4).map(|(idx, _)| *idx).take(2).collect() } else { Vec::new() };
+            (parent, also)
+        } else {
+            (None, Vec::new())
+        };
+        subject_nodes.push(out.len());
+        out.push(Suggestion { name, existing: None, docs: members.iter().map(|&i| docs[i].id.to_string()).collect(), parent, also, facet: Facet::Subject });
+    }
+
+    // ── Deeper: each large topic split by what sets its documents apart ──
+    // Counted among that topic's documents only, a word every one of them
+    // shares ("robot" in Robotics) says nothing, and the words that tell
+    // them apart ("gripper", "quadruped") come up instead.
+    let max_depth = match opts.detail {
+        Detail::Broad => 0,
+        Detail::Balanced => 3,
+        Detail::Detailed => 4,
+    };
+    let per_node = if opts.detail == Detail::Detailed { 7 } else { 4 };
+    let split_at = (min * 3).max(6);
+    if opts.nest && max_depth > 0 {
+        let index: HashMap<&str, usize> = docs.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
+        let in_pool: HashSet<usize> = pool.iter().copied().collect();
+        let mut queue: Vec<usize> = nodes.iter().map(|(i, _, _)| *i).chain(subject_nodes.iter().copied()).collect();
+        let mut q = 0;
+        while q < queue.len() {
+            let node = queue[q];
+            q += 1;
+            let depth = depth_of(out, node);
+            if depth >= max_depth {
+                continue;
+            }
+            let members: Vec<usize> = out[node].docs.iter().filter_map(|id| index.get(id.as_str()).copied()).filter(|i| in_pool.contains(i)).collect();
+            if members.len() < split_at {
+                continue;
+            }
+            let kids: Vec<usize> = (0..out.len()).filter(|&j| out[j].parent == Some(node)).collect();
+            if kids.len() >= per_node {
+                continue;
+            }
+            // Not a word of the topic itself or of those it sits in, nor a
+            // topic already there.
+            let mut skip = skip.clone();
+            let mut up = Some(node);
+            while let Some(u) = up {
+                skip.extend(terms(&out[u].name).into_iter().map(|(t, _)| t));
+                up = out[u].parent;
+            }
+            let mut taken: Vec<HashSet<usize>> = kids.iter().map(|&k| out[k].docs.iter().filter_map(|id| index.get(id.as_str()).copied()).collect()).collect();
+            for &k in &kids {
+                skip.extend(terms(&out[k].name).into_iter().map(|(t, _)| t));
+            }
+            let local = Stats::new(&members, &words);
+            for (_, name, m) in pick_subjects(&members, &words, &local, min, per_node - kids.len(), &skip, &mut taken) {
+                if out.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+                    continue;
+                }
+                queue.push(out.len());
+                out.push(Suggestion { name, existing: None, docs: m.iter().map(|&i| docs[i].id.to_string()).collect(), parent: Some(node), also: Vec::new(), facet: Facet::Subject });
+            }
+        }
+    }
+
+    // A field holding a single subject with the same documents is an empty
+    // extra level: the subject's name says more, so it stands alone. (A
+    // curated branch stays: "Robotics › Manipulators" says where it is.)
+    for &idx in &field_ids {
+        let kids: Vec<usize> = (0..out.len()).filter(|&j| out[j].parent == Some(idx)).collect();
+        if let [only] = kids[..] {
+            if out[only].facet != Facet::Subject {
+                continue;
+            }
+            let field_set: HashSet<&String> = out[idx].docs.iter().collect();
+            let kid_set: HashSet<&String> = out[only].docs.iter().collect();
+            let inter = field_set.intersection(&kid_set).count() as f32;
+            let union = field_set.union(&kid_set).count().max(1) as f32;
+            if inter / union >= 0.85 {
+                out[only].parent = None;
+                out[idx].docs.clear();
+            }
+        }
+    }
+    let ordered = tree_order(std::mem::take(out));
+    *out = ordered;
+}
+
+/// What was read from each document for finding subjects: weighted terms,
+/// the terms of its labels, and how each term was written.
+struct Words {
+    bags: Vec<HashMap<String, f32>>,
+    heads: Vec<HashSet<String>>,
+    surface: HashMap<String, HashMap<String, u32>>,
+}
+
+/// Term weights among a set of documents (tf-idf counted within the set).
+struct Stats {
+    df: HashMap<String, usize>,
+    np: usize,
+    weights: Vec<HashMap<String, f32>>,
+    strongest: Vec<HashSet<String>>,
+}
+
+impl Stats {
+    fn new(pool: &[usize], w: &Words) -> Self {
+        let n = w.bags.len();
+        let mut df: HashMap<String, usize> = HashMap::new();
+        for &i in pool {
+            for t in w.bags[i].keys() {
+                *df.entry(t.clone()).or_default() += 1;
+            }
+        }
+        let np = pool.len();
+        let idf = |t: &str| ((np as f32 + 1.0) / (df.get(t).copied().unwrap_or(1) as f32 + 0.5)).ln();
+        let mut weights: Vec<HashMap<String, f32>> = vec![HashMap::new(); n];
+        let mut strongest: Vec<HashSet<String>> = vec![HashSet::new(); n];
+        for &i in pool {
+            let wt: HashMap<String, f32> = w.bags[i].iter().filter(|(t, _)| !vague(t)).map(|(t, c)| (t.clone(), (1.0 + c).ln() * idf(t))).collect();
+            let mut ranked: Vec<(&String, &f32)> = wt.iter().collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            strongest[i] = ranked.iter().take(TOP_TERMS).map(|(t, _)| (*t).clone()).collect();
+            weights[i] = wt;
+        }
+        Self { df, np, weights, strongest }
+    }
+
+    /// Whether document `i` is about `term`: in its labels, or among its
+    /// strongest terms and more than met in passing.
+    fn about(&self, w: &Words, i: usize, term: &str) -> bool {
+        w.heads[i].contains(term) || (self.strongest[i].contains(term) && w.bags[i].get(term).copied().unwrap_or(0.0) >= 3.0)
+    }
+}
+
+/// The best subjects among `pool`: terms several of its documents are
+/// about, but not nearly all, as (term, name shown, members), at most
+/// `max`. Skips the terms in `skip`, and any whose documents mostly repeat
+/// a set in `taken` (which grows with each one chosen).
+fn pick_subjects(pool: &[usize], w: &Words, st: &Stats, min: usize, max: usize, skip: &HashSet<String>, taken: &mut Vec<HashSet<usize>>) -> Vec<(String, String, Vec<usize>)> {
+    let np = st.np;
     let max_df = if np <= 3 { np } else { ((np as f32) * 0.7).ceil() as usize };
-    let mut candidates: Vec<(String, f32, Vec<usize>)> = df
+    let mut candidates: Vec<(String, f32, Vec<usize>)> = st
+        .df
         .iter()
-        .filter(|(t, &c)| c >= min && c <= max_df && !existing_terms.contains(**t) && !vague(t) && !field_names.contains(**t))
+        .filter(|(t, &c)| c >= min && c <= max_df && !skip.contains(t.as_str()) && !vague(t))
         .filter_map(|(t, _)| {
-            let members: Vec<usize> = pool.iter().copied().filter(|&i| about(i, t)).collect();
-            if members.len() < min {
+            let members: Vec<usize> = pool.iter().copied().filter(|&i| st.about(w, i, t)).collect();
+            if members.len() < min || members.len() > max_df {
                 return None;
             }
             // A word in titles or keywords says more than one met in passing.
             // One word alone must name the subject of two of its documents;
             // a phrase named only by body text needs more documents behind it.
-            let in_labels = members.iter().filter(|&&i| heads[i].contains(*t)).count();
+            let in_labels = members.iter().filter(|&&i| w.heads[i].contains(t.as_str())).count();
             let phrase = t.contains(' ');
             if !phrase && in_labels < 2 {
                 return None;
@@ -425,7 +594,7 @@ fn subjects(docs: &[Input], existing: &[(String, String)], opts: &Options, min: 
             if phrase && in_labels == 0 && members.len() < min.max(3) {
                 return None;
             }
-            let mut score: f32 = members.iter().map(|&i| weights[i].get(*t).copied().unwrap_or(0.0) * if heads[i].contains(*t) { 2.0 } else { 1.0 }).sum();
+            let mut score: f32 = members.iter().map(|&i| st.weights[i].get(t.as_str()).copied().unwrap_or(0.0) * if w.heads[i].contains(t.as_str()) { 2.0 } else { 1.0 }).sum();
             if in_labels == 0 {
                 score *= 0.5;
             }
@@ -433,91 +602,112 @@ fn subjects(docs: &[Input], existing: &[(String, String)], opts: &Options, min: 
             if phrase {
                 score *= 1.5; // "algebraic geometry" says more than "geometry"
             }
-            Some((t.to_string(), score, members))
+            Some((t.clone(), score, members))
         })
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
     let mut chosen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
     for (term, _, members) in candidates {
-        if chosen.len() >= max_subjects {
+        if out.len() >= max {
             break;
         }
         let set: HashSet<usize> = members.iter().copied().collect();
         // Skip one that mostly repeats a topic already chosen, or a word
         // inside a chosen phrase ("geometry" once "algebraic geometry" is in).
         let repeats = taken.iter().any(|other| jaccard(&set, other) >= 0.6);
-        let part_of = chosen.iter().any(|c| c.split(' ').any(|w| w == term) || term.split(' ').any(|w| w == c));
+        let part_of = chosen.iter().any(|c| c.split(' ').any(|x| x == term) || term.split(' ').any(|x| x == c));
         if repeats || part_of {
             continue;
         }
-        let name = display_name(&term, surface.get(&term));
-        // Inside the field most of its documents are in; and shown in any
-        // other field that holds a good part of them too ("Planning" in
-        // both "Artificial intelligence" and "Robotics"), without a copy.
-        let (parent, also) = if opts.nest {
-            let mut by: Vec<(usize, usize)> = field_index.iter().map(|(idx, m)| (*idx, members.iter().filter(|i| m.contains(i)).count())).collect();
-            by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-            let parent = by.first().filter(|(_, k)| *k * 10 >= members.len() * 6).map(|(idx, _)| *idx);
-            let also = if parent.is_some() { by.iter().skip(1).filter(|(_, k)| *k >= min && *k * 10 >= members.len() * 4).map(|(idx, _)| *idx).take(2).collect() } else { Vec::new() };
-            (parent, also)
-        } else {
-            (None, Vec::new())
-        };
-        chosen.push(term);
+        let name = display_name(&term, w.surface.get(&term));
+        chosen.push(term.clone());
         taken.push(set);
-        let s = Suggestion { name, existing: None, docs: members.iter().map(|&i| docs[i].id.to_string()).collect(), parent, also, facet: Facet::Subject };
-        // Right after its field (and the field's other subjects), so a
-        // parent always comes first and the list reads as a tree.
-        match parent {
-            Some(p) => {
-                let mut at = p + 1;
-                while at < out.len() && out[at].parent == Some(p) {
-                    at += 1;
-                }
-                for x in out.iter_mut() {
-                    for q in x.parent.iter_mut().chain(x.also.iter_mut()) {
-                        if *q >= at {
-                            *q += 1;
-                        }
-                    }
-                }
-                for (idx, _) in field_index.iter_mut() {
-                    if *idx >= at {
-                        *idx += 1;
-                    }
-                }
-                out.insert(at, s);
-            }
-            None => out.push(s),
-        }
+        out.push((term, name, members));
     }
-    // A field holding a single subject with the same documents is an empty
-    // extra level: the subject's name says more, so it stands alone.
-    for (idx, members) in &field_index {
-        let kids: Vec<usize> = (0..out.len()).filter(|&j| out[j].parent == Some(*idx)).collect();
-        if let [only] = kids[..] {
-            let field_set: HashSet<&String> = out[*idx].docs.iter().collect();
-            let kid_set: HashSet<&String> = out[only].docs.iter().collect();
-            let inter = field_set.intersection(&kid_set).count() as f32;
-            let union = field_set.union(&kid_set).count().max(1) as f32;
-            if inter / union >= 0.85 && members.len() == out[*idx].docs.len() {
-                out[only].parent = None;
-                out[*idx].docs.clear();
-            }
-        }
-    }
+    out
 }
 
-/// The fields a document belongs to (indices into `fields()`): the one it
-/// is most about, and a second when nearly as strong.
-pub(crate) fn doc_fields(table: &[Field], profile: &DocProfile, file_name: &str) -> Vec<usize> {
-    let grams = grams(profile, file_name);
+/// How many levels down suggestion `i` sits (1 at the top).
+fn depth_of(out: &[Suggestion], i: usize) -> usize {
+    let mut d = 1;
+    let mut p = out[i].parent;
+    while let Some(q) = p {
+        d += 1;
+        p = out[q].parent;
+        if d > 16 {
+            break;
+        }
+    }
+    d
+}
+
+/// The topmost suggestion `i` sits inside (itself at the top).
+fn top_of(out: &[Suggestion], mut i: usize) -> usize {
+    for _ in 0..16 {
+        match out[i].parent {
+            Some(p) => i = p,
+            None => break,
+        }
+    }
+    i
+}
+
+/// The suggestions as a tree read top to bottom: each right after its
+/// parent and its parent's earlier children (and all they hold), in the
+/// order they were found otherwise. Parents and cross references are
+/// renumbered to match.
+fn tree_order(out: Vec<Suggestion>) -> Vec<Suggestion> {
+    let n = out.len();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (i, s) in out.iter().enumerate() {
+        match s.parent.filter(|&p| p < n && p != i) {
+            Some(p) => kids[p].push(i),
+            None => roots.push(i),
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(i) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        order.push(i);
+        stack.extend(kids[i].iter().rev());
+    }
+    // Anything caught in a loop of parents goes last, at the top.
+    for i in 0..n {
+        if !seen[i] {
+            order.push(i);
+        }
+    }
+    let mut at = vec![0; n];
+    for (new, &old) in order.iter().enumerate() {
+        at[old] = new;
+    }
+    let mut slots: Vec<Option<Suggestion>> = out.into_iter().map(Some).collect();
+    order
+        .iter()
+        .map(|&old| {
+            let mut s = slots[old].take().expect("each once");
+            s.parent = s.parent.filter(|&p| p < n && at[p] < at[old]).map(|p| at[p]);
+            s.also = s.also.iter().filter(|&&a| a < n).map(|&a| at[a]).collect();
+            s
+        })
+        .collect()
+}
+
+/// The fields a document belongs to (indices into `table`), by its
+/// weighted words: the one it is most about, and a second when nearly as
+/// strong. `floor` is the least score that counts.
+fn best_fields(table: &[Field], grams: &HashMap<String, f32>, floor: f32) -> Vec<usize> {
     let mut scores: Vec<(usize, f32)> = table
         .iter()
         .enumerate()
         .map(|(f, field)| (f, field.words.iter().map(|w| grams.get(w.as_str()).copied().unwrap_or(0.0).min(10.0)).sum::<f32>()))
-        .filter(|(_, s)| *s >= 6.0)
+        .filter(|(_, s)| *s >= floor)
         .collect();
     scores.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut out = Vec::new();
@@ -530,6 +720,13 @@ pub(crate) fn doc_fields(table: &[Field], profile: &DocProfile, file_name: &str)
         }
     }
     out
+
+}
+
+/// The fields a document belongs to (indices into `fields()`): the one it
+/// is most about, and a second when nearly as strong.
+pub(crate) fn doc_fields(table: &[Field], profile: &DocProfile, file_name: &str) -> Vec<usize> {
+    best_fields(table, &grams(profile, file_name), 6.0)
 }
 
 /// The words of a document, and every pair side by side, weighted (labels,
@@ -557,6 +754,16 @@ fn grams(profile: &DocProfile, file_name: &str) -> HashMap<String, f32> {
 pub(crate) struct Field {
     pub(crate) name: &'static str,
     pub(crate) words: Vec<String>,
+    /// Its branches ("Robotics" → "Mobile robots"), matched the same way
+    /// among the field's own documents.
+    pub(crate) subs: Vec<Field>,
+}
+
+impl Field {
+    fn with(mut self, subs: Vec<Field>) -> Self {
+        self.subs = subs;
+        self
+    }
 }
 
 fn field(name: &'static str, words: &str) -> Field {
@@ -565,42 +772,184 @@ fn field(name: &'static str, words: &str) -> Field {
         .map(|w| w.split_whitespace().map(|x| singular(&x.to_lowercase())).collect::<Vec<_>>().join(" "))
         .filter(|w| !w.is_empty())
         .collect();
-    Field { name, words }
+    Field { name, words, subs: Vec::new() }
 }
 
 /// The fields Folio knows, in English and Spanish words. Each list holds
 /// words specific enough that a few of them together settle the field.
 pub(crate) fn fields() -> Vec<Field> {
     vec![
-        field(tr("Mathematics"), "mathematics, algebra, calculus, topology, geometry, theorem, lemma, corollary, integral, derivative, polynomial, matrix, matrices, manifold, homology, number theory, linear algebra, differential equation, eigenvalue, combinatorics, analysis real, real analysis, complex analysis, group theory, ring, field extension, vector space, matemáticas, matemática, álgebra, cálculo, topología, geometría, teorema, ecuación diferencial"),
-        field(tr("Statistics"), "statistics, statistical, probability, regression, variance, bayesian, estimator, hypothesis test, distribution, random variable, sampling, stochastic, estadística, probabilidad, regresión, varianza, muestreo"),
-        field(tr("Computer science"), "algorithm, algorithms, data structure, complexity, compiler, operating system, computer science, computation, software, programming, database, distributed system, computer network, cryptography, computer, informática, algoritmo, computación, programación, base de datos, sistema operativo"),
-        field(tr("Programming"), "python, javascript, typescript, java, rust, golang, haskell, c++, kotlin, swift, ruby, php, sql, html, css, react, api, function, variable, class, compiler, debugging, git, programming language, source code, código fuente, lenguaje de programación"),
-        field(tr("Machine learning"), "machine learning, deep learning, neural network, neural networks, artificial intelligence, reinforcement learning, transformer, gradient descent, classification, training data, dataset, language model, computer vision, aprendizaje automático, aprendizaje profundo, red neuronal, inteligencia artificial"),
-        field(tr("Physics"), "physics, quantum, relativity, mechanics, thermodynamics, electromagnetism, particle, momentum, energy, entropy, wave function, hamiltonian, lagrangian, field theory, optics, física, cuántica, relatividad, mecánica, termodinámica, electromagnetismo"),
-        field(tr("Astronomy"), "astronomy, astrophysics, galaxy, galaxies, star, stellar, planet, cosmology, telescope, black hole, solar system, astronomía, astrofísica, galaxia, estrella, planeta, cosmología, telescopio"),
-        field(tr("Chemistry"), "chemistry, chemical, molecule, molecular, reaction, compound, organic chemistry, inorganic, catalyst, polymer, acid, oxidation, periodic table, química, molécula, reacción, compuesto, catalizador"),
-        field(tr("Biology"), "biology, cell, gene, genetic, genome, protein, evolution, organism, species, ecology, enzyme, dna, rna, molecular biology, biología, célula, gen, genética, proteína, evolución, organismo, especie, ecología"),
-        field(tr("Medicine"), "medicine, medical, clinical, patient, diagnosis, disease, treatment, therapy, surgery, anatomy, pharmacology, symptom, nursing, cancer, cardiology, medicina, médico, clínico, paciente, diagnóstico, enfermedad, tratamiento, cirugía, anatomía, farmacología"),
-        field(tr("Psychology"), "psychology, cognitive, behavior, behaviour, emotion, personality, mental health, therapy, perception, memory, consciousness, psychiatry, psicología, cognitivo, conducta, emoción, personalidad, salud mental"),
-        field(tr("Engineering"), "engineering, mechanical engineering, electrical engineering, circuit, signal processing, control system, structural, materials, thermodynamics, robotics, manufacturing, electronics, voltage, ingeniería, circuito, electrónica, robótica"),
-        field(tr("Economics"), "economics, economy, economic, market, inflation, monetary, fiscal, macroeconomics, microeconomics, supply, demand, gdp, trade, labor market, economía, económico, mercado, inflación, macroeconomía, microeconomía"),
-        field(tr("Finance"), "finance, financial, investment, investing, stock, bond, portfolio, accounting, tax, taxes, budget, bank, banking, interest rate, asset, finanzas, financiero, inversión, contabilidad, impuesto, presupuesto, banco"),
-        field(tr("Business"), "business, management, marketing, strategy, startup, entrepreneur, leadership, sales, customer, organization, negocio, negocios, empresa, gestión, estrategia, emprendimiento, liderazgo, ventas, cliente"),
-        field(tr("Law"), "law, legal, court, contract, statute, constitution, rights, jurisdiction, plaintiff, defendant, regulation, legislation, attorney, derecho, ley, legal, tribunal, contrato, constitución, jurisprudencia, abogado"),
-        field(tr("Politics"), "politics, political, government, democracy, election, policy, state, parliament, sovereignty, geopolitics, política, gobierno, democracia, elección, estado, parlamento"),
-        field(tr("History"), "history, historical, century, empire, war, revolution, ancient, medieval, dynasty, colonial, historia, histórico, siglo, imperio, guerra, revolución, antiguo, medieval"),
-        field(tr("Philosophy"), "philosophy, philosophical, ethics, metaphysics, epistemology, logic, ontology, moral, existentialism, kant, plato, aristotle, filosofía, ética, metafísica, epistemología, lógica, moral"),
-        field(tr("Religion"), "religion, religious, theology, god, bible, church, faith, spiritual, prayer, gospel, buddhism, islam, religión, teología, dios, biblia, iglesia, fe, espiritual, oración"),
-        field(tr("Literature"), "literature, literary, novel, poetry, poem, fiction, narrative, author, character, story, stories, literatura, literario, novela, poesía, poema, ficción, narrativa, cuento"),
-        field(tr("Linguistics"), "linguistics, linguistic, grammar, syntax, semantics, phonology, morphology, vocabulary, language learning, lingüística, gramática, sintaxis, semántica, fonología, vocabulario"),
-        field(tr("Education"), "education, teaching, learning, student, school, curriculum, pedagogy, classroom, teacher, educación, enseñanza, aprendizaje, estudiante, escuela, pedagogía, docente"),
-        field(tr("Sociology"), "sociology, social, society, culture, community, inequality, gender, anthropology, sociología, social, sociedad, cultura, comunidad, desigualdad, género, antropología"),
-        field(tr("Art and design"), "art, design, painting, drawing, sculpture, typography, graphic design, architecture, photography, illustration, arte, diseño, pintura, dibujo, escultura, tipografía, arquitectura, fotografía"),
-        field(tr("Music"), "music, musical, harmony, melody, chord, rhythm, composer, instrument, piano, guitar, música, armonía, melodía, acorde, ritmo, compositor, instrumento"),
-        field(tr("Earth sciences"), "geology, geography, climate, ocean, earthquake, volcano, mineral, rock, weather, environment, environmental, geología, geografía, clima, océano, terremoto, volcán, mineral, medio ambiente"),
-        field(tr("Cooking"), "recipe, recipes, cooking, baking, bread, kitchen, ingredient, flour, sugar, oven, dish, cuisine, receta, recetas, cocina, horno, ingrediente, harina, pan"),
-        field(tr("Health and fitness"), "fitness, exercise, workout, nutrition, diet, training, muscle, health, wellness, yoga, ejercicio, entrenamiento, nutrición, dieta, salud, músculo"),
+        field(tr("Mathematics"), "mathematics, algebra, calculus, topology, geometry, theorem, lemma, corollary, integral, derivative, polynomial, matrix, matrices, manifold, homology, number theory, linear algebra, differential equation, eigenvalue, combinatorics, analysis real, real analysis, complex analysis, group theory, field extension, vector space, matemáticas, matemática, álgebra, cálculo, topología, geometría, teorema, ecuación diferencial, proof, conjecture, axiom, convergence, topological, algebraic, combinatorial, inequality, polynomial ring, prime number, modular arithmetic, abstract algebra, galois theory, category theory, measure theory, functional analysis, probability theory, numerical analysis, optimization, convex, graph theory, demostración, conjetura, desigualdad, análisis numérico, optimización, prova, função, sequência, desigualdade, álgebra linear, cálculo diferencial")
+        .with(vec![
+            field(tr("Algebra"), "abstract algebra, galois, homomorphism, field extension, group theory, ring theory, álgebra abstracta, grupo, anillo, homomorfismo"),
+            field(tr("Linear algebra"), "linear algebra, matrix, matrices, eigenvalue, eigenvector, vector space, linear map, determinant, álgebra lineal, matriz, autovalor, espacio vectorial"),
+            field(tr("Analysis"), "real analysis, complex analysis, measure theory, lebesgue, functional analysis, banach, hilbert space, convergence, continuity, análisis real, análisis complejo, teoría de la medida, convergencia"),
+            field(tr("Calculus"), "calculus, derivative, integral, differentiation, integration, multivariable, cálculo, derivada, límite"),
+            field(tr("Geometry and topology"), "geometry, topology, manifold, homology, homotopy, differential geometry, curvature, riemannian, topological space, geometría, topología, variedad, homología"),
+            field(tr("Number theory"), "number theory, prime, modular form, diophantine, congruence, arithmetic, teoría de números, primo, congruencia"),
+            field(tr("Combinatorics and graphs"), "combinatorics, graph theory, permutation, enumeration, discrete mathematics, combinatoria, teoría de grafos, grafo, matemática discreta"),
+            field(tr("Differential equations"), "differential equation, ode, pde, partial differential, boundary value, dynamical system, ecuación diferencial, sistema dinámico"),
+            field(tr("Logic and set theory"), "set theory, model theory, proof theory, axiom, godel, computability, teoría de conjuntos, axioma, lógica matemática"),
+        ]),
+        field(tr("Statistics"), "statistics, statistical, probability, regression, variance, bayesian, estimator, hypothesis test, distribution, random variable, stochastic, estadística, probabilidad, regresión, varianza, muestreo, statistic, mean, median, standard deviation, correlation, confidence interval, likelihood, bootstrap, anova, chi square, sample, survey, data analysis, histogram, percentile, media, mediana, desviación estándar, correlación, intervalo de confianza, muestra, inferencia, análisis de datos, estatística, média, desvio padrão, correlação, amostra, inferência")
+        .with(vec![
+            field(tr("Probability"), "probability, random variable, expectation, markov chain, stochastic process, martingale, probabilidad, variable aleatoria, proceso estocástico"),
+            field(tr("Statistical inference"), "estimator, hypothesis test, confidence interval, likelihood, p value, maximum likelihood, inferencia, estimador, contraste de hipótesis, intervalo de confianza"),
+            field(tr("Regression and time series"), "regression, linear model, anova, time series, forecasting, glm, regresión, series de tiempo, series temporales"),
+            field(tr("Bayesian statistics"), "bayesian, prior, posterior, mcmc, bayes, bayesiano, inferencia bayesiana"),
+        ]),
+        field(tr("Computer science"), "algorithm, algorithms, data structure, complexity, compiler, operating system, computer science, computation, software, programming, database, distributed system, computer network, cryptography, computer, informática, algoritmo, computación, programación, base de datos, sistema operativo, turing, automata, computability, theory of computation, kernel, concurrency, parallel computing, cloud computing, networking, encryption, security, compiler design, information theory, graphics, human computer interaction, ciencia de la computación, ciencias de la computación, concurrencia, computación paralela, criptografía, seguridad informática, redes de computadoras, ciência da computação, computação, algoritmos, segurança, redes")
+        .with(vec![
+            field(tr("Algorithms and data structures"), "algorithm, data structure, sorting, dynamic programming, graph algorithm, hash table, algoritmo, estructura de datos, programación dinámica"),
+            field(tr("Theory of computation"), "automata, turing machine, computability, formal language, np complete, complexity theory, autómata, máquina de turing, computabilidad"),
+            field(tr("Operating systems"), "operating system, kernel, scheduling, memory management, file system, process, thread, sistema operativo, núcleo, planificación"),
+            field(tr("Networks"), "computer network, tcp, protocol, routing, internet, packet, wireless, red, redes, protocolo, enrutamiento"),
+            field(tr("Databases"), "database, sql, query, relational, transaction, nosql, base de datos, consulta, relacional"),
+            field(tr("Security and cryptography"), "security, cryptography, encryption, attack, vulnerability, malware, authentication, cipher, seguridad, criptografía, cifrado, vulnerabilidad"),
+            field(tr("Distributed systems"), "distributed system, consensus, cloud, cluster, replication, fault tolerance, sistema distribuido, nube, replicación"),
+            field(tr("Software engineering"), "software engineering, design pattern, testing, agile, requirement, software architecture, ingeniería de software, patrón de diseño, pruebas"),
+        ]),
+        field(tr("Programming"), "python, javascript, typescript, java, rust, golang, haskell, c++, kotlin, swift, ruby, php, sql, html, css, react, api, variable, compiler, debugging, git, programming language, source code, código fuente, lenguaje de programación, programming, programmer, coding, object oriented, functional programming, refactoring, unit test, backend, frontend, web development, shell, bash, linux, docker, kubernetes, devops, programar, programador, código, desarrollo de software, desarrollo web, pruebas, programação, código fonte")
+        .with(vec![
+            field(tr("Python"), "python, numpy, pandas, django, flask, pip"),
+            field(tr("Web development"), "javascript, typescript, html, css, react, node, frontend, browser, web development, desarrollo web"),
+            field(tr("C and C++"), "cpp, pointer, malloc, c programming, c language, stl, lenguaje c"),
+            field(tr("Rust"), "rust, cargo, borrow checker, ownership, crate"),
+            field(tr("Java and Kotlin"), "java, kotlin, jvm, spring"),
+            field(tr("Functional programming"), "haskell, functional programming, lambda calculus, monad, ocaml, lisp, scheme, clojure, programación funcional"),
+        ]),
+        field(tr("Machine learning"), "machine learning, deep learning, neural network, neural networks, artificial intelligence, reinforcement learning, transformer, gradient descent, classification, training data, dataset, language model, computer vision, aprendizaje automático, aprendizaje profundo, red neuronal, inteligencia artificial, supervised learning, unsupervised learning, clustering, model training, overfitting, cross validation, embedding, attention, convolutional, recurrent, generative, diffusion, large language model, llm, gpt, bert, pytorch, tensorflow, scikit, aprendizaje supervisado, aprendizaje no supervisado, agrupamiento, entrenamiento, modelo de lenguaje, aprendizado de máquina, aprendizado profundo, rede neural, inteligência artificial")
+        .with(vec![
+            field(tr("Deep learning"), "deep learning, neural network, convolutional, backpropagation, cnn, rnn, lstm, aprendizaje profundo, red neuronal"),
+            field(tr("Reinforcement learning"), "reinforcement learning, policy gradient, reward, markov decision, q learning, aprendizaje por refuerzo, recompensa"),
+            field(tr("Natural language processing"), "natural language processing, nlp, language model, transformer, tokenization, text classification, machine translation, word embedding, procesamiento de lenguaje natural"),
+            field(tr("Computer vision"), "computer vision, image recognition, object detection, segmentation, image classification, visión por computadora, visión artificial, detección de objetos"),
+            field(tr("Statistical learning"), "support vector, svm, decision tree, random forest, clustering, kernel method, boosting, aprendizaje estadístico, árbol de decisión"),
+            field(tr("Generative models"), "generative model, gan, diffusion model, variational autoencoder, vae, generative adversarial, modelo generativo"),
+        ]),
+        field(tr("Physics"), "physics, quantum, relativity, mechanics, thermodynamics, electromagnetism, particle, momentum, energy, entropy, wave function, hamiltonian, lagrangian, field theory, optics, física, cuántica, relatividad, mecánica, termodinámica, electromagnetismo, force, mass, velocity, acceleration, gravity, gravitation, electron, photon, atom, nuclear, quantum field, spin, magnetism, electricity, oscillation, wave, plasma, condensed matter, solid state, fuerza, velocidad, aceleración, gravedad, electrón, fotón, átomo, magnetismo, electricidad, onda, força, velocidade, aceleração, gravidade, elétron, eletricidade")
+        .with(vec![
+            field(tr("Quantum mechanics"), "quantum mechanics, wave function, schrodinger, spin, qubit, quantum, mecánica cuántica, función de onda"),
+            field(tr("Classical mechanics"), "classical mechanics, newton, lagrangian, hamiltonian, oscillation, rigid body, mecánica clásica, oscilación"),
+            field(tr("Electromagnetism"), "electromagnetism, maxwell, electric field, magnetic field, electrodynamics, electromagnetismo, campo eléctrico, campo magnético"),
+            field(tr("Thermodynamics and statistical physics"), "thermodynamics, entropy, statistical mechanics, heat, partition function, termodinámica, entropía, mecánica estadística"),
+            field(tr("Relativity and cosmology"), "relativity, spacetime, general relativity, lorentz, gravitation, cosmology, relatividad, espacio tiempo, gravitación"),
+            field(tr("Particle physics"), "particle physics, quark, boson, standard model, hadron, collider, física de partículas"),
+            field(tr("Condensed matter"), "condensed matter, solid state, crystal, semiconductor, superconductivity, lattice, materia condensada, estado sólido"),
+            field(tr("Optics"), "optics, laser, lens, diffraction, photon, óptica, láser, lente, difracción"),
+        ]),
+        field(tr("Astronomy"), "astronomy, astrophysics, galaxy, galaxies, star, stellar, planet, cosmology, telescope, black hole, solar system, astronomía, astrofísica, galaxia, estrella, planeta, cosmología, telescopio, nebula, supernova, exoplanet, cosmic, universe, orbit, comet, asteroid, moon, sun, observatory, dark matter, big bang, nebulosa, exoplaneta, universo, órbita, cometa, asteroide, luna, sol, observatorio, materia oscura, lua, observatório"),
+        field(tr("Chemistry"), "chemistry, chemical, molecule, molecular, reaction, compound, organic chemistry, inorganic, catalyst, polymer, acid, oxidation, periodic table, química, molécula, reacción, compuesto, catalizador, atom, bond, electron, ion, solution, solvent, synthesis, spectroscopy, chromatography, element, isotope, ph, titration, organic, biochemistry, átomo, enlace, disolución, solvente, síntesis, espectroscopia, elemento, isótopo, orgánica, bioquímica, ligação, solução, síntese, química orgânica")
+        .with(vec![
+            field(tr("Organic chemistry"), "organic chemistry, carbon, synthesis, functional group, química orgánica, síntesis"),
+            field(tr("Inorganic chemistry"), "inorganic, metal, coordination, química inorgánica"),
+            field(tr("Physical chemistry"), "physical chemistry, kinetics, spectroscopy, quantum chemistry, química física, fisicoquímica, espectroscopia"),
+            field(tr("Biochemistry"), "biochemistry, metabolism, enzyme, bioquímica, metabolismo"),
+        ]),
+        field(tr("Biology"), "biology, cell, gene, genetic, genome, protein, evolution, organism, species, ecology, enzyme, dna, rna, molecular biology, biología, célula, gen, genética, proteína, evolución, organismo, especie, ecología, botany, zoology, microbiology, bacteria, virus, plant, animal, physiology, anatomy, neuron, immune, metabolism, photosynthesis, mitosis, chromosome, botánica, zoología, microbiología, planta, tejido, fisiología, neurona, inmune, metabolismo, fotosíntesis, cromosoma, botânica, zoologia, microbiologia, tecido, fisiologia, cromossomo")
+        .with(vec![
+            field(tr("Genetics"), "gene, genetic, genome, dna, heredity, mutation, genética, genoma, mutación"),
+            field(tr("Molecular and cell biology"), "cell, protein, molecular biology, enzyme, membrane, rna, célula, proteína, biología molecular"),
+            field(tr("Ecology"), "ecology, ecosystem, population, biodiversity, habitat, ecología, ecosistema, biodiversidad"),
+            field(tr("Evolution"), "evolution, natural selection, phylogeny, darwin, adaptation, evolución, selección natural, filogenia"),
+            field(tr("Microbiology"), "microbiology, bacteria, virus, microorganism, microbiología, microorganismo"),
+            field(tr("Neuroscience"), "neuroscience, neuron, brain, synapse, nervous system, neurociencia, neurona, cerebro, sinapsis"),
+        ]),
+        field(tr("Medicine"), "medicine, medical, clinical, patient, diagnosis, disease, treatment, therapy, surgery, anatomy, pharmacology, symptom, nursing, cancer, cardiology, medicina, médico, clínico, paciente, diagnóstico, enfermedad, tratamiento, cirugía, anatomía, farmacología, hospital, physician, doctor, nurse, health care, healthcare, epidemiology, infection, vaccine, drug, dose, chronic, acute, pathology, radiology, pediatric, psychiatry, emergency, enfermera, enfermería, salud pública, epidemiología, infección, vacuna, fármaco, dosis, crónico, patología, radiología, pediatría, psiquiatria, enfermagem, saúde, doença, tratamento, infecção, vacina")
+        .with(vec![
+            field(tr("Cardiology"), "heart, cardiac, cardiology, cardiovascular, corazón, cardiología"),
+            field(tr("Neurology"), "neurology, stroke, epilepsy, dementia, neurología, epilepsia, demencia"),
+            field(tr("Oncology"), "cancer, tumor, oncology, chemotherapy, cáncer, oncología, quimioterapia"),
+            field(tr("Pharmacology"), "drug, pharmacology, dose, pharmacokinetic, fármaco, farmacología, dosis"),
+            field(tr("Surgery"), "surgery, surgical, operative, cirugía, quirúrgico"),
+            field(tr("Anatomy and physiology"), "anatomy, physiology, organ, tissue, anatomía, fisiología, órgano, tejido"),
+            field(tr("Infectious diseases"), "infection, infectious, vaccine, antibiotic, infección, vacuna, antibiótico"),
+        ]),
+        field(tr("Psychology"), "psychology, cognitive, behavior, behaviour, emotion, personality, mental health, therapy, consciousness, psychiatry, psicología, conducta, emoción, personalidad, salud mental, cognition, motivation, child development, social psychology, clinical psychology, anxiety, depression, trauma, intelligence test, neuroscience, cognición, motivación, ansiedad, depresión, estrés, psicólogo, psicoterapia, cognição, motivação, ansiedade, depressão, estresse")
+        .with(vec![
+            field(tr("Cognitive psychology"), "cognitive, memory, attention, perception, decision making, cognitivo, memoria, atención"),
+            field(tr("Clinical psychology"), "clinical, disorder, depression, anxiety, psychotherapy, clínico, trastorno, depresión, ansiedad"),
+            field(tr("Developmental psychology"), "developmental, child development, adolescence, infant, desarrollo infantil, adolescencia"),
+            field(tr("Social psychology"), "social psychology, attitude, group behavior, prejudice, psicología social, actitud"),
+        ]),
+        field(tr("Engineering"), "engineering, mechanical engineering, electrical engineering, circuit, signal processing, control system, structural, materials, thermodynamics, manufacturing, electronics, voltage, ingeniería, circuito, electrónica, mechanical, electrical, civil engineering, chemical engineering, industrial engineering, prototype, cad, finite element, fluid mechanics, heat transfer, motor, sensor, actuator, embedded system, microcontroller, arduino, pcb, mecánica, eléctrica, ingeniería civil, ingeniería industrial, prototipo, elemento finito, mecánica de fluidos, sistema embebido, microcontrolador, engenharia, elétrica, mecânica, sistema embarcado")
+        .with(vec![
+            field(tr("Electrical and electronics"), "circuit, voltage, transistor, amplifier, electronics, electrical engineering, power system, circuito, electrónica, amplificador"),
+            field(tr("Mechanical engineering"), "mechanical engineering, machine design, fluid mechanics, heat transfer, gear, mechanism, ingeniería mecánica, mecánica de fluidos, engranaje"),
+            field(tr("Control systems"), "control system, control theory, transfer function, feedback, stability, state space, sistema de control, teoría de control, función de transferencia"),
+            field(tr("Signal processing"), "signal processing, fourier, filter, sampling, frequency, spectrum, dsp, procesamiento de señales, transformada de fourier, filtro"),
+            field(tr("Civil and structural"), "civil engineering, structural, concrete, beam, bridge, ingeniería civil, estructura, hormigón, viga"),
+            field(tr("Materials"), "materials science, alloy, composite, stress, strain, fatigue, ciencia de materiales, aleación, compuesto"),
+        ]),
+        field(tr("Robotics"), "robot, robotics, robotic, manipulator, kinematics, actuator, end effector, gripper, mobile robot, humanoid, slam, ros, servo, autonomous robot, motion planning, robótica, manipulador, cinemática, actuador, robot arm, robotic arm, degree of freedom, degrees of freedom, trajectory, path planning, localization, mapping, odometry, lidar, point cloud, autonomous, autonomy, drone, uav, quadrotor, legged, quadruped, wheeled, locomotion, grasping, grasp, pid, inverse kinematics, forward kinematics, jacobian, denavit, ros2, gazebo, brazo robótico, articulación, trayectoria, localización, mapeo, autónomo, dron, locomoción, agarre, cinemática inversa, robô, braço robótico, autônomo, trajetória")
+        .with(vec![
+            field(tr("Manipulators and arms"), "manipulator, robot arm, robotic arm, end effector, gripper, grasping, grasp, articulated, serial manipulator, parallel manipulator, industrial robot, pick and place, manipulador, brazo robótico, pinza, efector final"),
+            field(tr("Kinematics and dynamics"), "kinematics, inverse kinematics, forward kinematics, jacobian, denavit, hartenberg, dynamics, newton euler, workspace, singularity, degrees of freedom, cinemática, cinemática inversa, dinámica, grados de libertad"),
+            field(tr("Mobile robots"), "mobile robot, wheeled, legged, locomotion, quadruped, humanoid, biped, drone, uav, quadrotor, autonomous vehicle, rover, robot móvil, dron, vehículo autónomo, cuadrúpedo, humanoide"),
+            field(tr("Localization and mapping"), "slam, localization, mapping, odometry, kalman filter, particle filter, occupancy grid, pose estimation, visual odometry, localización, mapeo, odometría, filtro de kalman"),
+            field(tr("Motion planning"), "motion planning, path planning, trajectory, trajectory planning, rrt, obstacle avoidance, configuration space, collision avoidance, planificación de trayectorias, planificación de movimiento, trayectoria"),
+            field(tr("Robot control"), "pid, feedback control, impedance control, force control, servo, actuator, torque control, adaptive control, control de robots, controlador, actuador, servomotor"),
+            field(tr("Robot perception"), "point cloud, depth camera, stereo vision, lidar, tactile, sensor fusion, object detection, nube de puntos, visión estéreo, fusión de sensores, percepción"),
+        ]),
+        field(tr("Economics"), "economics, economy, economic, market, inflation, monetary, fiscal, macroeconomics, microeconomics, supply, demand, gdp, trade, labor market, economía, económico, mercado, inflación, macroeconomía, microeconomía, price, prices, labor, labour, wage, unemployment, development economics, game theory, equilibrium, elasticity, monetary policy, central bank, econometrics, recession, capitalism, salario, desempleo, teoría de juegos, equilibrio, política monetaria, banco central, econometría, recesión, capitalismo, salário, desemprego, crescimento, economia")
+        .with(vec![
+            field(tr("Macroeconomics"), "macroeconomics, inflation, monetary policy, gdp, unemployment, macroeconomía, inflación, política monetaria"),
+            field(tr("Microeconomics"), "microeconomics, consumer, firm, game theory, equilibrium, microeconomía, teoría de juegos, equilibrio"),
+            field(tr("Econometrics"), "econometrics, panel data, instrumental variable, regression, econometría"),
+        ]),
+        field(tr("Finance"), "finance, financial, investment, investing, stock, portfolio, accounting, tax, taxes, budget, bank, banking, interest rate, asset, finanzas, financiero, inversión, contabilidad, impuesto, presupuesto, banco, equity, dividend, hedge, derivative, trading, trader, mutual fund, etf, retirement, saving, savings, loan, credit, debt, mortgage, valuation, cash flow, crypto, bitcoin, acciones, dividendo, rendimiento, riesgo, fondo, jubilación, ahorro, préstamo, crédito, deuda, hipoteca, valoración, flujo de caja, ações, investimento, risco, fundo, aposentadoria, poupança, empréstimo, dívida")
+        .with(vec![
+            field(tr("Investing"), "investment, investing, stock, portfolio, trading, dividend, inversión, bolsa, acciones, cartera"),
+            field(tr("Accounting"), "accounting, balance sheet, audit, bookkeeping, contabilidad, auditoría, balance"),
+            field(tr("Personal finance"), "personal finance, budget, saving, retirement, debt, finanzas personales, ahorro, jubilación, deuda"),
+            field(tr("Corporate finance"), "corporate finance, valuation, cash flow, capital structure, finanzas corporativas, valoración, flujo de caja"),
+        ]),
+        field(tr("Business"), "business, management, marketing, strategy, startup, entrepreneur, leadership, sales, negocio, negocios, empresa, gestión, estrategia, emprendimiento, liderazgo, ventas, cliente, corporate, advertising, negotiation, project management, operations, supply chain, human resources, productivity, innovation, consulting, compañía, corporativo, marca, publicidad, negociación, gestión de proyectos, operaciones, cadena de suministro, recursos humanos, productividad, innovación, produto, publicidade, gestão, produtividade, inovação")
+        .with(vec![
+            field(tr("Marketing"), "marketing, brand, advertising, customer, mercadotecnia, marca, publicidad"),
+            field(tr("Management and leadership"), "management, leadership, team, organization, gestión, liderazgo, equipo"),
+            field(tr("Entrepreneurship"), "startup, entrepreneur, venture, founder, emprendimiento, emprendedor"),
+        ]),
+        field(tr("Law"), "law, legal, court, contract, statute, constitution, rights, jurisdiction, plaintiff, defendant, regulation, legislation, attorney, derecho, ley, tribunal, contrato, constitución, jurisprudencia, abogado, lawyer, judge, judgment, case law, criminal, civil, penal, procedure, litigation, tort, property, intellectual property, copyright law, patent, trademark, compliance, abogada, juez, sentencia, procedimiento, litigio, propiedad, propiedad intelectual, patente, marca registrada, advogado, juiz, sentença, processo, propriedade, direito")
+        .with(vec![
+            field(tr("Constitutional law"), "constitution, constitutional, fundamental rights, constitución, constitucional, derechos fundamentales"),
+            field(tr("Criminal law"), "criminal, crime, penal, prosecution, delito"),
+            field(tr("Civil and contract law"), "contract, civil law, obligation, property, tort, contrato, derecho civil, obligación, propiedad"),
+            field(tr("International law"), "international law, treaty, human rights, derecho internacional, tratado, derechos humanos"),
+        ]),
+        field(tr("Politics"), "politics, political, government, democracy, election, state, parliament, sovereignty, geopolitics, política, gobierno, democracia, elección, estado, parlamento, political science, vote, voting, campaign, president, congress, senate, citizen, citizenship, ideology, liberal, conservative, socialism, international relations, diplomacy, ciencia política, partido, voto, campaña, presidente, congreso, senado, ciudadano, ideología, relaciones internacionales, diplomacia, ciência política, eleição, cidadão, ideologia, relações internacionais"),
+        field(tr("History"), "history, historical, century, empire, war, revolution, ancient, medieval, dynasty, colonial, historia, histórico, siglo, imperio, guerra, revolución, antiguo, king, queen, kingdom, battle, civilization, archaeology, ancient rome, greece, middle ages, renaissance, colonialism, independence, world war, cold war, biography, chronicle, rey, reina, reino, batalla, civilización, arqueología, edad media, renacimiento, colonialismo, independencia, guerra mundial, biografía, crónica, rei, rainha, batalha, civilização, arqueologia, idade média, independência")
+        .with(vec![
+            field(tr("Ancient history"), "ancient, rome, roman, greece, greek, egypt, antiquity, antigua, roma, grecia, egipto"),
+            field(tr("Medieval history"), "medieval, middle age, feudal, crusade, edad media, cruzada"),
+            field(tr("Modern history"), "renaissance, enlightenment, industrial revolution, colonial, renacimiento, ilustración, revolución industrial"),
+            field(tr("Contemporary history"), "world war, cold war, twentieth century, guerra mundial, guerra fría, siglo xx"),
+        ]),
+        field(tr("Philosophy"), "philosophy, philosophical, ethics, metaphysics, epistemology, logic, ontology, moral, existentialism, kant, plato, aristotle, filosofía, ética, metafísica, epistemología, lógica, philosopher, consciousness, phenomenology, aesthetics, political philosophy, philosophy of mind, analytic, continental, nietzsche, hegel, descartes, hume, wittgenstein, heidegger, filósofo, existencia, conciencia, fenomenología, estética, filosofia, razão, verdade, existência, consciência, fenomenologia")
+        .with(vec![
+            field(tr("Ethics"), "ethics, moral, virtue, utilitarianism, deontology, ética, virtud"),
+            field(tr("Logic"), "logic, modal logic, propositional, predicate, inference, lógica, lógica modal"),
+            field(tr("Metaphysics"), "metaphysics, ontology, being, existence, causation, metafísica, ontología"),
+            field(tr("Epistemology"), "epistemology, knowledge, justification, belief, skepticism, epistemología, conocimiento, creencia"),
+            field(tr("Political philosophy"), "political philosophy, justice, liberty, social contract, filosofía política, justicia, libertad"),
+            field(tr("Philosophy of mind"), "philosophy of mind, consciousness, mental state, qualia, filosofía de la mente, conciencia"),
+        ]),
+        field(tr("Religion"), "religion, religious, theology, god, bible, church, faith, spiritual, prayer, gospel, buddhism, islam, religión, teología, dios, biblia, iglesia, fe, espiritual, oración, christianity, christian, catholic, protestant, judaism, jewish, hinduism, scripture, prophet, saint, worship, mysticism, meditation, cristianismo, cristiano, católico, protestante, judaísmo, escritura, profeta, santo, culto, misticismo, meditación, meditação"),
+        field(tr("Literature"), "literature, literary, novel, poetry, poem, fiction, narrative, author, character, story, stories, literatura, literario, novela, poesía, poema, ficción, narrativa, cuento, writer, prose, essay, short story, plot, protagonist, narrator, fantasy, science fiction, mystery, romance, drama, theatre, tragedy, comedy, escritor, prosa, ensayo, trama, protagonista, narrador, clásico, fantasía, ciencia ficción, misterio, teatro, tragedia, comedia, conto, ensaio, enredo, ficção científica")
+        .with(vec![
+            field(tr("Novels"), "novel, novela"),
+            field(tr("Poetry"), "poetry, poem, verse, poesía, poema, verso"),
+            field(tr("Drama"), "drama, play, theatre, theater, teatro, obra"),
+            field(tr("Literary criticism"), "literary criticism, literary theory, crítica literaria, teoría literaria"),
+        ]),
+        field(tr("Linguistics"), "linguistics, linguistic, grammar, syntax, semantics, phonology, morphology, vocabulary, language learning, lingüística, gramática, sintaxis, semántica, fonología, vocabulario, phonetics, pragmatics, sociolinguistics, dictionary, lexicon, verb, noun, pronunciation, english grammar, spanish grammar, second language, fonética, pragmática, sociolingüística, traducción, diccionario, léxico, verbo, sustantivo, pronunciación, tradução, dicionário, pronúncia"),
+        field(tr("Education"), "education, teaching, student, school, curriculum, pedagogy, classroom, teacher, educación, enseñanza, estudiante, escuela, pedagogía, docente, assessment, exam, homework, college, syllabus, lesson plan, literacy, didactic, e learning, evaluación, examen, tarea, plan de estudios, didáctica, alfabetización, avaliação, exame, didática, alfabetização"),
+        field(tr("Sociology"), "sociology, social, society, culture, community, inequality, gender, anthropology, sociología, sociedad, cultura, comunidad, desigualdad, género, antropología, race, ethnicity, migration, urban, poverty, social movement, religion, demography, clase social, raza, etnicidad, migración, urbano, pobreza, movimiento social, demografía, classe social, migração, família, identidade, demografia"),
+        field(tr("Art and design"), "art, painting, drawing, sculpture, typography, graphic design, architecture, photography, illustration, arte, pintura, dibujo, escultura, tipografía, arquitectura, fotografía, artist, museum, gallery, color, colour, composition, sketch, user interface, user experience, ux, ui, logo, branding, animation, film, cinema, artista, museo, galería, composición, boceto, interfaz, animación, cine, museu, galeria, cor, composição, esboço"),
+        field(tr("Music"), "music, musical, harmony, melody, chord, rhythm, composer, instrument, piano, guitar, música, armonía, melodía, acorde, ritmo, compositor, instrumento, song, songs, score, sheet music, scale, tempo, jazz, classical music, orchestra, symphony, opera, band, singer, guitar chord, music theory, canción, partitura, escala, orquesta, sinfonía, ópera, banda, cantante, teoría musical, canção, orquestra, sinfonia, teoria musical"),
+        field(tr("Earth sciences"), "geology, geography, climate, ocean, earthquake, volcano, mineral, rock, weather, environment, environmental, geología, geografía, clima, océano, terremoto, volcán, medio ambiente, plate tectonics, sediment, soil, atmosphere, meteorology, hydrology, glacier, fossil, erosion, climate change, global warming, ecology, tectónica, sedimento, suelo, atmósfera, meteorología, hidrología, glaciar, fósil, erosión, cambio climático, calentamiento global, solo, atmosfera, meteorologia, hidrologia, fóssil, mudança climática"),
+        field(tr("Cooking"), "recipe, recipes, cooking, baking, bread, kitchen, ingredient, flour, sugar, oven, dish, cuisine, receta, recetas, cocina, horno, ingrediente, harina, pan, cookbook, cook, chef, meal, dinner, breakfast, lunch, dessert, cake, pastry, dough, sourdough, yeast, pasta, sauce, soup, salad, meat, fish, vegetable, vegetarian, vegan, spice, grill, roast, fry, bake, levain, sourdough starter, libro de cocina, cocinar, cocinero, comida, cena, desayuno, almuerzo, postre, pastel, levadura, salsa, sopa, ensalada, carne, pescado, verdura, vegetariano, especia, asar, hornear, receita, cozinha, cozinhar, sobremesa, bolo, fermento, molho"),
+        field(tr("Health and fitness"), "fitness, exercise, workout, nutrition, diet, training, muscle, health, wellness, yoga, ejercicio, entrenamiento, nutrición, dieta, salud, músculo, cardio, weight loss, calorie, protein, sleep, meditation, mindfulness, stretching, bodybuilding, marathon, correr, fuerza, pérdida de peso, caloría, proteína, sueño, meditación, estiramiento, maratón, corrida, força, perda de peso, caloria, sono, alongamento"),
     ]
 }
 
@@ -1058,10 +1407,82 @@ mod tests {
         let inputs: Vec<Input> = docs.iter().map(|(id, p)| Input { id, file_name: "x.pdf", profile: p, topics: &none }).collect();
         let s = suggest_with(&inputs, &[], &Options::default());
         let math = s.iter().position(|x| x.facet == Facet::Field).expect("a field");
-        let topo = s.iter().find(|x| x.name.to_lowercase() == "algebraic topology").expect("subject");
-        assert_eq!(topo.parent, Some(math), "{s:?}");
+        let topo = s.iter().position(|x| x.name.to_lowercase() == "algebraic topology").expect("subject");
+        // Inside mathematics, through its branch when one fits.
+        assert_eq!(top_of(&s, topo), math, "{s:?}");
+        assert!(s[topo].parent.is_some());
         // Parents come first.
         assert!(s.iter().enumerate().all(|(i, x)| x.parent.is_none_or(|p| p < i)));
+    }
+
+    fn nested(docs: &[(&str, DocProfile)], detail: Detail) -> Vec<Suggestion> {
+        let none: Vec<String> = Vec::new();
+        let inputs: Vec<Input> = docs.iter().map(|(id, p)| Input { id, file_name: "x.pdf", profile: p, topics: &none }).collect();
+        suggest_with(&inputs, &[], &Options { detail, ..Options::default() })
+    }
+
+    fn path(s: &[Suggestion], i: usize) -> String {
+        let mut names = vec![s[i].name.clone()];
+        let mut p = s[i].parent;
+        while let Some(q) = p {
+            names.push(s[q].name.clone());
+            p = s[q].parent;
+        }
+        names.reverse();
+        names.join(" › ")
+    }
+
+    #[test]
+    fn robotics_has_its_branches() {
+        let docs = [
+            ("arm1", doc("Robot manipulators: modelling and control", "robot arm, manipulator, end effector, gripper, grasping, robot, kinematics of the manipulator")),
+            ("arm2", doc("Grasping with robotic arms", "gripper design, grasp planning, robot arm, manipulator, end effector, robot")),
+            ("arm3", doc("Industrial manipulators", "pick and place with an industrial robot, manipulator, gripper, robot arm")),
+            ("mob1", doc("Legged locomotion for mobile robots", "quadruped, legged robot, locomotion, mobile robot, humanoid, robot")),
+            ("mob2", doc("Wheeled mobile robots", "wheeled robot, mobile robot, locomotion, rover, robot navigation")),
+            ("math1", doc("Linear algebra done right", "matrix, eigenvalue, vector space, linear map, theorem, linear algebra")),
+            ("math2", doc("Matrix analysis", "matrix, matrices, eigenvalue, determinant, linear algebra, theorem")),
+        ];
+        let s = nested(&docs, Detail::Balanced);
+        let paths: Vec<String> = (0..s.len()).map(|i| path(&s, i)).collect();
+        let find = |p: &str| s.iter().enumerate().find(|(i, _)| paths[*i] == p).map(|(_, x)| { let mut d = x.docs.clone(); d.sort(); d });
+        assert_eq!(find("Robotics › Manipulators and arms"), Some(vec!["arm1".to_string(), "arm2".into(), "arm3".into()]), "{paths:?}");
+        assert_eq!(find("Robotics › Mobile robots"), Some(vec!["mob1".to_string(), "mob2".into()]), "{paths:?}");
+        // Robotics documents stay out of mathematics.
+        assert!(s.iter().filter(|x| x.name == "Mathematics").all(|x| !x.docs.iter().any(|d| d.starts_with("arm") || d.starts_with("mob"))), "{paths:?}");
+        // Parents come first.
+        assert!(s.iter().enumerate().all(|(i, x)| x.parent.is_none_or(|p| p < i)));
+    }
+
+    #[test]
+    fn a_large_topic_is_split_by_what_sets_its_documents_apart() {
+        let docs = [
+            ("b1", doc("Sourdough at home", "recipe, sourdough starter, flour, oven, baking, kitchen, sourdough")),
+            ("b2", doc("The sourdough book", "sourdough, starter, flour, baking, recipe, kitchen, oven")),
+            ("b3", doc("Sourdough loaves", "sourdough, levain, flour, oven, recipe, kitchen, baking")),
+            ("p1", doc("Fresh pasta", "pasta, semolina, egg dough, recipe, kitchen, cooking, ingredient")),
+            ("p2", doc("Pasta sauces", "pasta, tomato sauce, recipe, kitchen, cooking, ingredient")),
+            ("p3", doc("The pasta cookbook", "pasta, ravioli, recipe, kitchen, cooking, ingredient")),
+            ("m1", doc("Linear algebra done right", "matrix, eigenvalue, vector space, linear map, theorem, linear algebra")),
+            ("m2", doc("Matrix analysis", "matrix, matrices, eigenvalue, determinant, linear algebra, theorem")),
+        ];
+        let s = nested(&docs, Detail::Balanced);
+        let paths: Vec<String> = (0..s.len()).map(|i| path(&s, i)).collect();
+        let cooking = s.iter().position(|x| x.name == "Cooking").expect("cooking field");
+        let kids: Vec<&Suggestion> = s.iter().filter(|x| x.parent == Some(cooking)).collect();
+        assert!(kids.iter().any(|k| k.name.to_lowercase().contains("sourdough") && k.docs.len() == 3), "{paths:?}");
+        assert!(kids.iter().any(|k| k.name.to_lowercase().contains("pasta") && k.docs.len() == 3), "{paths:?}");
+    }
+
+    #[test]
+    fn the_tree_reads_top_down() {
+        let sug = |name: &str, parent: Option<usize>| Suggestion { name: name.into(), existing: None, docs: vec!["x".into()], parent, also: Vec::new(), facet: Facet::Subject };
+        // Found in this order: A, B, A1 (in A), B1 (in B), A1a (in A1), A2 (in A).
+        let s = tree_order(vec![sug("A", None), sug("B", None), sug("A1", Some(0)), sug("B1", Some(1)), sug("A1a", Some(2)), sug("A2", Some(0))]);
+        let names: Vec<&str> = s.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["A", "A1", "A1a", "A2", "B", "B1"]);
+        assert_eq!(s[2].parent, Some(1));
+        assert_eq!(s[5].parent, Some(4));
     }
 
     #[test]

@@ -370,15 +370,20 @@ impl Folio {
 /// A text tab used as a filter: the label, underlined when active. `color`
 /// (a topic's or tag's) tints the active label and underline.
 pub(super) fn chip(ui: &mut egui::Ui, pal: &Pal, label: &str, active: bool, color: Option<Color32>) -> egui::Response {
+    // A long topic name is cut short (in full on hover), so one chip can't
+    // take the whole strip.
+    const MAX_TEXT: f32 = 200.0;
     let font = egui::FontId::proportional(14.0);
-    let text_w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
+    let shown = fit_text(ui.painter(), label, &font, MAX_TEXT);
+    let text_w = ui.painter().layout_no_wrap(shown.clone(), font.clone(), Color32::WHITE).size().x;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(text_w + 20.0, 36.0), Sense::click());
+    let resp = if shown != label { resp.on_hover_text(label) } else { resp };
     let p = ui.painter();
     let accent = color.unwrap_or(pal.accent);
     if resp.is_pointer_button_down_on() || (resp.hovered() && !active) {
         p.rect_filled(rect, CornerRadius::same(6), pal.card_hov.gamma_multiply(0.6));
     }
-    p.text(rect.center() - Vec2::new(0.0, 1.0), egui::Align2::CENTER_CENTER, label, font, if active { accent } else { pal.txt_dim });
+    p.text(rect.center() - Vec2::new(0.0, 1.0), egui::Align2::CENTER_CENTER, &shown, font, if active { accent } else { pal.txt_dim });
     if active {
         let line = Rect::from_min_max(Pos2::new(rect.left() + 8.0, rect.bottom() - 3.0), Pos2::new(rect.right() - 8.0, rect.bottom() - 0.5));
         p.rect_filled(line, CornerRadius::same(2), accent);

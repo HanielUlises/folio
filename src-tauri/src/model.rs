@@ -296,7 +296,7 @@ pub struct AppData {
     pub pdfs: Vec<PdfEntry>,
     #[serde(default)]
     pub highlights: HashMap<String, Vec<PdfHighlight>>,
-    /// UI theme: "dark" (default) or "light".
+    /// UI theme: "dark" (default), "graphite", "fog", "light" or "sepia".
     #[serde(default)]
     pub theme: String,
     /// Accent colour: "" for gold (the default), "teal", "slate", "lavender" or
@@ -356,6 +356,14 @@ pub struct AppData {
     /// Phone reader: no "Page N of M" bubble while dragging the handle.
     #[serde(default)]
     pub no_lever_page: bool,
+    /// Phone library: 0 two columns of covers, 1 three smaller ones, 2 a
+    /// list.
+    #[serde(default)]
+    pub m_layout: u8,
+    /// Phone reader: the volume buttons change the volume instead of
+    /// turning pages.
+    #[serde(default)]
+    pub no_volume_pages: bool,
     /// Phone reader: a drag may move the page in any direction. Off (the
     /// default), a drag scrolls only along the axis it started on, so a
     /// zoomed-in page stays where it is sideways while reading down.
@@ -619,18 +627,18 @@ impl AppData {
         names.join(" / ")
     }
 
+    /// Hand the library to the writer thread; the disk is never touched on
+    /// the caller's thread. Only the newest copy waiting is written, so a
+    /// burst of saves costs one write. `flush` waits for it.
     pub fn save(&self) {
-        let path = Self::data_file();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if let Ok(json) = serde_json::to_vec(self) {
+            writer::queue(Self::data_file(), json);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            // Write-then-rename so a crash mid-save never truncates the library.
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, json).is_ok() {
-                let _ = fs::rename(&tmp, &path);
-            }
-        }
+    }
+
+    /// Wait until every save so far is on disk (before Folio closes).
+    pub fn flush() {
+        writer::flush();
     }
 
     pub fn topic(&self, id: &str) -> Option<&Topic> {
@@ -678,6 +686,123 @@ pub const PALETTE: &[&str] = &[
 
 /// Highlight colours offered in the reader.
 pub const HL_COLORS: &[&str] = &["#f9e04b", "#7de87d", "#7dc3f9", "#f97d7d", "#d4a843"];
+
+/// The library's writer thread. Writing a large library (and on a phone, a
+/// slow flash chip) took long enough to stall a frame; now the UI only
+/// leaves the bytes here and goes on.
+mod writer {
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct State {
+        /// The newest copy not yet written; a newer one replaces it.
+        next: Option<(PathBuf, Vec<u8>)>,
+        /// Copies handed over, and copies written (or given up on).
+        queued: u64,
+        done: u64,
+    }
+
+    struct Shared {
+        state: Mutex<State>,
+        /// Rung when a copy arrives, and again when one is written.
+        bell: Condvar,
+    }
+
+    fn shared() -> &'static Shared {
+        static SHARED: OnceLock<Shared> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            let s = Shared { state: Mutex::new(State::default()), bell: Condvar::new() };
+            let spawned = std::thread::Builder::new().name("folio-save".into()).spawn(run);
+            if let Err(e) = spawned {
+                log::error!("library writer: {e}");
+            }
+            s
+        })
+    }
+
+    pub fn queue(path: PathBuf, bytes: Vec<u8>) {
+        let s = shared();
+        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.next.is_some() {
+            // The older copy is dropped unwritten: count it as done.
+            st.done += 1;
+        }
+        st.next = Some((path, bytes));
+        st.queued += 1;
+        s.bell.notify_all();
+    }
+
+    pub fn flush() {
+        let s = shared();
+        let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+        let want = st.queued;
+        while st.done < want {
+            // A writer that died would leave this waiting forever; a few
+            // seconds is more than any real write takes.
+            let (g, t) = s.bell.wait_timeout(st, std::time::Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner());
+            st = g;
+            if t.timed_out() {
+                if let Some((path, bytes)) = st.next.take() {
+                    write(&path, &bytes);
+                    st.done += 1;
+                }
+                break;
+            }
+        }
+    }
+
+    fn run() {
+        let s = shared();
+        loop {
+            let (path, bytes) = {
+                let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = st.next.take() {
+                        break job;
+                    }
+                    st = s.bell.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            write(&path, &bytes);
+            let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.done += 1;
+            s.bell.notify_all();
+        }
+    }
+
+    /// Write-then-rename, so a crash mid-save never truncates the library.
+    pub(super) fn write(path: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        match std::fs::write(&tmp, bytes) {
+            Ok(()) => {
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    log::error!("saving the library: {e}");
+                }
+            }
+            Err(e) => log::error!("saving the library: {e}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_newest_copy_is_written_and_flush_waits_for_it() {
+            let dir = std::env::temp_dir().join(format!("folio-writer-{}", uuid::Uuid::new_v4()));
+            let path = dir.join("lib.json");
+            for i in 0..50 {
+                super::queue(path.clone(), format!("{{\"n\":{i}}}").into_bytes());
+            }
+            super::flush();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":49}");
+            assert!(!path.with_extension("json.tmp").exists());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

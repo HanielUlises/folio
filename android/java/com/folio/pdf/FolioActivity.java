@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.view.KeyEvent;
+import android.view.WindowManager;
 
 import java.io.File;
 
@@ -18,8 +20,9 @@ import java.io.File;
  * the intent lets the Rust side find the document when Folio comes forward.
  *
  * It also opens the system share sheet for a PDF, turns the screen
- * sideways for the signature pad, and gives the launcher icon the app's
- * accent colour (all called from Rust).
+ * sideways for the signature pad, gives the launcher icon the app's
+ * accent colour, keeps the screen on while reading and lets the volume
+ * buttons turn pages (all called from Rust).
  */
 public class FolioActivity extends NativeActivity {
     /** The launcher entries, one per accent (aliases of this activity in the
@@ -67,6 +70,48 @@ public class FolioActivity extends NativeActivity {
         } catch (RuntimeException e) {
             // An icon that stays as it was is no reason to fail.
         }
+    }
+
+    /** Set from Rust: a document is open and volume paging is on. */
+    private volatile boolean volumePaging;
+
+    /** Rust's side of a volume button: 1 is the next page, -1 the previous. */
+    private static native void volumeKey(int dir);
+
+    public void setVolumePaging(boolean on) {
+        volumePaging = on;
+    }
+
+    /** Volume buttons reach here when the native side leaves them unhandled
+     *  (winit does, so the system can change the volume). While reading they
+     *  turn pages instead, holding one down turns page after page, and the
+     *  volume panel doesn't show. */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int code = e.getKeyCode();
+        if (volumePaging && (code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_UP)) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                try {
+                    volumeKey(code == KeyEvent.KEYCODE_VOLUME_DOWN ? 1 : -1);
+                } catch (UnsatisfiedLinkError err) {
+                    volumePaging = false;
+                    return super.dispatchKeyEvent(e);
+                }
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(e);
+    }
+
+    /** Keep the screen from dimming and locking while reading. */
+    public void setKeepScreenOn(boolean on) {
+        runOnUiThread(() -> {
+            if (on) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        });
     }
 
     @Override

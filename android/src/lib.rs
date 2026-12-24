@@ -9,3 +9,11 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
         log::error!("Folio stopped: {e}");
     }
 }
+
+/// `FolioActivity.volumeKey(int)`: a volume button pressed while reading.
+/// The JNIEnv and class are not needed.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_folio_pdf_FolioActivity_volumeKey(_env: *mut std::ffi::c_void, _class: *mut std::ffi::c_void, dir: i32) {
+    folio::volume_key(dir);
+}

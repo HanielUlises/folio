@@ -112,6 +112,13 @@ pub fn run_desktop() -> eframe::Result<()> {
     out
 }
 
+/// Android: a volume button pressed while reading (called from the
+/// `android` crate, for `FolioActivity`).
+#[cfg(target_os = "android")]
+pub fn volume_key(dir: i32) {
+    platform::volume_key(dir);
+}
+
 /// Run the Android app (called from the `android` crate's `android_main`).
 #[cfg(target_os = "android")]
 pub fn run_android(app: winit::platform::android::activity::AndroidApp) -> eframe::Result<()> {

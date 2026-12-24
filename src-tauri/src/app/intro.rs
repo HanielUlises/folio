@@ -253,10 +253,10 @@ impl Folio {
         let pal = self.pal;
         heading(ui, &pal, tr("How should Folio look?"));
         let ctx = ui.ctx().clone();
-        let themes = [("dark", tr("Dark")), ("light", tr("Light")), ("sepia", tr("Sepia"))];
+        let themes = Pal::themes();
         let accent = self.data.accent.clone();
         let mut picked = None;
-        tile_row(ui, 3, 0.62, |ui, i, size| {
+        tile_grid(ui, themes.len(), 3, 0.62, |ui, i, size| {
             let (name, label) = themes[i];
             let resp = tile(ui, &pal, size, self.data.theme == name, label, |p, r| paint_theme(p, r, &Pal::themed(name, &accent)));
             if resp.clicked() {
@@ -414,16 +414,32 @@ fn wrapped(ui: &mut egui::Ui, pal: &Pal, text: &str, size: f32, color: Color32) 
 
 /// `n` tiles side by side across the column, each `ratio` as tall (for its
 /// picture) as it is wide, plus room for its label.
-pub(super) fn tile_row(ui: &mut egui::Ui, n: usize, ratio: f32, mut each: impl FnMut(&mut egui::Ui, usize, Vec2)) {
+pub(super) fn tile_row(ui: &mut egui::Ui, n: usize, ratio: f32, each: impl FnMut(&mut egui::Ui, usize, Vec2)) {
+    tile_grid(ui, n, n, ratio, each);
+}
+
+/// `n` tiles, `cols` to a row, all the same size; a short last row keeps
+/// that size and sits centred under the full ones.
+pub(super) fn tile_grid(ui: &mut egui::Ui, n: usize, cols: usize, ratio: f32, mut each: impl FnMut(&mut egui::Ui, usize, Vec2)) {
     let gap = 10.0;
-    let w = ((ui.available_width() - gap * (n as f32 - 1.0)) / n as f32).floor();
+    let cols = cols.clamp(1, n.max(1));
+    let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     let size = Vec2::new(w, (w * ratio).clamp(56.0, 150.0) + 40.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for i in 0..n {
-            each(ui, i, size);
+    for row in (0..n).step_by(cols) {
+        if row > 0 {
+            ui.add_space(gap - ui.spacing().item_spacing.y);
         }
-    });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let here = (row + cols).min(n) - row;
+            if here < cols {
+                ui.add_space((cols - here) as f32 * (w + gap) / 2.0);
+            }
+            for i in row..(row + cols).min(n) {
+                each(ui, i, size);
+            }
+        });
+    }
 }
 
 /// A choice shown as a picture with its name under it; the chosen one has
