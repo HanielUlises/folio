@@ -40,7 +40,7 @@ const PICTURES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "
 const OFFICE: &[&str] = &["doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"];
 
 impl Tool {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         tr(match self {
             Tool::Merge => "Merge",
             Tool::Split => "Split",
@@ -61,7 +61,7 @@ impl Tool {
         })
     }
 
-    fn blurb(self) -> &'static str {
+    pub(super) fn blurb(self) -> &'static str {
         tr(match self {
             Tool::Merge => "Several documents into one",
             Tool::Split => "One document into several",
@@ -82,7 +82,7 @@ impl Tool {
         })
     }
 
-    fn icon(self) -> Icon {
+    pub(super) fn icon(self) -> Icon {
         match self {
             Tool::Merge => Icon::Merge,
             Tool::Split => Icon::Split,
@@ -136,7 +136,7 @@ impl Tool {
 }
 
 /// The tools, by what they're for.
-fn groups() -> [(&'static str, &'static [Tool]); 4] {
+pub(super) fn groups() -> [(&'static str, &'static [Tool]); 4] {
     [
         (tr("Organize"), &[Tool::Merge, Tool::Split, Tool::Organize, Tool::Extract, Tool::Remove, Tool::Rotate]),
         (tr("Convert"), &[Tool::ToImages, Tool::FromImages, Tool::Office, Tool::Text]),
@@ -234,7 +234,7 @@ impl Default for Lab {
 }
 
 impl Lab {
-    fn open_tool(&mut self, t: Tool) {
+    pub(super) fn open_tool(&mut self, t: Tool) {
         let keep = self.tool.is_some_and(|old| old.takes() == t.takes());
         self.tool = Some(t);
         self.result = None;

@@ -241,25 +241,72 @@ impl Folio {
         if self.tabs.is_empty() || room < 40.0 {
             return;
         }
+        // Each tab as wide as its name (within limits); when they don't all
+        // fit even at their narrowest, the strip scrolls and a button at its
+        // end lists them all.
+        let names: Vec<String> = self.tabs.iter().map(|t| self.tab_name(t)).collect();
+        let font = egui::FontId::proportional(12.5);
+        let natural: Vec<f32> = names.iter().map(|n| (ui.painter().layout_no_wrap(one_line(n), font.clone(), Color32::WHITE).size().x + TAB_PAD).clamp(TAB_MIN, TAB_MAX)).collect();
+        let gaps = TAB_GAP * (names.len() - 1) as f32;
+        let over = TAB_MIN * names.len() as f32 + gaps > room;
+        let strip_room = if over { room - 32.0 } else { room };
+        let widths = share_width(&natural, strip_room - gaps);
         egui::ScrollArea::horizontal()
             .id_salt("tab-strip")
-            .max_width(room)
+            .max_width(strip_room)
             .auto_shrink([true, false])
             // Dragging a tab moves it; the wheel scrolls.
             .drag_to_scroll(false)
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.ui_tab_row(ui, room)));
+            .show(ui, |ui| ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| self.ui_tab_row(ui, &names, &widths)));
+        if over {
+            self.ui_tab_list(ui, &names);
+        }
     }
 
-    fn ui_tab_row(&mut self, ui: &mut egui::Ui, room: f32) {
+    /// The name a tab shows: the document's title as the library shows it.
+    fn tab_name(&self, t: &Tab) -> String {
+        self.data.pdfs.iter().find(|p| p.id == t.id).map_or_else(|| one_line(&t.name), |p| self.shown_name(p))
+    }
+
+    /// Every tab in a list, for when the strip is too narrow to show them.
+    fn ui_tab_list(&mut self, ui: &mut egui::Ui, names: &[String]) {
+        let pal = self.pal;
+        let ctx = ui.ctx().clone();
+        let on = if matches!(self.view, View::Reader) { self.reader.as_ref().map(|r| r.pdf_id.clone()) } else { None };
+        let btn = icon::button(ui, Icon::Chevron, 26.0, pal.txt_dim, pal.card_hov).on_hover_text(trf!("All tabs ({n})", n = names.len()));
+        let id = egui::Id::new("tab-list");
+        if btn.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        let mut pick = None;
+        egui::popup_below_widget(ui, id, &btn, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(240.0);
+            ui.set_max_width(340.0);
+            for (i, (t, name)) in self.tabs.iter().zip(names).enumerate() {
+                let active = on.as_deref() == Some(t.id.as_str());
+                let font = egui::FontId::proportional(13.0);
+                let shown = fit_text(ui.painter(), name, &font, 280.0);
+                let r = menu_item_tinted(ui, &pal, Icon::File, &shown, None, active.then_some(pal.accent));
+                let r = if shown != one_line(name) { r.on_hover_text(one_line(name)) } else { r };
+                if r.clicked() {
+                    pick = Some(i);
+                }
+            }
+        });
+        if let Some(i) = pick {
+            self.show_tab(&ctx, i);
+        }
+    }
+
+    fn ui_tab_row(&mut self, ui: &mut egui::Ui, names: &[String], widths: &[f32]) {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
         let now = ui.input(|i| i.time);
         let on = if matches!(self.view, View::Reader) { self.reader.as_ref().map(|r| r.pdf_id.clone()) } else { None };
-        let n = self.tabs.len();
-        let gap = 2.0;
+        let n = self.tabs.len().min(names.len()).min(widths.len());
+        let gap = TAB_GAP;
         ui.spacing_mut().item_spacing.x = gap;
-        let w = ((room - gap * (n - 1) as f32) / n as f32).floor().clamp(84.0, 210.0);
         let h = ui.available_height().clamp(30.0, 44.0);
         let drag_id = egui::Id::new("tab-drag");
         let dragging: Option<usize> = ctx.data(|d| d.get_temp(drag_id));
@@ -267,9 +314,10 @@ impl Folio {
         let mut rects = Vec::with_capacity(n);
         let font = egui::FontId::proportional(12.5);
         for i in 0..n {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click_and_drag());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(widths[i], h), Sense::click_and_drag());
             rects.push(rect);
             let t = &self.tabs[i];
+            let name = &names[i];
             let active = on.as_deref() == Some(t.id.as_str());
             let hov = resp.hovered() || dragging == Some(i);
             // The one just chosen comes into view.
@@ -302,7 +350,7 @@ impl Folio {
             let show_x = active || hov;
             let x_rect = Rect::from_center_size(Pos2::new(rect.right() - 14.0, body.center().y), Vec2::splat(18.0));
             let text_room = rect.width() - 24.0 - if show_x || unsaved { 22.0 } else { 0.0 };
-            let shown = fit_text(p, &t.name, &font, text_room.max(16.0));
+            let shown = fit_text(p, name, &font, text_room.max(16.0));
             let color = if active { pal.txt } else { lerp_color(pal.txt_dim, pal.txt, hover * 0.7) };
             p.text(Pos2::new(rect.left() + 12.0, body.center().y), egui::Align2::LEFT_CENTER, &shown, font.clone(), color);
             let x_resp = ui.interact(x_rect, egui::Id::new(("tab-x", &t.id)), Sense::click());
@@ -314,7 +362,7 @@ impl Folio {
             } else if unsaved {
                 p.circle_filled(x_rect.center(), 3.5, pal.accent);
             }
-            let tip = if unsaved { format!("{}\n{}", t.name, tr("Highlights not yet saved into the file")) } else { t.name.clone() };
+            let tip = if unsaved { format!("{}\n{}", one_line(name), tr("Highlights not yet saved into the file")) } else { one_line(name) };
             if x_resp.on_hover_text(tr("Close tab (Ctrl+W)")).clicked() {
                 act = Some(TabAct::Close(i));
             } else if resp.middle_clicked() {
@@ -337,7 +385,7 @@ impl Folio {
                 }
             });
             let resp = resp.on_hover_cursor(if dragging.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
-            if dragging.is_none() && shown != one_line(&t.name) || unsaved {
+            if dragging.is_none() && shown != one_line(name) || unsaved {
                 resp.on_hover_text(tip);
             }
             let _ = now;
@@ -357,7 +405,7 @@ impl Folio {
             let pop = self.can_pop_out() && off;
             if let (true, Some(p)) = (pop, at) {
                 // Say what letting go will do.
-                let name = &self.tabs[from].name;
+                let name = &names[from];
                 let font = egui::FontId::proportional(12.5);
                 let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab-pop-hint")));
                 let text = fit_text(&painter, name, &font, 220.0);
@@ -399,6 +447,47 @@ impl Folio {
             }
             None => {}
         }
+    }
+}
+
+/// Room around a tab's name: its left margin, the close button and a gap.
+const TAB_PAD: f32 = 12.0 + 22.0 + 14.0;
+const TAB_MIN: f32 = 84.0;
+const TAB_MAX: f32 = 210.0;
+const TAB_GAP: f32 = 2.0;
+
+/// Widths for tabs that would like `want` each, in `room` in all: as they
+/// are if they fit, else the widest ones give way first, down to the least
+/// a tab may have.
+fn share_width(want: &[f32], room: f32) -> Vec<f32> {
+    if want.iter().sum::<f32>() <= room {
+        return want.to_vec();
+    }
+    // The cap at which the capped widths add up to the room.
+    let (mut lo, mut hi) = (TAB_MIN, TAB_MAX);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if want.iter().map(|w| w.min(mid)).sum::<f32>() > room {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    want.iter().map(|w| w.min(lo).floor()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_tabs_give_way_first() {
+        assert_eq!(share_width(&[100.0, 150.0], 400.0), vec![100.0, 150.0]);
+        let w = share_width(&[100.0, 200.0, 200.0], 400.0);
+        assert_eq!(w[0], 100.0);
+        assert!(w[1] <= 150.0 && w[1] >= 148.0);
+        // Never under the least a tab may have; the strip scrolls instead.
+        assert!(share_width(&[200.0; 10], 300.0).iter().all(|w| *w >= TAB_MIN));
     }
 }
 

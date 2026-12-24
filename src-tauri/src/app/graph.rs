@@ -136,7 +136,7 @@ impl GraphView {
         if self.show_docs {
             for p in &data.pdfs {
                 let n = self.nodes.len();
-                self.nodes.push(Node { key: format!("d:{}", p.id), id: p.id.clone(), kind: Kind::Doc, label: p.name.clone(), color: Color32::GRAY, count: 0, pos: Vec2::ZERO, vel: Vec2::ZERO });
+                self.nodes.push(Node { key: format!("d:{}", p.id), id: p.id.clone(), kind: Kind::Doc, label: display_title(&p.name, None), color: Color32::GRAY, count: 0, pos: Vec2::ZERO, vel: Vec2::ZERO });
                 for tid in &p.topic_ids {
                     if let Some(&b) = index.get(tid) {
                         self.edges.push(Edge { a: n, b, kind: EdgeKind::Member });
@@ -699,7 +699,7 @@ impl Folio {
             }
             Kind::Doc => {
                 let Some(p) = self.data.pdfs.iter().find(|p| p.id == id).cloned() else { return false };
-                title(ui, Icon::File, pal.txt_dim, &p.name);
+                title(ui, Icon::File, pal.txt_dim, &self.shown_name(&p));
                 let names: Vec<String> = p.topic_ids.iter().map(|t| self.data.topic_path(t)).filter(|n| !n.is_empty()).collect();
                 if names.is_empty() {
                     dim(ui, tr("Not in any topic"));

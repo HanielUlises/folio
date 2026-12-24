@@ -65,6 +65,7 @@ impl Folio {
         let mut tone: Option<Tone> = None;
         let mut speed: Option<&str> = None;
         let (mut flip_inertia, mut flip_confirm, mut flip_lever, mut flip_lever_page, mut flip_volume) = (false, false, false, false, false);
+        let mut flip_trim = false;
         let (mut flip_book, mut flip_perf, mut flip_pan, mut flip_paper) = (false, false, false, false);
         let mut margins: Option<u8> = None;
         let (mut contents_folded, mut topics_az): (Option<bool>, Option<bool>) = (None, None);
@@ -175,6 +176,7 @@ impl Folio {
                             flip_inertia = toggle(ui, &pal, tr("Smooth scrolling"), None, !self.data.no_inertia);
                         }
                         if mobile {
+                            flip_trim = toggle(ui, &pal, tr("Trim page margins"), Some(tr("In book layout, the text fills the screen")), !self.data.no_trim);
                             flip_pan = toggle(ui, &pal, tr("Keep pages centred"), Some(tr("Scrolling down never moves a zoomed-in page sideways; swipe sideways to see its edges")), !self.data.free_pan);
                         }
                         if crate::platform::is_phone() {
@@ -314,6 +316,10 @@ impl Folio {
         }
         if flip_lever {
             self.data.no_lever = !self.data.no_lever;
+            self.save();
+        }
+        if flip_trim {
+            self.data.no_trim = !self.data.no_trim;
             self.save();
         }
         if flip_lever_page {

@@ -153,9 +153,17 @@ impl Folio {
                     }
                     if pdfs.is_empty() {
                         ui.add_space(50.0);
+                        let mut clear = false;
                         ui.vertical_centered(|ui| {
                             ui.label(egui::RichText::new(if self.search.is_empty() { tr("Nothing here yet") } else { tr("No matches") }).color(pal.txt).size(15.0));
+                            if !self.search.is_empty() {
+                                ui.add_space(14.0);
+                                clear = super::settings::button(ui, &pal, Icon::Close, tr("Clear search"), 46.0).clicked();
+                            }
                         });
+                        if clear {
+                            self.search.clear();
+                        }
                         return;
                     }
                     let title = match &self.filter {
@@ -213,7 +221,9 @@ impl Folio {
                             ui.add_space(gap);
                         }
                     }
-                    ui.add_space(90.0); // room above the floating button
+                    // Room for the last row to come out from under the
+                    // floating button (and above the system bar).
+                    ui.add_space(FAB + 24.0 + 16.0 + bottom_inset(ui.ctx()));
                 });
             });
 
@@ -315,11 +325,28 @@ impl Folio {
                 r.scroll_to_me(Some(egui::Align::Center));
             }
         };
+        // Where each chip ended last time, from the strip's start: a chip
+        // the right edge would cut through is left out of sight whole (the
+        // chevron says there's more), never shown cut mid-word.
+        let edges_id = egui::Id::new("m-chips-edges");
+        let last_edges: Vec<f32> = ui.ctx().data(|d| d.get_temp(edges_id)).unwrap_or_default();
+        let mut edges: Vec<f32> = Vec::new();
         let out = egui::ScrollArea::horizontal().id_salt("m-chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            let start = ui.max_rect().left();
+            let clip = ui.clip_rect();
+            if last_edges.last().is_some_and(|e| start + e > clip.right() + 1.0) {
+                let limit = clip.right() - CHEVRON_W;
+                let cut = last_edges.iter().map(|e| start + e).filter(|x| *x <= limit).fold(f32::NEG_INFINITY, f32::max);
+                if cut > clip.left() {
+                    ui.set_clip_rect(clip.with_max_x(cut + 2.0));
+                }
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                let mut edge = |r: &egui::Response| edges.push(r.rect.right() - start);
                 let all = matches!(self.filter, Filter::All);
                 let c = browser::chip(ui, &pal, tr("All"), all, None);
+                edge(&c);
                 reveal(&c, all);
                 if c.clicked() {
                     set = Some(Filter::All);
@@ -328,6 +355,7 @@ impl Folio {
                 if unsorted {
                     let on = matches!(self.filter, Filter::Unsorted);
                     let c = browser::chip(ui, &pal, tr("Unsorted"), on, None);
+                    edge(&c);
                     reveal(&c, on);
                     if c.clicked() {
                         set = Some(Filter::Unsorted);
@@ -358,6 +386,7 @@ impl Folio {
                     }
                     let active = matches!(&self.filter, Filter::Topic(id) if id == &t.id);
                     let chip = browser::chip(ui, &pal, &t.name, active, Some(parse_hex(&t.color)));
+                    edge(&chip);
                     reveal(&chip, active);
                     // Hold a topic for its actions.
                     if chip.long_touched() || chip.secondary_clicked() {
@@ -370,6 +399,7 @@ impl Folio {
                 for t in &self.data.tags {
                     let active = matches!(&self.filter, Filter::Tag(id) if id == &t.id);
                     let chip = browser::chip(ui, &pal, &format!("#{}", t.name), active, Some(parse_hex(&t.color)));
+                    edge(&chip);
                     reveal(&chip, active);
                     if chip.clicked() {
                         set = Some(if active { Filter::All } else { Filter::Tag(t.id.clone()) });
@@ -381,11 +411,12 @@ impl Folio {
         // slides (it was cut off mid-word with nothing to show for it).
         // (The scroll area's rect runs down the whole panel; the strip is
         // only as tall as its chips.)
+        ui.ctx().data_mut(|d| d.insert_temp(edges_id, edges));
         let view = Rect::from_min_size(out.inner_rect.min, Vec2::new(out.inner_rect.width(), out.content_size.y)).intersect(ui.clip_rect());
         if out.state.offset.x + view.width() < out.content_size.x - 1.0 {
             // Past the strip's own edge too: egui lets its content show a few
             // points beyond it (room for focus outlines).
-            let edge = Rect::from_min_max(Pos2::new(view.right() - 28.0, view.top()), view.right_bottom() + Vec2::new(ui.visuals().clip_rect_margin + 1.0, 0.0));
+            let edge = Rect::from_min_max(Pos2::new(view.right() - CHEVRON_W, view.top()), view.right_bottom() + Vec2::new(ui.visuals().clip_rect_margin + 1.0, 0.0));
             let p = ui.painter().with_clip_rect(edge.intersect(ui.clip_rect()));
             p.rect_filled(edge, CornerRadius::ZERO, ui.visuals().panel_fill);
             icon::draw(&p, Icon::ChevronRight, Rect::from_center_size(edge.center() - Vec2::new(0.0, 1.0), Vec2::splat(18.0)), pal.txt_dim);
@@ -436,9 +467,11 @@ impl Folio {
         let x = thumb.right() + 14.0;
         let text_w = (dots.left() - 4.0 - x).max(20.0);
         let name_font = egui::FontId::proportional(15.0);
-        let name = fit_text(&p, &pdf.name, &name_font, text_w);
+        let name = fit_text(&p, &self.shown_name(pdf), &name_font, text_w);
         p.text(Pos2::new(x, rect.center().y - 11.0), egui::Align2::LEFT_CENTER, &name, name_font, if pdf.exists { pal.txt } else { pal.txt_dim });
-        let topics: Vec<&str> = pdf.topic_ids.iter().filter_map(|id| self.data.topic(id)).map(|t| t.name.as_str()).collect();
+        // The topic open goes without saying.
+        let open_topic = if let Filter::Topic(id) = &self.filter { Some(id.as_str()) } else { None };
+        let topics: Vec<&str> = pdf.topic_ids.iter().filter(|id| open_topic != Some(id.as_str())).filter_map(|id| self.data.topic(id)).map(|t| t.name.as_str()).collect();
         let mut meta = vec![super::fmt_size(pdf.size)];
         match topics.len() {
             0 => {}
@@ -551,7 +584,9 @@ impl Folio {
         recent.sort_by(|a, b| b.1.opened.cmp(&a.1.opened));
         let total = recent.len();
         recent.truncate(RECENT_SHOWN);
-        ui.horizontal(|ui| {
+        // One row 44 tall, both ends centred in it.
+        let row_w = ui.available_width();
+        ui.allocate_ui_with_layout(Vec2::new(row_w, 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(tr("Continue reading")).color(pal.txt).size(15.0).strong());
             if total > RECENT_SHOWN {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -589,7 +624,7 @@ impl Folio {
                     let x = cover.right() + 12.0;
                     let w = rect.right() - x - 12.0;
                     let font = egui::FontId::proportional(14.0);
-                    p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &pdf.name, &font, w - 28.0), font, pal.txt);
+                    p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, fit_text(p, &self.shown_name(pdf), &font, w - 28.0), font, pal.txt);
                     if x_resp.is_pointer_button_down_on() {
                         p.circle_filled(x_rect.center(), 15.0, pal.card_hov);
                     }
@@ -838,6 +873,11 @@ pub(super) enum LibAction {
 
 /// Space taken at the bottom of the screen: the navigation bar, or the
 /// on-screen keyboard while it is up (the window doesn't shrink for it).
+/// The floating "add" button's size.
+const FAB: f32 = 58.0;
+/// The width kept at the end of the topic strip for its chevron.
+const CHEVRON_W: f32 = 28.0;
+
 pub(super) fn bottom_inset(ctx: &egui::Context) -> f32 {
     let (_, nav) = platform::system_bar_px();
     let now = nav.max(platform::keyboard_px()) / ctx.pixels_per_point();
@@ -1013,7 +1053,7 @@ impl Folio {
         if self.drive.browsing {
             return true;
         }
-        self.settings_open || self.intro.is_some() || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.card_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
+        self.settings_open || self.palette.is_some() || self.show_shortcuts || self.intro.is_some() || self.organize.is_some() || self.update_dialog_open() || self.sign_pad.is_some() || self.signed_done.is_some() || self.m_menu.is_some() || self.card_menu.is_some() || self.confirm.is_some() || self.note_edit.is_some() || self.show_new_topic || self.show_new_tag || self.renaming.is_some() || self.renaming_topic.is_some() || self.confirm_delete_topic.is_some()
     }
 
     /// Library ⋮: open, add, export, import, Drive and settings.
@@ -1091,7 +1131,7 @@ impl Folio {
             // The document's name, in full (it may be long).
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
-                ui.add(egui::Label::new(egui::RichText::new(one_line(&pdf.name)).color(pal.txt).size(16.0).strong()).wrap());
+                ui.add(egui::Label::new(egui::RichText::new(self.shown_name(&pdf)).color(pal.txt).size(16.0).strong()).wrap());
             });
             ui.add_space(6.0);
             open = sheet_row(ui, &pal, Icon::File, pal.txt, tr("Open"), true).clicked();

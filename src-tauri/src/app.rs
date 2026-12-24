@@ -24,6 +24,7 @@ mod touchsel;
 mod updates;
 mod window;
 mod intro;
+mod palette;
 use browser::{FileBrowser, PickFor};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -196,6 +197,8 @@ const TURN_SECS: f64 = 0.3;
 const FRESH_SECS: f64 = 5.0;
 /// How many documents "Continue reading" shows before "See all".
 const RECENT_SHOWN: usize = 5;
+/// Library cover widths: small, medium (the first size) and large.
+const CARD_SIZES: [f32; 3] = [128.0, 156.0, 212.0];
 /// How long the library waits for changes to settle before it is written.
 const SAVE_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 /// How long the screen stays on in the reader after the last touch (s).
@@ -356,6 +359,8 @@ struct PageSlot {
     /// The page's links (they arrive with its text).
     links: Option<Vec<LinkBox>>,
     chars_requested: bool,
+    /// Its ink has been measured (for trimming margins).
+    inked: bool,
 }
 
 impl PageSlot {
@@ -381,6 +386,7 @@ impl Default for PageSlot {
             lines: None,
             links: None,
             chars_requested: false,
+            inked: false,
         }
     }
 }
@@ -735,6 +741,11 @@ struct Reader {
     pan_vel: Vec2,
     /// Touch: the handle was put away by a pinch until the next touch.
     lever_off: bool,
+    /// Pages are shown trimmed to `ink` (phone book layout).
+    trim: bool,
+    /// Where the pages measured so far have ink, all together, as fractions
+    /// of the page `[left, top, right, bottom]`.
+    ink: Option<[f32; 4]>,
     /// Touch: when a finger last came down on the page (shows the handle).
     lever_seen: f64,
     /// Phone: the page view's top edge last frame.
@@ -827,7 +838,23 @@ impl Reader {
     /// Page `idx` (0-based)'s size as shown, in points.
     fn shown_size(&self, idx: usize) -> (f32, f32) {
         let size = self.pages.get(idx).and_then(|s| s.size_pts).unwrap_or(self.default_size);
+        if let Some(u) = self.trim_box() {
+            return (size.0 * (u[2] - u[0]), size.1 * (u[3] - u[1]));
+        }
         rotate::shown_size(size, self.turn())
+    }
+
+    /// The part of each page shown, when margins are trimmed.
+    fn trim_box(&self) -> Option<[f32; 4]> {
+        self.ink.filter(|_| self.trim && self.turn() == 0)
+    }
+
+    /// The whole page behind the trimmed `rect` page `idx` is shown in.
+    fn untrimmed(&self, idx: usize, rect: Rect, zoom: f32) -> Option<Rect> {
+        let u = self.trim_box()?;
+        let (w, h) = self.pages.get(idx).and_then(|s| s.size_pts).unwrap_or(self.default_size);
+        let disp = Vec2::new(w * zoom, h * zoom);
+        Some(Rect::from_min_size(rect.min - Vec2::new(u[0] * disp.x, u[1] * disp.y), disp))
     }
 
     /// Turn the pages a quarter more (`dir` 1: clockwise, -1: back),
@@ -851,6 +878,12 @@ pub struct Folio {
     view: View,
     filter: Filter,
     search: String,
+    /// What the topic list in the sidebar is narrowed to.
+    topic_query: String,
+    /// Ctrl+K: find anything by name.
+    palette: Option<palette::Palette>,
+    /// `?`: the keyboard shortcuts.
+    show_shortcuts: bool,
     covers: HashMap<String, Cover>,
     /// The frame each cover was last wanted in, to let go of the ones out of
     /// sight the longest (see `trim_covers`).
@@ -1072,6 +1105,9 @@ impl Folio {
             view: View::Library,
             filter: Filter::All,
             search: String::new(),
+            topic_query: String::new(),
+            palette: None,
+            show_shortcuts: false,
             covers: HashMap::new(),
             cover_used: HashMap::new(),
             frame_nr: 0,
@@ -1094,7 +1130,7 @@ impl Folio {
             confirm: None,
             note_edit: None,
             toast: None,
-            card_w: 156.0,
+            card_w: CARD_SIZES[1],
             show_sidebar: !mobile,
             show_outline: !mobile,
             outline_wide: !mobile,
@@ -1747,6 +1783,21 @@ impl Folio {
     }
 
     /// When each document was last opened (0 = never), for "Continue reading".
+    /// The name a document is shown under: its file name tidied, or the
+    /// title stored in it when the name says nothing.
+    fn shown_name(&self, pdf: &PdfEntry) -> String {
+        let meta = self.index.docs.get(&pdf.id);
+        display_title_by(&pdf.name, meta.map(|m| m.title.as_str()), meta.map(|m| m.author.as_str()).filter(|a| !a.trim().is_empty()))
+    }
+
+    /// A tooltip for a document: its title, and its file name when that
+    /// differs.
+    fn name_tip(&self, pdf: &PdfEntry) -> String {
+        let shown = self.shown_name(pdf);
+        let file = one_line(&pdf.name);
+        if shown == file { shown } else { format!("{shown}\n{file}") }
+    }
+
     fn last_read(&self, id: &str) -> u64 {
         self.data.positions.get(id).filter(|r| r.pages > 0).map_or(0, |r| r.opened)
     }
@@ -2416,7 +2467,8 @@ impl Folio {
             self.engine_err = Some(format!("{}: {}", tr("File not found"), pdf.path));
             return;
         }
-        self.open_reader_path(pdf.id.clone(), pdf.path.clone(), pdf.name.clone());
+        let name = self.shown_name(pdf);
+        self.open_reader_path(pdf.id.clone(), pdf.path.clone(), name);
     }
 
     /// Open the reader on an explicit local path. `id` keys the document's
@@ -2520,6 +2572,8 @@ impl Folio {
             tone_shown: self.tone,
             pan_vel: Vec2::ZERO,
             lever_off: false,
+            trim: false,
+            ink: None,
             lever_seen: -10.0,
             view_top: None,
             link_back: None,
@@ -2640,6 +2694,18 @@ impl Folio {
                         // nor one for a page released meanwhile: each would
                         // be a large texture upload for nothing.
                         let superseded = |s: &PageSlot| s.requested_scale < 0.0 || ((s.requested_scale - scale).abs() > 1e-3 && s.texture.is_some());
+                        // On a phone, where the ink is (for trimming margins
+                        // in the book layout), once a page.
+                        let ink = if self.mobile && r.pages.get(page as usize).is_some_and(|s| !s.inked) { Some(ink_box(&img)) } else { None };
+                        if let Some(found) = ink {
+                            r.pages[page as usize].inked = true;
+                            if let Some(b) = found {
+                                r.ink = Some(match r.ink {
+                                    Some(u) => [u[0].min(b[0]), u[1].min(b[1]), u[2].max(b[2]), u[3].max(b[3])],
+                                    None => b,
+                                });
+                            }
+                        }
                         if let Some(slot) = r.pages.get_mut(page as usize).filter(|s| !superseded(s)) {
                             let tex = upload(ctx, &format!("pg-{}-{}", r.pdf_id, page), img);
                             slot.texture = Some(tex);
@@ -3037,6 +3103,7 @@ impl eframe::App for Folio {
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma))) {
             self.settings_open = !self.settings_open;
         }
+        self.palette_keys(ctx);
         // Ctrl/⌘+O opens a PDF from anywhere.
         if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O))) {
             self.open_dialog(ctx);
@@ -3156,8 +3223,20 @@ impl eframe::App for Folio {
                         if icon::button(ui, Icon::Open, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Open a document", "Ctrl+O")).clicked() {
                             want_open = true;
                         }
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(pal.txt_dim).size(11.0));
+                        // The version lives in Settings; here only news of a
+                        // new one, which opens Settings.
+                        let news = match self.updater.state() {
+                            crate::update::State::Available(r) => Some(trf!("Folio {v} is available", v = r.version)),
+                            crate::update::State::Installed(_) => Some(tr("Restart to update").to_string()),
+                            _ => None,
+                        };
+                        if let Some(news) = news {
+                            ui.add_space(8.0);
+                            let l = ui.add(egui::Label::new(egui::RichText::new(news).color(pal.accent).size(12.0)).sense(Sense::click()));
+                            if l.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Settings")).clicked() {
+                                self.settings_open = true;
+                            }
+                        }
 
                         // ── Google Drive sync control ─────────────────────────
                         #[cfg(feature = "drive")]
@@ -3253,6 +3332,8 @@ impl eframe::App for Folio {
         self.ui_card_menu(ctx);
         // modals
         self.ui_modals(ctx);
+        self.ui_palette(ctx);
+        self.ui_shortcuts(ctx);
         self.ui_settings(ctx);
         self.ui_sign_pad(ctx);
         self.ui_signed_done(ctx);
@@ -3371,10 +3452,10 @@ impl Folio {
                     }
                     let dim = pal.txt_dim.gamma_multiply(0.45);
                     let (back, forward) = self.can_step();
-                    if icon::button(ui, Icon::Back, 26.0, if back { pal.txt } else { dim }, pal.card_hov).on_hover_text(tip("Back", "Alt+←")).clicked() {
+                    if icon::button(ui, Icon::Back, 26.0, if back { pal.txt } else { dim }, pal.card_hov).on_hover_text(tip("Back", "Alt+Left")).clicked() {
                         self.step(-1);
                     }
-                    if icon::button(ui, Icon::ChevronRight, 26.0, if forward { pal.txt } else { dim }, pal.card_hov).on_hover_text(tip("Forward", "Alt+→")).clicked() {
+                    if icon::button(ui, Icon::ChevronRight, 26.0, if forward { pal.txt } else { dim }, pal.card_hov).on_hover_text(tip("Forward", "Alt+Right")).clicked() {
                         self.step(1);
                     }
                     if icon::button(ui, Icon::Refresh, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Refresh", "F5")).clicked() {
@@ -3391,10 +3472,10 @@ impl Folio {
                     };
                     // What the tools on the right need comes off the title; in
                     // a narrow window the card sizes go first, then the title.
-                    let tools = if matches!(self.filter, Filter::All) { 450.0 } else { 335.0 };
+                    let tools = if matches!(self.filter, Filter::All) { 400.0 } else { 285.0 };
                     let room = ui.available_width() - if self.selected.is_empty() { 0.0 } else { 150.0 };
                     let show_sizes = room >= tools + 170.0;
-                    let title_room = room - tools - 40.0 + if show_sizes { 0.0 } else { 95.0 };
+                    let title_room = room - tools - 40.0 + if show_sizes { 0.0 } else { 45.0 };
                     let title_font = egui::TextStyle::Heading.resolve(ui.style());
                     if let Some(ic) = title_icon.filter(|_| title_room >= 40.0) {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
@@ -3472,17 +3553,23 @@ impl Folio {
                         let (sr, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
                         icon::draw(ui.painter(), Icon::Search, sr, pal.txt_dim);
                         ui.add_space(10.0);
-                        // segmented cover-size control
+                        // Cover size: one button, its sizes in a menu.
                         if show_sizes {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            for (lbl, wv) in [("L", 212.0f32), ("M", 168.0), ("S", 128.0)] {
-                                let sel = (self.card_w - wv).abs() < 1.0;
-                                if ui.selectable_label(sel, lbl).clicked() {
-                                    self.card_w = wv;
-                                }
+                            ui.separator();
+                            let btn = icon::button(ui, Icon::Image, 26.0, pal.txt_dim, pal.card_hov).on_hover_text(tip("Cover size", "Ctrl+wheel"));
+                            let size_id = egui::Id::new("cover-size-menu");
+                            if btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(size_id));
                             }
-                        });
+                            egui::popup_below_widget(ui, size_id, &btn, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                                ui.set_min_width(170.0);
+                                for (lbl, wv) in [(tr("Small covers"), CARD_SIZES[0]), (tr("Medium covers"), CARD_SIZES[1]), (tr("Large covers"), CARD_SIZES[2])] {
+                                    let sel = (self.card_w - wv).abs() < 1.0;
+                                    if menu_check(ui, &pal, Icon::Image, pal.txt_dim, lbl, sel).clicked() {
+                                        self.card_w = wv;
+                                    }
+                                }
+                            });
                         }
                         // view mode toggle (only meaningful for All PDFs)
                         if matches!(self.filter, Filter::All) {
@@ -3532,10 +3619,20 @@ impl Folio {
                         };
                         ui.label(egui::RichText::new(title).color(pal.txt).size(15.0));
                         ui.label(egui::RichText::new(hint).color(pal.txt_dim).size(12.0));
+                        // The next step, as a button.
+                        ui.add_space(14.0);
+                        if !self.search.is_empty() {
+                            if settings::button(ui, &pal, Icon::Close, tr("Clear search"), 34.0).clicked() {
+                                self.search.clear();
+                            }
+                        } else if settings::button(ui, &pal, Icon::Plus, tr("Add documents"), 34.0).clicked() {
+                            self.add_dialog(ctx);
+                        }
                     });
                     return;
                 }
 
+                self.wheel_card_size(ui);
                 let grouped = matches!(self.filter, Filter::All) && self.lib_layout == LibLayout::Grouped;
                 let show_recent = matches!(self.filter, Filter::All) && self.search.is_empty();
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -3555,6 +3652,27 @@ impl Folio {
                     self.save();
                 }
             });
+    }
+
+    /// Ctrl and the wheel over the shelves step the covers through their
+    /// sizes.
+    fn wheel_card_size(&mut self, ui: &egui::Ui) {
+        // egui turns Ctrl+wheel (and a pinch) into a zoom.
+        let zoom = ui.input(|i| i.zoom_delta());
+        if (zoom - 1.0).abs() < 0.01 || !ui.rect_contains_pointer(ui.max_rect()) {
+            return;
+        }
+        let dy = zoom - 1.0;
+        // One step per gesture, not per wheel notch of a fast spin.
+        let now = ui.input(|i| i.time);
+        let last = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("card-size-wheel"))).unwrap_or(-1.0);
+        if now - last < 0.25 {
+            return;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("card-size-wheel"), now));
+        let at = CARD_SIZES.iter().position(|w| (self.card_w - w).abs() < 1.0).unwrap_or(1);
+        let to = if dy > 0.0 { (at + 1).min(2) } else { at.saturating_sub(1) };
+        self.card_w = CARD_SIZES[to];
     }
 
     /// A new shelf (another topic or tag, another layout, another card size)
@@ -3765,8 +3883,9 @@ impl Folio {
                 let name_font = egui::FontId::proportional(13.0);
                 // The name stops short of the ×.
                 let name_w = text_w - 22.0;
-                let shown_name = fit_text(p, &pdf.name, &name_font, name_w);
-                let elided = shown_name != one_line(&pdf.name);
+                let title = self.shown_name(pdf);
+                let shown_name = fit_text(p, &title, &name_font, name_w);
+                let elided = shown_name != title || title != one_line(&pdf.name);
                 p.text(Pos2::new(x, rect.top() + 14.0), egui::Align2::LEFT_TOP, shown_name, name_font, pal.txt);
                 if hov {
                     if x_resp.hovered() {
@@ -3798,7 +3917,7 @@ impl Folio {
                         open = Some(pdf.clone());
                     }
                 }
-                let resp = if elided { resp.on_hover_text(one_line(&pdf.name)) } else { resp };
+                let resp = if elided { resp.on_hover_text(self.name_tip(pdf)) } else { resp };
                 if resp.secondary_clicked() || resp.long_touched() {
                     self.ask_card_menu(ui, &pdf.id);
                 }
@@ -3876,9 +3995,6 @@ impl Folio {
                                     ui.close_menu();
                                 }
                             });
-                        }
-                        if tags.is_empty() {
-                            ui.label(egui::RichText::new(tr("No tags yet")).color(pal.txt_dim).size(11.0));
                         }
                     });
                 }
@@ -4220,10 +4336,20 @@ impl Folio {
             p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * pos.progress(), 3.0)), CornerRadius::ZERO, pal.accent);
         }
 
-        // topic chips overlaid on the cover, tinted with the topic colour
+        // Topic chips over the cover, tinted with the topic colour. The topic
+        // the card is shown under (its section, or the topic open) goes
+        // without saying, so only the others are named.
+        let context = if self.data.topic(salt).is_some() {
+            Some(salt.to_string())
+        } else if let Filter::Topic(id) = &self.filter {
+            Some(id.clone())
+        } else {
+            None
+        };
         let topic_chips: Vec<(String, Color32)> = pdf
             .topic_ids
             .iter()
+            .filter(|id| context.as_deref() != Some(id.as_str()))
             .filter_map(|id| self.data.topic(id))
             .map(|t| (t.name.clone(), parse_hex(&t.color)))
             .collect();
@@ -4242,14 +4368,16 @@ impl Folio {
         // name + meta
         let name_pos = Pos2::new(rect.left() + 9.0, cover_rect.bottom() + 8.0);
         let name_font = egui::FontId::proportional(12.0);
-        p.text(name_pos, egui::Align2::LEFT_TOP, fit_text(&p, &pdf.name, &name_font, w - 18.0), name_font.clone(), pal.txt);
+        let title = self.shown_name(pdf);
+        p.text(name_pos, egui::Align2::LEFT_TOP, fit_text(&p, &title, &name_font, w - 18.0), name_font.clone(), pal.txt);
         // Found by something other than its name: say what ("Author: …").
+        // Otherwise its size and length; its topics are on the cover.
         let why = if self.search.trim().is_empty() { None } else { self.search_hits().get(&pdf.id).and_then(|h| h.why.clone()) };
-        let meta = match topic_chips.len() {
-            _ if why.is_some() => why.as_ref().map(|(f, v)| format!("{}: {v}", f.label())).unwrap_or_default(),
-            0 => fmt_size(pdf.size),
-            1 => format!("{} · {}", fmt_size(pdf.size), topic_chips[0].0),
-            n => trf!("{size} · {n} topics", size = fmt_size(pdf.size), n = n),
+        let pages = self.index.docs.get(&pdf.id).map(|m| m.pages).filter(|n| *n > 0).or_else(|| self.data.positions.get(&pdf.id).map(|r| r.pages).filter(|n| *n > 0));
+        let meta = match (&why, pages) {
+            (Some((f, v)), _) => format!("{}: {v}", f.label()),
+            (None, Some(n)) => trf!("{size} · {n} pages", size = fmt_size(pdf.size), n = n),
+            (None, None) => fmt_size(pdf.size),
         };
         let meta_font = egui::FontId::proportional(10.5);
         p.text(Pos2::new(rect.left() + 9.0, cover_rect.bottom() + 26.0), egui::Align2::LEFT_TOP, fit_text(&p, &meta, &meta_font, w - 18.0), meta_font, if why.is_some() { pal.accent } else { pal.txt_dim });
@@ -4258,9 +4386,9 @@ impl Folio {
         let resp = if dragging {
             resp
         } else if let Some((f, v)) = &why {
-            resp.on_hover_text(format!("{}\n{}: {v}", pdf.name, f.label()))
+            resp.on_hover_text(format!("{}\n{}: {v}", self.name_tip(pdf), f.label()))
         } else {
-            resp.on_hover_text(&pdf.name)
+            resp.on_hover_text(self.name_tip(pdf))
         };
 
         if !pdf.exists {
@@ -4614,8 +4742,10 @@ impl Folio {
                 if let Some(p) = self.data.pdfs.iter_mut().find(|p| p.id == id) {
                     p.name = name.clone();
                 }
+                let meta = self.index.docs.get(&id);
+                let shown = display_title_by(&name, meta.map(|m| m.title.as_str()), meta.map(|m| m.author.as_str()).filter(|a| !a.trim().is_empty()));
                 if let Some(r) = self.reader.as_mut().filter(|r| r.pdf_id == id) {
-                    r.name = name.clone();
+                    r.name = shown;
                 }
                 if self.data.rename_file && local_ext.is_some() {
                     if let Err(e) = self.rename_file_on_disk(&id, &name) {
@@ -4961,6 +5091,14 @@ impl Folio {
                         if menu_check(ui, &pal, Icon::Book, pal.txt_dim, tr("Book layout"), r.book).clicked() {
                             book_set = Some(!r.book);
                         }
+                        if turnable {
+                            if menu_item(ui, &pal, Icon::RotateLeft, tr("Rotate left"), Some("Shift+R")).clicked() {
+                                rot_step = -1;
+                            }
+                            if menu_item(ui, &pal, Icon::RotateRight, tr("Rotate right"), Some("R")).clicked() {
+                                rot_step = 1;
+                            }
+                        }
                         if !show_tones {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
@@ -5001,7 +5139,7 @@ impl Folio {
                     let active_bg = pal.accent.gamma_multiply(0.32);
                     let mut opt_w = 0.0;
                     if r.flow {
-                        if aa_button(ui, &pal, false).on_hover_text(tip("Smaller text", "Ctrl+−")).clicked() {
+                        if aa_button(ui, &pal, false).on_hover_text(tip("Smaller text", "Ctrl+-")).clicked() {
                             zoom_step = -1;
                         }
                         if aa_button(ui, &pal, true).on_hover_text(tip("Bigger text", "Ctrl++")).clicked() {
@@ -5016,7 +5154,7 @@ impl Folio {
                         }
                         opt_w = ui.cursor().min.x - a;
                     } else {
-                    if icon::button(ui, Icon::ZoomOut, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom out", "Ctrl+−")).clicked() {
+                    if icon::button(ui, Icon::ZoomOut, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Zoom out", "Ctrl+-")).clicked() {
                         zoom_step = -1;
                     }
                     let pct = format!("{}%", (r.zoom * 100.0).round() as i32);
@@ -5040,7 +5178,9 @@ impl Folio {
                             book_set = Some(!r.book);
                             ui.close_menu();
                         }
-                        if !show_opt && turnable {
+                        // Turning the pages: here and in ⋮ (and R, Shift+R),
+                        // off the bar, which has enough to hold.
+                        if turnable {
                             ui.separator();
                             if ui.button(tr("Rotate left")).clicked() {
                                 rot_step = -1;
@@ -5068,14 +5208,6 @@ impl Folio {
                             .clicked()
                         {
                             fit_set = Some(Fit::Page);
-                        }
-                        if turnable {
-                            if icon::button(ui, Icon::RotateLeft, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Rotate left", "Shift+R")).clicked() {
-                                rot_step = -1;
-                            }
-                            if icon::button(ui, Icon::RotateRight, 26.0, pal.txt, pal.card_hov).on_hover_text(tip("Rotate right", "R")).clicked() {
-                                rot_step = 1;
-                            }
                         }
                         if icon::toggle(ui, Icon::Book, 26.0, pal.txt, active_bg, pal.card_hov, r.book)
                             .on_hover_text(tr("Book layout"))
@@ -5799,7 +5931,11 @@ impl Folio {
         let page_tone = self.page_tone();
         // Phone: a drag scrolls along one axis only (see `free_pan`).
         let lock_pan = mobile && !self.data.free_pan;
+        let no_trim = self.data.no_trim;
         let Some(reader) = self.reader.as_mut() else { return };
+        // A phone's book layout trims the white margins off fixed pages (a
+        // flowing book is laid out to fit already).
+        reader.trim = mobile && reader.book && !reader.flow && !no_trim;
         // Pages drawn in another tone (the app's colours changed, or a book
         // took or left them) are drawn again.
         if reader.tone_shown != page_tone {
@@ -6139,11 +6275,16 @@ impl Folio {
         // Painted in the page view's own layer (after the pages), so menus
         // and popups opening over the view cover it instead of the reverse.
         let fg = ui.painter().with_clip_rect(view_rect);
-        fg.rect_filled(
-            Rect::from_min_size(top.left_top(), Vec2::new(top.width() * progress, 2.0)),
-            CornerRadius::ZERO,
-            pal.accent.gamma_multiply(0.85),
-        );
+        if mobile || page_count < 2 {
+            fg.rect_filled(
+                Rect::from_min_size(top.left_top(), Vec2::new(top.width() * progress, 2.0)),
+                CornerRadius::ZERO,
+                pal.accent.gamma_multiply(0.85),
+            );
+        } else {
+            // On a desktop the hairline also takes you places.
+            progress_rail(ui, &fg, &pal, reader, view_rect, progress, page_count);
+        }
         if (reader.scroll_offset - reader.last_offset).abs() > 0.5 {
             reader.last_scroll_at = now;
             reader.last_offset = reader.scroll_offset;
@@ -6494,7 +6635,61 @@ fn page_sense(tool: ReaderTool) -> Sense {
 /// Draw page `idx` (0-based) into `rect` and handle the pointer on it:
 /// links, text selection, highlights. Also asks the worker for the page's
 /// bitmap and text as it comes near the view, and drops bitmaps far away.
+/// Draw page `idx` in `rect`. With its margins trimmed, the whole page is
+/// laid out around `rect` and only `rect` shows, so everything on it
+/// (marks, links, text) keeps its place.
 fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32, rect: Rect, resp: egui::Response) {
+    let Some(full) = reader.untrimmed(idx as usize, rect, f.zoom) else {
+        return draw_whole_page(ui, f, reader, idx, rect, resp);
+    };
+    let (ui_clip, frame_clip) = (ui.clip_rect(), f.clip);
+    ui.set_clip_rect(ui_clip.intersect(rect));
+    f.clip = frame_clip.intersect(rect);
+    draw_whole_page(ui, f, reader, idx, full, resp);
+    ui.set_clip_rect(ui_clip);
+    f.clip = frame_clip;
+}
+
+/// Where a rendered page has ink, as fractions of it `[left, top, right,
+/// bottom]`, with a little room kept around it. `None` when it is blank or
+/// has ink nearly to its edges (a picture, a scan): nothing to trim.
+fn ink_box(img: &ColorImage) -> Option<[f32; 4]> {
+    let [w, h] = img.size;
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let px = |x: usize, y: usize| img.pixels[y * w + x];
+    // The paper's colour: the corners agree on it (white, sepia or night).
+    let corners = [px(1, 1), px(w - 2, 1), px(1, h - 2), px(w - 2, h - 2)];
+    let paper = corners.iter().copied().max_by_key(|c| corners.iter().filter(|d| *d == c).count())?;
+    let differs = |c: Color32| (c.r() as i32 - paper.r() as i32).abs() + (c.g() as i32 - paper.g() as i32).abs() + (c.b() as i32 - paper.b() as i32).abs() > 60;
+    let step = (w.max(h) / 600).max(1);
+    let (mut rows, mut cols) = (vec![0u32; h], vec![0u32; w]);
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            if differs(px(x, y)) {
+                rows[y] += 1;
+                cols[x] += 1;
+            }
+        }
+    }
+    // A speck or two (dust on a scan) doesn't count as ink.
+    let least = 2;
+    let first = |v: &[u32]| v.iter().position(|&n| n >= least);
+    let last = |v: &[u32]| v.iter().rposition(|&n| n >= least);
+    let (x0, x1, y0, y1) = (first(&cols)?, last(&cols)?, first(&rows)?, last(&rows)?);
+    let room = 0.025;
+    let b = [
+        (x0 as f32 / w as f32 - room).max(0.0),
+        (y0 as f32 / h as f32 - room).max(0.0),
+        ((x1 + 1) as f32 / w as f32 + room).min(1.0),
+        ((y1 + 1) as f32 / h as f32 + room).min(1.0),
+    ];
+    let tight = b[2] - b[0] < 0.94 || b[3] - b[1] < 0.94;
+    (tight && b[2] - b[0] > 0.2 && b[3] - b[1] > 0.2).then_some(b)
+}
+
+fn draw_whole_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32, rect: Rect, resp: egui::Response) {
     let (zoom, tool, pal, ppp, mobile, clip) = (f.zoom, f.tool, f.pal, f.ppp, f.mobile, f.clip);
     let (highlights, hl_color) = (f.highlights, f.hl_color);
     let q = reader.turn();
@@ -7087,6 +7282,40 @@ fn draw_page(ui: &mut egui::Ui, f: &mut PageFrame, reader: &mut Reader, idx: u32
                 ui.label(egui::RichText::new(tr("Select some text")).color(pal.txt_dim).size(11.0));
             }
         });
+    }
+}
+
+// ── Progress rail ───────────────────────────────────────────────────────────
+
+/// How far through the document, as a hairline along the top of the page
+/// view (desktop). Under the pointer it thickens and names the page there;
+/// a click, or a drag let go, goes to it.
+fn progress_rail(ui: &mut egui::Ui, p: &egui::Painter, pal: &Pal, r: &mut Reader, view: Rect, frac: f32, pages: u32) {
+    let zone = Rect::from_min_size(view.left_top(), Vec2::new(view.width(), 10.0));
+    let resp = ui.interact(zone, egui::Id::new("progress-rail"), Sense::click_and_drag());
+    let ctx = ui.ctx().clone();
+    let near = ctx.animate_bool_with_time(resp.id.with("near"), resp.hovered() || resp.dragged(), motion(0.12));
+    let h = 2.0 + 3.0 * near;
+    let bar = Rect::from_min_size(view.left_top(), Vec2::new(view.width(), h));
+    if near > 0.01 {
+        p.rect_filled(bar, CornerRadius::ZERO, pal.border.gamma_multiply(near));
+    }
+    p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * frac.clamp(0.0, 1.0), h)), CornerRadius::ZERO, pal.accent.gamma_multiply(0.85 + 0.15 * near));
+    let at = resp.interact_pointer_pos().or(resp.hover_pos());
+    let Some(at) = at else { return };
+    let to = (((at.x - view.left()) / view.width().max(1.0)).clamp(0.0, 1.0) * (pages - 1) as f32).round() as u32 + 1;
+    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    // The page under the pointer, in a label above the rail.
+    let text = trf!("Page {page} of {pages}", page = to, pages = pages);
+    let galley = p.layout_no_wrap(text, egui::FontId::proportional(12.0), pal.txt);
+    let size = galley.size() + Vec2::new(16.0, 8.0);
+    let x = (at.x - size.x / 2.0).clamp(view.left() + 4.0, view.right() - size.x - 4.0);
+    let tag = Rect::from_min_size(Pos2::new(x, bar.bottom() + 6.0), size);
+    p.rect_filled(tag, CornerRadius::same(6), pal.panel);
+    p.rect_stroke(tag, CornerRadius::same(6), Stroke::new(1.0_f32, pal.border), egui::StrokeKind::Inside);
+    p.galley(tag.min + Vec2::new(8.0, 4.0), galley, pal.txt);
+    if resp.clicked() || resp.drag_stopped() {
+        r.scroll_to = Some((to, 0.0));
     }
 }
 
@@ -8782,7 +9011,7 @@ fn fit_cover(size: Vec2, area: Rect, pad: f32) -> (Rect, Rect) {
     let size = size.max(Vec2::splat(1.0));
     // Over 1: the page is wider than the placeholder.
     let k = (size.x / size.y) / (area.width() / area.height());
-    if (0.88..=1.14).contains(&k) {
+    if (0.8..=1.25).contains(&k) {
         let shown = Vec2::new((1.0 / k).min(1.0), k.min(1.0));
         return (area, Rect::from_center_size(whole.center(), shown));
     }

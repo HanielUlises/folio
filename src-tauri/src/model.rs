@@ -356,6 +356,10 @@ pub struct AppData {
     /// Phone reader: no "Page N of M" bubble while dragging the handle.
     #[serde(default)]
     pub no_lever_page: bool,
+    /// Phone book layout: show pages whole, white margins and all (normally
+    /// they are trimmed so the text fills the screen).
+    #[serde(default)]
+    pub no_trim: bool,
     /// Phone library: 0 two columns of covers, 1 three smaller ones, 2 a
     /// list.
     #[serde(default)]
@@ -655,6 +659,150 @@ pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The name a document is shown under: its file name, tidied, or the title
+/// stored in the file when the name says nothing (a number, words run
+/// together with dashes). The stored name itself never changes.
+///
+/// Download sites leave a lot in names: a series in brackets, an id in
+/// front, "Title -- Author -- 2010 -- Publisher -- isbn…", "Title (2013,
+/// Publisher) - libgen.li", underscores for colons. Only that is taken off.
+pub fn display_title(name: &str, stored_title: Option<&str>) -> String {
+    display_title_by(name, stored_title, None)
+}
+
+/// [`display_title`], knowing the author stored in the file: a name of the
+/// form "Author - Title" whose first part is that author shows the title.
+pub fn display_title_by(name: &str, stored_title: Option<&str>, stored_author: Option<&str>) -> String {
+    let raw = one_line(name);
+    let mut s = raw.as_str().trim_start_matches(['•', '·', ' ']).to_string();
+    // A series in brackets in front: "[Blackwell philosophy anthologies 33] …".
+    if s.starts_with('[') {
+        if let Some(end) = s.find(']') {
+            let rest = s[end + 1..].trim_start();
+            if rest.chars().count() >= 4 {
+                s = rest.to_string();
+            }
+        }
+    }
+    // An id in front: "414799091-Balaguer-…", "04194-Aguilera".
+    let digits = s.chars().take_while(char::is_ascii_digit).count();
+    let had_id = digits >= 4 && s[digits..].starts_with(['-', '_', ' ']);
+    if had_id && s.len() > digits + 3 {
+        s = s[digits + 1..].trim_start().to_string();
+    }
+    // "Title -- Author -- year -- …": the title.
+    if let Some(i) = s.find(" -- ") {
+        s.truncate(i);
+    }
+    // Trailing site marks, ids and publication notes.
+    for site in ["libgen.li", "libgen.lc", "libgen.rs", "Anna’s Archive", "Z-Library", "z-lib.org"] {
+        if let Some(stripped) = s.strip_suffix(site) {
+            s = stripped.trim_end_matches([' ', '-']).to_string();
+        }
+    }
+    loop {
+        let t = s.trim_end().to_string();
+        let cut = match t.chars().last() {
+            // "(2013, Lehmanns Media)", "(2022)", "[10.4324_978…]", "{Thomas H. Cormen}"
+            Some(close @ (')' | ']' | '}')) => {
+                let open = match close {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                t.rfind(open).filter(|&i| {
+                    let inner = &t[i + 1..t.len() - 1];
+                    let year = inner.split(|c: char| !c.is_ascii_digit()).any(|w| w.len() == 4 && (w.starts_with("19") || w.starts_with("20")));
+                    i > 0 && (close == '}' || (close == ']' && inner.chars().filter(char::is_ascii_digit).count() >= 6) || (close == ')' && year))
+                })
+            }
+            _ => None,
+        };
+        match cut {
+            Some(i) if t[..i].trim().chars().count() >= 4 => s = t[..i].to_string(),
+            _ => {
+                s = t;
+                break;
+            }
+        }
+    }
+    // "Applied-Combinatorics-pdf": the extension again, as a word.
+    for tail in ["-pdf", "_pdf", " pdf", "-epub", "_epub"] {
+        if s.len() > tail.len() + 3 && s.to_lowercase().ends_with(tail) {
+            s.truncate(s.len() - tail.len());
+        }
+    }
+    // A file extension left inside a name ("Apéndice.pdf (annotated)").
+    for ext in [".pdf", ".epub", ".djvu"] {
+        if let Some(i) = s.to_lowercase().find(ext) {
+            if s[i + ext.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric()) {
+                s.replace_range(i..i + ext.len(), "");
+            }
+        }
+    }
+    // "Chains of Being_ Infinite Regress": the underscore stood for a colon.
+    s = s.replace(" _ ", ": ").replace("__", ": ").replace("_ ", ": ");
+    let spaces = s.matches(' ').count();
+    // Words run together: "critica-de-la-razon", "Scott_Meyers_Effective", "Alphabets+and+Words".
+    s = s.replace('_', " ");
+    if spaces <= 1 {
+        // Only a "+" between two words: "C++" keeps its pluses.
+        let cs: Vec<char> = s.chars().collect();
+        s = cs
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| if c == '+' && i > 0 && cs[i - 1].is_alphanumeric() && cs.get(i + 1).is_some_and(|n| n.is_alphanumeric()) { ' ' } else { c })
+            .collect();
+    }
+    let dashes = s.matches('-').count();
+    if (spaces == 0 && dashes >= 1 && !s.chars().any(|c| c.is_ascii_digit())) || (spaces <= 1 && dashes >= 2) {
+        s = s.replace('-', " ");
+    }
+    let mut s = one_line(s.trim_matches([' ', '-', ',', ';', ':']));
+    // "Uwe Schöning, Jacobo Torán - The Satisfiability Problem": the title,
+    // when the file says who wrote it and that's who comes first.
+    if let (Some(author), Some(i)) = (stored_author, s.find(" - ")) {
+        let words = |t: &str| t.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() >= 3).map(str::to_lowercase).collect::<Vec<_>>();
+        let by = words(author);
+        let (left, right) = (&s[..i], s[i + 3..].trim());
+        if !by.is_empty() && words(left).iter().any(|w| by.contains(w)) && right.chars().count() >= 4 {
+            s = right.to_string();
+        }
+    }
+    // All lower case: start with a capital.
+    if !s.is_empty() && !s.chars().any(char::is_uppercase) {
+        let mut c = s.chars();
+        if let Some(f) = c.next() {
+            s = f.to_uppercase().chain(c).collect();
+        }
+    }
+    // Nothing worth reading left (an id, a code): the stored title, if it
+    // reads like one.
+    let says_little = had_id || !s.contains(' ') || s.chars().count() < 4;
+    if says_little {
+        if let Some(t) = stored_title.map(one_line).filter(|t| good_stored_title(t)) {
+            return t;
+        }
+    }
+    if s.chars().count() < 2 {
+        raw
+    } else {
+        s
+    }
+}
+
+/// A title stored in a file that reads like one: words, not "Microsoft Word
+/// - draft3.doc", a file name, or a placeholder.
+fn good_stored_title(t: &str) -> bool {
+    let low = t.to_lowercase();
+    let n = t.chars().count();
+    (4..=160).contains(&n)
+        && t.contains(' ')
+        && t.chars().any(char::is_alphabetic)
+        && !["microsoft word", "untitled", "title", "slide 1", "powerpoint presentation", "document"].iter().any(|b| low.starts_with(b))
+        && ![".doc", ".pdf", ".tex", ".dvi", ".indd", ".qxd", ".ps", "\\", "/"].iter().any(|b| low.contains(b))
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -807,6 +955,45 @@ mod writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_lose_what_download_sites_add() {
+        let t = |n: &str| display_title(n, None);
+        assert_eq!(t("[Mathematik fur Anwendungen_ 3] Uwe Schöning, Jacobo Torán - The Satisfiability Problem_ Algorithms and Analyses (2013, Lehmanns Media)"), "Uwe Schöning, Jacobo Torán - The Satisfiability Problem: Algorithms and Analyses");
+        assert_eq!(t("Geometry Revealed _ A Jacob's Ladder to Modern Higher -- Marcel Berger (auth_) -- 2010 Springer"), "Geometry Revealed: A Jacob's Ladder to Modern Higher");
+        assert_eq!(t("Halpern, Joseph Y - Reasoning about uncertainty (2003, The MIT Press) - libgen.li"), "Halpern, Joseph Y - Reasoning about uncertainty");
+        assert_eq!(t("Introduction to Algorithms, 4th Edition{Thomas H. Cormen}(2022)"), "Introduction to Algorithms, 4th Edition");
+        assert_eq!(t("Peter van Inwagen - Metaphysics (2024, Routledge) [10.4324_9781003355304]"), "Peter van Inwagen - Metaphysics");
+        assert_eq!(t("critica-de-la-razon-instrumental"), "Critica de la razon instrumental");
+        assert_eq!(t("Scott_Meyers_Effective_Modern_C++"), "Scott Meyers Effective Modern C++");
+        assert_eq!(t("Alphabets+and+Words"), "Alphabets and Words");
+        assert_eq!(t("Apéndice de Karatani.pdf (annotated) (1)"), "Apéndice de Karatani (annotated) (1)");
+        assert_eq!(t("• Digital Signal Processing by Paolo Prandoni"), "Digital Signal Processing by Paolo Prandoni");
+        assert_eq!(t("414799091-Balaguer-Platonism-and-Anti-Platonism"), "Balaguer Platonism and Anti Platonism");
+        // Names that need nothing keep their shape.
+        assert_eq!(t("A First Course in Category Theory (Agore)"), "A First Course in Category Theory (Agore)");
+        assert_eq!(t("Open Logic - Set Theory"), "Open Logic - Set Theory");
+        assert_eq!(t("Agent-Based Distributed IDA* Search Algorithm"), "Agent-Based Distributed IDA* Search Algorithm");
+        assert_eq!(t("C++23 The Complete Guide"), "C++23 The Complete Guide");
+        assert_eq!(t("Mereology"), "Mereology");
+    }
+
+    #[test]
+    fn the_author_in_front_gives_way_to_the_title() {
+        let name = "[Mathematik fur Anwendungen_ 3] Uwe Schöning, Jacobo Torán - The Satisfiability Problem_ Algorithms and Analyses (2013, Lehmanns Media)";
+        assert_eq!(display_title_by(name, None, Some("Schöning, Uwe; Torán, Jacobo")), "The Satisfiability Problem: Algorithms and Analyses");
+        // Not the author: the name stays whole.
+        assert_eq!(display_title_by("Open Logic - Modal Logic", None, Some("Richard Zach")), "Open Logic - Modal Logic");
+        assert_eq!(display_title_by("Open Logic - Modal Logic", None, None), "Open Logic - Modal Logic");
+    }
+
+    #[test]
+    fn a_name_that_says_nothing_takes_the_stored_title() {
+        assert_eq!(display_title("04194-Aguilera-VenturaC", Some("Epistemic planning with knowledge bases")), "Epistemic planning with knowledge bases");
+        assert_eq!(display_title("FixedPointTheory", Some("Fixed Point Theory and Applications")), "Fixed Point Theory and Applications");
+        assert_eq!(display_title("FixedPointTheory", Some("Microsoft Word - fpt.doc")), "FixedPointTheory");
+        assert_eq!(display_title("Planning Algorithms", Some("Something Else Entirely")), "Planning Algorithms");
+    }
 
     fn topic(id: &str, name: &str, parent: Option<&str>) -> Topic {
         Topic::new(id.into(), name.into(), "#ffffff".into(), parent.map(Into::into))

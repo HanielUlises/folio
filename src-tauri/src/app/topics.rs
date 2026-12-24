@@ -5,6 +5,10 @@
 //! suggestions themselves come from `crate::organize`.
 
 use super::*;
+
+/// With more topics than this, the sidebar offers to find one by name.
+const TOPIC_FILTER_FROM: usize = 12;
+
 use crate::organize::{self, Detail, DocProfile, Facet, Options, Suggestion};
 
 pub(super) enum Organize {
@@ -661,8 +665,55 @@ impl Folio {
             return;
         }
 
+        // A long list can be narrowed: a topic shows when its name matches,
+        // with the topics it sits in, folded or not.
+        if self.data.topics.len() > TOPIC_FILTER_FROM || !self.topic_query.is_empty() {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                icon::draw(ui.painter(), Icon::Search, r, pal.txt_dim.gamma_multiply(0.8));
+                let clear_w = if self.topic_query.is_empty() { 0.0 } else { 24.0 };
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.topic_query)
+                        .desired_width((ui.available_width() - clear_w - 6.0).max(40.0))
+                        .hint_text(egui::RichText::new(tr("Find a topic")).color(pal.txt_dim.gamma_multiply(0.55)))
+                        .frame(false),
+                );
+                if field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.topic_query.clear();
+                }
+                if !self.topic_query.is_empty() && icon::button(ui, Icon::Close, 20.0, pal.txt_dim, pal.card_hov).on_hover_text(tr("Clear")).clicked() {
+                    self.topic_query.clear();
+                }
+            });
+            ui.add_space(2.0);
+        }
+        let query = self.topic_query.trim().to_lowercase();
+        let shown: Option<HashSet<String>> = (!query.is_empty()).then(|| {
+            let mut keep = HashSet::new();
+            for t in self.data.topics.iter().filter(|t| t.name.to_lowercase().contains(&query)) {
+                let mut cur = Some(t.id.clone());
+                while let Some(c) = cur {
+                    if !keep.insert(c.clone()) {
+                        break;
+                    }
+                    cur = self.data.topic(&c).and_then(|t| t.parent.clone());
+                }
+            }
+            keep
+        });
+
         let (now, link_key) = ui.input(|i| (i.time, i.modifiers.command || i.modifiers.alt));
-        let tree = self.data.topic_tree_links(true);
+        let tree = match &shown {
+            Some(keep) => self.data.topic_tree_links(false).into_iter().filter(|r| keep.contains(&r.id) && r.link_in.is_none()).collect(),
+            None => self.data.topic_tree_links(true),
+        };
+        if shown.as_ref().is_some_and(|k| k.is_empty()) {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(tr("No topic by that name")).color(pal.txt_dim).size(11.5));
+            });
+        }
         let is_tree = !branches.is_empty();
         let counts = self.topic_counts();
         // Where the dragged topic would go, as worked out last frame.
